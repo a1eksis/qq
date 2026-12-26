@@ -8,7 +8,26 @@ swap(a,b *int):
  *b = t
 """
 
+_MULTI_OWNER = """import std/vec
+struct Row: buf [4]byte
+addr_of_r(alt const *vec.Vec<Row>, rows const *vec.Vec<Row>, choose bool) uint uses alloc:
+ out = vec.new<const *const *Row>()
+ for i in 0..rows.len:
+  if r = (if choose: {first}.at(i) else: {second}.at(i)):
+{copy}   out.push(&{arg})
+ return out.len
+"""
+
 CASES = [
+    *[
+        Case(
+            f"e132_multi_owner_order_{first}_{arg}", "temporal", "check", "err:E132",
+            _MULTI_OWNER.format(first=first, second=second, arg=arg, copy="   alias = r\n" if arg == "alias" else ""),
+            must_contain=("cannot borrow 'alt' as mutable",), allow_extra=("E122",), selfhost_strict=True,
+        )
+        for first, second in (("rows", "alt"), ("alt", "rows"))
+        for arg in ("r", "alias")
+    ],
     Case(
         "t16_alias_mut_call", "temporal", "check", "err:E132",
         _SWAP + """f():

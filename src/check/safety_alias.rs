@@ -62,6 +62,10 @@ impl Checker<'_> {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Access { Shared, Exclusive, Transfer }
 
+impl Access {
+    fn conflicts(self, other: Self) -> bool { self != other || self == Self::Exclusive }
+}
+
 #[derive(Default)]
 pub(super) struct Operand {
     pub(super) borrows: Vec<PlaceBorrow>,
@@ -79,10 +83,26 @@ fn alias_overlap(a: &str, b: &str) -> bool {
 }
 
 impl Operand {
-    fn conflicts(&self, root: &str, path: &str, access: Access) -> bool {
+    fn first_conflict(&self, root: &str, path: &str, access: Access) -> Option<&PlaceBorrow> {
         // Two moves of the same local are already diagnosed as E123.
-        self.borrows.iter().any(|(r, _, p, k)|
-            (*k != access || access == Access::Exclusive) && super::safety::globals::root_matches(root, r) && alias_overlap(path, p))
+        self.borrows.iter().find(|(r, _, p, k)|
+            k.conflicts(access) && super::safety::globals::root_matches(root, r) && alias_overlap(path, p))
+    }
+
+    fn conflicts(&self, root: &str, path: &str, access: Access) -> bool { self.first_conflict(root, path, access).is_some() }
+
+    fn stable_owner_name<'a>(&'a self, peer: &Self, (sc, st): (&SCtx, &State), first: &'a PlaceBorrow, other: &PlaceBorrow) -> &'a str {
+        let (root, name, _, _) = first;
+        let ordinary_local = |r: &str| r.strip_prefix('#').and_then(|r| r.parse::<VarId>().ok())
+            .filter(|&v| (v as usize) < sc.vid_name.len() && sc.self_vid != Some(v));
+        // A projected row can be enumerated before or after its backing row.
+        if other.0 != *root || self.borrows.iter().chain(&peer.borrows)
+            .any(|(r, _, p, _)| !p.is_empty() || ordinary_local(r).is_none()) { return name; }
+        self.borrows.iter().filter_map(|(r, n, _, k)| {
+            let v = ordinary_local(r)?;
+            if st.borrows.get(&v).is_some_and(|owners| owners.iter().any(|&owner| owner != v)) { return None; }
+            peer.borrows.iter().any(|(o, _, _, l)| o == r && k.conflicts(*l)).then_some(n.as_str())
+        }).min().unwrap_or(name)
     }
 }
 
@@ -399,7 +419,7 @@ impl Checker<'_> {
             let dest = self.array_dest(e, mdest);
             groups.push(self.alias_operand(ctx, sc, (e, dest), self.element_mutable(e, mdest), false, false, false));
         }
-        self.report_aliasing(id, &groups, None, sc, span, false);
+        self.report_aliasing(id, &groups, None, (sc, ctx.2), span, false);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -436,10 +456,10 @@ impl Checker<'_> {
         }
         if call_mg != 0 { groups.push(self.global_operand(call_mg)); }
         let overlap_copy = matches!(res, Some(ExprRes::Builtin(Builtin::MemCopy))) && args.len() == 3;
-        self.report_aliasing(id, &groups, Some(ctx), sc, span, overlap_copy);
+        self.report_aliasing(id, &groups, Some(ctx), (sc, st), span, overlap_copy);
     }
 
-    fn report_aliasing(&mut self, id: ExprId, groups: &[Operand], call: Option<Inputs<'_>>, sc: &mut SCtx, span: Span, overlap_copy: bool) {
+    fn report_aliasing(&mut self, id: ExprId, groups: &[Operand], call: Option<Inputs<'_>>, (sc, st): (&mut SCtx, &State), span: Span, overlap_copy: bool) {
         if groups.len() < 2 || !groups.iter().any(|g| !g.mutations.is_empty() || g.borrows.iter().any(|b| b.3 != Access::Shared)) { return; }
         let mut chain = None;
         for (i, a) in groups.iter().enumerate() {
@@ -448,17 +468,17 @@ impl Checker<'_> {
                 if i == j || (b.borrows.is_empty() && b.mutations.is_empty()) { continue; }
                 let mut hit = None;
                 // memcpy permits overlapping ranges. Mutations during argument evaluation still conflict.
-                if i < j && !(overlap_copy && i == 0 && j == 1) {
-                    hit = a.borrows.iter().find_map(|(r, name, p, k)| b.conflicts(r, p, *k).then_some(name));
-                    if hit.is_some() && call.is_some_and(|ctx| self.sibling_args(ctx, sc, id, i, j, &mut chain)) { hit = None; }
-                }
+                if i < j && !(overlap_copy && i == 0 && j == 1)
+                    && let Some((row, peer)) = a.borrows.iter().find_map(|row| b.first_conflict(&row.0, &row.2, row.3).map(|peer| (row, peer)))
+                    && !call.is_some_and(|ctx| self.sibling_args(ctx, sc, id, i, j, &mut chain))
+                { hit = Some(a.stable_owner_name(b, (sc, st), row, peer)); }
                 if hit.is_none() && !b.arena_slot {
-                    hit = a.arenas.iter().find_map(|(r, name, p)| b.conflicts(r, p, Access::Shared).then_some(name));
+                    hit = a.arenas.iter().find_map(|(r, name, p)| b.conflicts(r, p, Access::Shared).then_some(name.as_str()));
                 }
                 if hit.is_none() && !a.call_global {
                     hit = b.mutations.iter().find_map(|(r, name, p, _)| {
                         let borrowed = a.conflicts(r, p, Access::Exclusive) && !call.is_some_and(|ctx| self.can_reserve(ctx, sc, id, i, j));
-                        (borrowed || a.reads.iter().chain(&a.arenas).any(|(root, _, path)| super::safety::globals::root_matches(root, r) && alias_overlap(path, p))).then_some(name)
+                        (borrowed || a.reads.iter().chain(&a.arenas).any(|(root, _, path)| super::safety::globals::root_matches(root, r) && alias_overlap(path, p))).then_some(name.as_str())
                     });
                 }
                 if let Some(dn) = hit {

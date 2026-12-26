@@ -1,0 +1,27 @@
+/// Stable E132 owner names within a conflicting pair of operands.
+import safety_state.*
+
+_backing_owner(st const *State, lid uint) bool:
+ for e in st.borrows: if e.src==lid && e.own!=lid: return false
+ true
+
+stable_owner(sc *SCtx, st const *State, start,end uint, a,b PlaceBorrow) uint uses alloc:
+ if a.rk!=b.rk: return a.rk
+ // A projected row can be enumerated before or after its backing row.
+ for i in start..end:
+  row=sc.al_grps[i]
+  if (row.grp==a.grp || row.grp==b.grp) && (row.pid!=0 || row.rk>=sc.nloc || row.rk==sc.self_vid): return a.rk
+ // Build the local name table before taking views into it.
+ _=lname(sc,a.rk)
+ if a.rk>=sc.lid_name.len || sc.lid_name[a.rk].name.len==0: return a.rk
+ hit=a.rk; name=""
+ for i in start..end:
+  x=sc.al_grps[i]
+  if x.grp!=a.grp || x.rk>=sc.lid_name.len: continue
+  candidate=sc.lid_name[x.rk].name
+  if candidate.len==0 || (name.len>0 && str.cmp(candidate,name)>=0) || !_backing_owner(st,x.rk): continue
+  for j in start..end:
+   y=sc.al_grps[j]
+   if y.grp==b.grp && x.rk==y.rk && (x.is_mut||y.is_mut) && !(x.transfer&&y.transfer):
+    hit=x.rk; name=candidate; break
+ hit

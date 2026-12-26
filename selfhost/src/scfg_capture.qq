@@ -18,6 +18,25 @@ pkg binding(cfg const *Scfg, id, index uint) ScfgBinding:
  if op.kind!=SC_BORROW || op.subkind!=3 || op.aux!=index: return ScfgBinding{origin_expr=NO}
  ScfgBinding{origin_expr=op.origin_expr span=op.span key=place_key(cfg,op.place)}
 
+// A closure built here still has a frame-bound environment inside trust.
+pkg check_return(cfg const *Scfg, st const *ScfgState, op ScfgOp, out *Vec<ScfgDiag>) uses alloc:
+ key=place_key(cfg,op.src)
+ for d in st.deps:
+  if d.place!=key || key_root_kind(d.target)!=_CLOSURE: continue
+  cap=binding(cfg,d.target,0)
+  if cap.key==NO || cap.origin_expr==NO: continue
+  for i..out.len:
+   if out[i].kind==SC_DIAG_ESCAPE && out[i].primary==op.span: return
+  out.push(ScfgDiag{kind=SC_DIAG_ESCAPE as byte fn_id=cfg.fn_id place=d.target primary=op.span origin=d.origin invalidation=op.span})
+  return
+
+// The closure check may already have reported this same returned environment.
+pkg return_reported(deps const *Vec<ScfgDep>, origin ScfgSpan, out const *Vec<ScfgDiag>) bool:
+ for r in *out:
+  if r.kind!=SC_DIAG_ESCAPE || r.origin!=origin || key_root_kind(r.place)!=_CLOSURE: continue
+  for d in *deps: if d.target==r.place: return true
+ false
+
 pkg bind(st *ScfgState, place uint, origin ScfgSpan) uses alloc:
  if st.current_op==0: return
  _=st.add_dep(place,(_CLOSURE<<56) | st.current_op,0,origin,0,4)

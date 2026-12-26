@@ -185,8 +185,7 @@ impl<'a> Walker<'a> {
         self.sequence(head);
         if !self.closed() {
             if let Stmt::Expr(e) = *self.stmt_ref(last).0 {
-                let val = self.value(e, out.take, out.returning, false);
-                self.branch_value(out, e, val);
+                self.tail_value(out, e);
             } else {
                 self.stmt(last, output);
             }
@@ -375,6 +374,7 @@ impl<'a> Walker<'a> {
         let mut v = value.map_or(SC_NO, |e| self.value(e, self.facts.moves(if failed { self.c.ty_of(e) } else { self.ret }), true, false));
         let mut skip = SC_NO;
         if let Some(e) = value {
+            if !failed { self.check_returned_closure(e, v, false); }
             if !failed && self.view_target(e, self.ret) {
                 let dst = self.temp();
                 let p = self.bind_temp(e, v);

@@ -19,6 +19,22 @@ pub(super) fn binding(cfg: &Scfg, id: u64, index: usize) -> Option<ScfgBinding> 
     Some(ScfgBinding { origin_expr: op.origin_expr, span: op.span, key: place_key(cfg, op.place) })
 }
 
+// A closure built here still has a frame-bound environment inside trust.
+pub(super) fn check_return(cfg: &Scfg, st: &State, op: ScfgOp, out: &mut Vec<Diag>) {
+    let key = place_key(cfg, op.src);
+    let Some(d) = st.deps.iter().find(|d| d.place == key && root_kind(d.target) == CLOSURE
+        && binding(cfg, d.target, 0).is_some_and(|b| b.key != u64::MAX)) else { return };
+    if !out.iter().any(|d| d.kind == DIAG_ESCAPE && d.primary == op.span) {
+        out.push(diag(DIAG_ESCAPE, cfg, d.target, op.span, d.origin, op.span));
+    }
+}
+
+// The closure check may already have reported this same returned environment.
+pub(super) fn return_reported(st: &State, source: u64, origin: ScfgSpan, out: &[Diag]) -> bool {
+    out.iter().any(|r| r.kind == DIAG_ESCAPE && r.origin == origin && root_kind(r.place) == CLOSURE
+        && st.source_deps(source).any(|d| d.target == r.place))
+}
+
 pub(super) fn bind(st: &mut State, place: u64, origin: ScfgSpan) {
     if st.current_op == 0 { return; }
     let target = ((CLOSURE as u64) << 56) | st.current_op as u64;

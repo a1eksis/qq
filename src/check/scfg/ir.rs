@@ -15,6 +15,7 @@ pub const SC_UNINIT: u8 = 9;
 pub const SC_CHECK_SEND: u8 = 10;
 pub const SC_TRUST: u8 = 11;
 pub const SC_EXIT: u8 = 12;
+pub const SC_CHECK_CLOSURE_RETURN: u8 = 13;
 
 // SC_ASSIGN stores a borrowed view. Its aux field carries the destination type.
 pub const SC_VIEW_STORE: u8 = 1;

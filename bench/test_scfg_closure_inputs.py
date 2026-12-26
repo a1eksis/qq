@@ -57,6 +57,43 @@ f(visit Fn(Entry) bool,n uint) bool:
         text = HEADER + (f" {setup}\n" if setup else "") + " c=|| { " + body + " }\n c()\n"
         site = [(i, line.index("@") + 1) for i, line in enumerate(text.splitlines(), 1) if "@" in line]
         yield Case(name, "temporal", "check", "err:E130" if site else "pass", text.replace("@", "")), site
+    # Returned closures retain their sites across branch results and forwarding.
+    for name, sites, text in (
+        ("return_local_capture", [(3, 2)], """f() Fn() uint:
+ x=1
+ || x
+"""),
+        ("return_nested_scalar", [(2, 10), (2, 15)], """f(x uint) uint:
+ cb=|| { || { || x } }
+ _=cb
+ 0
+"""),
+        ("return_inline_if", [(1, 49), (1, 60)], """f(x, y uint, choose bool) Fn() uint: if choose: || x else: || y
+"""),
+        ("return_match", [(1, 61), (1, 76)], """f(x, y uint, choose bool) Fn() uint: match choose { true => || x, false => || y }
+"""),
+        ("return_catch", [(5, 25)], """get(cb Fn() uint, choose bool) Fn() uint !oops:
+ if choose: fail oops
+ cb
+f(x uint, cb Fn() uint, choose bool) Fn() uint:
+ get(cb,choose) !oops { || x }
+"""),
+        ("return_trust", [(1, 30)], """f(x uint) Fn() uint: trust { || x }
+"""),
+        ("return_forwarded_local", [(4, 2)], """forward(cb Fn() uint) Fn() uint: cb
+f(x uint) Fn() uint:
+ cb=|| x
+ forward(cb)
+"""),
+        ("return_if_forwarded", [], """f(cb Fn() uint, choose bool) Fn() uint: if choose: cb else: || 7
+"""),
+        ("return_rebound", [], """f(x uint) Fn() uint:
+ cb=|| x
+ cb=|| 7
+ cb
+"""),
+    ):
+        yield Case(name, "temporal", "check", "err:E122" if sites else "pass", text), sites
     # Whole-record moves must preserve the same loans in either field order.
     for fields in ("k uint, s *uint", "s *uint, k uint"):
         for owner in ("o", "q"):
@@ -93,6 +130,7 @@ run() uint:
 def check(binaries, folder, case, expected):
     (folder / "main.qq").write_text(case.code)
     reports, direct = [], []
+    code = case.expected.removeprefix("err:")
     for compiler in binaries:
         # Ordinary safety does not see through a separately captured writer.
         ordinary_pass = not expected or case.name.endswith("writer")
@@ -102,13 +140,14 @@ def check(binaries, folder, case, expected):
         assert marker["frontend_ok"] and marker["complete"], (case.name, marker)
         local = [r for r in rows if r["file"] == "main.qq"]
         assert [(r["code"], r["line"], r["col"]) for r in local] == [
-            ("E130", line, col) for line, col in expected
+            (code, line, col) for line, col in expected
         ], (case.name, compiler, local)
         assert [(r["code"], r["primary"]["line"], r["primary"]["col"]) for r in report["findings"]] == [
-            ("E130", line, col) for line, col in expected
+            (code, line, col) for line, col in expected
         ], (case.name, compiler, report["findings"])
-        for row in local:
-            assert row["binding"]["line"] < row["line"] and row["mutation"]["line"] == row["line"], row
+        if code == "E130":
+            for row in local:
+                assert row["binding"]["line"] < row["line"] and row["mutation"]["line"] == row["line"], row
         direct.append((local, marker))
     compare(*reports)
     assert direct[0] == direct[1], (case.name, direct)

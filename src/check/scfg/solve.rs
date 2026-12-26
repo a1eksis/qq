@@ -458,7 +458,7 @@ fn transfer(c: &Checked, cfg: &Scfg, st: &mut State, sum: &Summary, op: ScfgOp, 
                     if emit_it && st.trust == 0 {
                         for d in st.source_deps(sk) {
                             if (d.escapes(sk) && !projection::heap_field(c, cfg, st, facts, *d)) || assign::frame_array(c, cfg, d) {
-                                emit(out, diag(DIAG_ESCAPE, cfg, d.target, op.span, d.origin, op.span));
+                                if !capture::return_reported(st, sk, d.origin, out) { emit(out, diag(DIAG_ESCAPE, cfg, d.target, op.span, d.origin, op.span)); }
                                 break;
                             }
                             if parameter_backing(c, cfg, *d) {
@@ -470,6 +470,7 @@ fn transfer(c: &Checked, cfg: &Scfg, st: &mut State, sum: &Summary, op: ScfgOp, 
             }
         }
         SC_EXIT if op.subkind == SC_BRANCH => check_read(cfg, st, op.src, op.span, emit_it, out),
+        SC_CHECK_CLOSURE_RETURN if emit_it => capture::check_return(cfg, st, op, out),
         _ => {}
     }
 }

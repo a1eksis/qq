@@ -1,6 +1,6 @@
 /// Read checks, slot propagation, return/escape checks, and temp-copy provenance for Safety CFG.
 import scfg_reach; import ast.*; import tys.*; import scfg_ir.*; import scfg_state.*; import scfg_sum_util.*; import scfg_alias.*
-import scfg_drop_mut; import scfg_assign.*; import safety_flags; import safety_util; import std/vec
+import scfg_drop_mut; import scfg_capture; import scfg_assign.*; import safety_flags; import safety_util; import std/vec
 
 _is_owning_ty(sm *Sema, ty uint) bool: ty!=NO && ty<sm.ty_flags.len && (sm.ty_flags[ty] & safety_flags.OWN)!=0
 _is_view_ty(sm *Sema, ty uint) bool: ty!=NO && ty<sm.ty_flags.len && (sm.ty_flags[ty] & safety_flags.ESCAPE)!=0
@@ -259,7 +259,8 @@ pkg transfer_return(sm *Sema, cfg const *Scfg, st const *ScfgState, op ScfgOp, e
  for i..sdeps.len:
   d=sdeps[i]
   if (_escapes(d,sk) && !_heap_field(sm,cfg,st,d)) || frame_array(sm,cfg,d):
-   emit_diag(out, SC_DIAG_ESCAPE as byte, cfg.fn_id, d.target, op.span, d.origin, op.span); return
+   if !scfg_capture.return_reported(&sdeps,d.origin,out): emit_diag(out, SC_DIAG_ESCAPE as byte, cfg.fn_id, d.target, op.span, d.origin, op.span)
+   return
   if _parameter_backing(sm,cfg.fn_id,d):
    emit_diag(out, SC_DIAG_VIEW_CLOSED as byte, cfg.fn_id, d.target, op.span, d.origin, op.span)
 

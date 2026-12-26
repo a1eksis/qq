@@ -177,6 +177,20 @@ impl<'a> Walker<'a> {
         self.block = done;
     }
 
+    // Check the returned value before its originating branch loses identity.
+    pub(super) fn check_returned_closure(&mut self, source: ExprId, value: u32, catch_success: bool) {
+        if matches!(self.c.types.get(self.c.types.unwrap_opts(self.ret)), Ty::Closure { .. })
+            && (catch_success || !matches!(self.expr(source), Expr::IfExpr { .. } | Expr::MatchExpr { .. } | Expr::Catch { .. } | Expr::Trust { .. })) {
+            self.expr_op(source, op(SC_CHECK_CLOSURE_RETURN).data(SC_NO, value, SC_NO));
+        }
+    }
+
+    pub(super) fn tail_value(&mut self, out: Tail, source: ExprId) {
+        let value = self.value(source, out.take, out.returning, false);
+        if out.returning { self.check_returned_closure(source, value, false); }
+        self.branch_value(out, source, value);
+    }
+
     pub(super) fn branch_value(&mut self, out: Tail, source: ExprId, val: u32) {
         let target = out.origin.map_or(self.ret, |id| self.c.ty_of(id));
         if self.view_target(source, target) {
@@ -298,6 +312,7 @@ impl<'a> Walker<'a> {
         }
         // Only the success edge carries the fallible call's result. Each handled error has its own tail.
         if catch && let (Ok(e), Some(out)) = (site, output) {
+            if out.returning { self.check_returned_closure(e, val, true); }
             self.branch_value(out, scrut, val);
             self.expr_goto(join, e);
         }

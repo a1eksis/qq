@@ -1,0 +1,34 @@
+/// Recognize pure local arithmetic in complete two-field unsigned literals.
+
+import ast.*; import tys.*
+
+pkg struct Fields: first, second, first_off, second_off uint
+pkg struct Operands: lhs, rhs uint, high_first bool
+
+_plain(sm *Sema, id uint) bool:
+ sm.einfo[id].ty == T_U64 && !sm.einfo[id].fallible && drop_plan.expr_acts(sm, id).1 == 0 && !drop_plan.has_temp(sm, id)
+
+pkg local(sm *Sema, id uint) uint:
+ if !_plain(sm, id) || sm.ctx.exprs[id].kind != EK_IDENT || sm.einfo[id].rk != RK_LOCAL: return NO
+ sm.einfo[id].r1
+
+pkg fields(sm *Sema, ex Expr, ei ExprInfo) ?Fields:
+ if ex.c != 2: return none
+ s = sm.structs[sm.tys[ei.ty].a]
+ if s.f_n != 2 || s.size != 16: return none
+ i = sm.tids[ei.ord_s]; j = sm.tids[ei.ord_s + 1]
+ if i >= 2 || j >= 2 || i == j: return none
+ f = sm.sfields[s.f_s + i]; h = sm.sfields[s.f_s + j]
+ if f.ty != T_U64 || h.ty != T_U64 || !((f.off == 0 && h.off == 8) || (f.off == 8 && h.off == 0)): return none
+ x = sm.ctx.lfields[ex.b].val; y = sm.ctx.lfields[ex.b + 1].val
+ if !_plain(sm, x) || !_plain(sm, y): return none
+ Fields{first=x second=y first_off=f.off second_off=h.off}
+
+pkg division(sm *Sema, f Fields) ?Operands:
+ a = sm.ctx.exprs[f.first]; b = sm.ctx.exprs[f.second]
+ if a.kind != EK_BINARY || b.kind != EK_BINARY: return none
+ rem_first = a.a == BO_REM
+ if !(rem_first && b.a == BO_DIV) && !(a.a == BO_DIV && b.a == BO_REM): return none
+ l = local(sm, a.b); r = local(sm, a.c)
+ if l == NO || r == NO || l != local(sm, b.b) || r != local(sm, b.c): return none
+ Operands{lhs=l rhs=r high_first=rem_first}

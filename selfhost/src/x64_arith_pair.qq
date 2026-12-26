@@ -1,0 +1,32 @@
+/// Emit both results of an unsigned divide or multiply into a two-field literal.
+
+import ast.*; import tys.*; import x64_asm.*; import x64_gen.*; import bk_arith_pair
+
+_multiply(sm *Sema, f bk_arith_pair.Fields) ?bk_arith_pair.Operands:
+ a = sm.ctx.exprs[f.first]; b = sm.ctx.exprs[f.second]
+ high_first = a.kind == EK_CALL; hi = if high_first: a else: b; lo = if high_first: b else: a
+ if lo.kind != EK_BINARY || lo.a != BO_MUL || hi.kind != EK_CALL || hi.ival != 2: return none
+ callee = sm.einfo[hi.a]
+ if callee.rk != RK_BUILTIN || callee.r1 != BI_UMULH: return none
+ h0 = sm.ctx.cargs[hi.d]; h1 = sm.ctx.cargs[hi.d + 1]
+ if h0.has_name || h1.has_name || h0.is_def || h1.is_def: return none
+ l = bk_arith_pair.local(sm, lo.b); r = bk_arith_pair.local(sm, lo.c)
+ if l == NO || r == NO: return none
+ u = bk_arith_pair.local(sm, h0.val); v = bk_arith_pair.local(sm, h1.val)
+ if !(l == u && r == v) && !(l == v && r == u): return none
+ bk_arith_pair.Operands{lhs=l rhs=r high_first=high_first}
+
+pkg try_emit(g *XGen, ex Expr, ei ExprInfo, d uint) bool uses alloc:
+ sm = g.sm
+ f = bk_arith_pair.fields(sm, ex, ei) else return false
+ pair = bk_arith_pair.division(sm, f); div = pair != none
+ if !div: pair = _multiply(sm, f)
+ p = pair else return false
+ ld_loc(g, RAX, p.lhs, T_U64); ld_loc(g, RCX, p.rhs, T_U64)
+ if div:
+  g.a.test_(RCX, RCX); trap_if(g, CC_E, 0x10, eid=f.first)
+  g.a.xor32(RDX, RDX); g.a.div(RCX)
+ else: g.a.mul(RCX)
+ st64_fp(g, if p.high_first: RDX else: RAX, d - f.first_off)
+ st64_fp(g, if p.high_first: RAX else: RDX, d - f.second_off)
+ true

@@ -336,16 +336,17 @@ _emit_struct(g *XGen, ex Expr, ei tys.ExprInfo, dst uint):
  si = g.sm.structs[g.sm.tys[ei.ty].a]
  d = if dst != 0 && !fstr_push.ret_slot(g.sm, g.cur_fn, dst, &g.loc_off): dst else: alloc_tmp_ty(g, ei.ty)
  emit_zero_fp(g, d, si.size); cb = g.clean.len
- for i..ex.c:
-  fi = g.sm.tids[ei.ord_s + i]; if fi == NO: continue
-  sf = g.sm.sfields[si.f_s + fi]; mf = g.tcur; ve = g.sm.ctx.lfields[ex.b + i].val
-  if is_scalar(g.sm, sf.ty):
-   vc = x64_opt.const_u64(g.sm, ve)
-   if !(vc.ok && vc.v == 0 && !g.sm.is_float(sf.ty) && x64_opt.is_trap_free(g.sm, ve)):
-    pr = if g.sm.einfo[ve].ty == sf.ty: x64_reg.pinned_read(g, ve) else: 0
-    if pr != 0: st_fp_scalar(g, pr, d - sf.off, sf.ty) else { emit_coerce(g, ve, sf.ty, 0); st_fp_scalar(g, RAX, d - sf.off, sf.ty) }
-  else: emit_coerce(g, ve, sf.ty, d - sf.off)
-  reset_tmp(g, mf)
+ if !x64_arith_pair.try_emit(g, ex, ei, d):
+  for i..ex.c:
+   fi = g.sm.tids[ei.ord_s + i]; if fi == NO: continue
+   sf = g.sm.sfields[si.f_s + fi]; mf = g.tcur; ve = g.sm.ctx.lfields[ex.b + i].val
+   if is_scalar(g.sm, sf.ty):
+    vc = x64_opt.const_u64(g.sm, ve)
+    if !(vc.ok && vc.v == 0 && !g.sm.is_float(sf.ty) && x64_opt.is_trap_free(g.sm, ve)):
+     pr = if g.sm.einfo[ve].ty == sf.ty: x64_reg.pinned_read(g, ve) else: 0
+     if pr != 0: st_fp_scalar(g, pr, d - sf.off, sf.ty) else { emit_coerce(g, ve, sf.ty, 0); st_fp_scalar(g, RAX, d - sf.off, sf.ty) }
+   else: emit_coerce(g, ve, sf.ty, d - sf.off)
+   reset_tmp(g, mf)
  g.clean.len = cb; if dst != 0 && d != dst { emit_copy_fp(g, dst, d, si.size); d = dst }; fp_addr(g, RAX, d)
 
 _emit_array(g *XGen, ex Expr, ty, dst uint):

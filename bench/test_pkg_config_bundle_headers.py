@@ -172,10 +172,14 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--qq", type=Path, default=ROOT / "bin/qq")
     parser.add_argument("--qqc", type=Path, default=ROOT / "target/release/qqc")
+    parser.add_argument("--require-tools", action="store_true",
+                        help="Fail if required host tools are unavailable")
     args = parser.parse_args()
     pkg_config = shutil.which("pkg-config") or shutil.which("pkgconf")
     cc, ar = shutil.which("cc") or shutil.which("clang"), shutil.which("ar")
     if os.name != "posix" or not (pkg_config and cc and ar):
+        if args.require_tools:
+            parser.error("requires POSIX, pkg-config, a C compiler and ar")
         print("SKIP requires POSIX, pkg-config, a C compiler and ar")
         return
     with tempfile.TemporaryDirectory(prefix="qq-pkg-config-headers-") as tmp:

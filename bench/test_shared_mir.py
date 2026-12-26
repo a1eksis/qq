@@ -60,6 +60,13 @@ nested(n uint) uint:
    if j>i: break
    if (i+j)&1==0: s+=i^j
  s
+odd(a,b,c uint) uint:
+ x=(a<<65)+1
+ y=(b|1)*(c|1)
+ z=((b>>63)<<1)-1
+ q=((a|12)<<(b&3))/12
+ a/x+b/y+c/z+c/(1<<b)+b/((a|0x8000000000000000)>>c)+c/q
+wrapping(a,b uint) uint: a/((b<<1)+2)
 """
 
 
@@ -104,6 +111,12 @@ def vectors():
         yield 9, (0, n, d), n // d + DATA[n] if d and n < len(DATA) else None
         if k < 15:
             yield 11, (n,), sum(i ^ j for i in range(n) if i != 4 for j in range(i + 1) if (i + j) % 2 == 0)
+        odd = ((y | 1) * (z | 1)) & MASK
+        quotient = x // (((x << 1) + 1) & MASK) + y // odd + z // (1 if y >> 63 else MASK)
+        quotient += z // ((((x | 12) << (y & 3)) & MASK) // 12)
+        yield 12, (x, y, z), quotient + (z >> (y & 63)) + y // ((x | (1 << 63)) >> (z & 63))
+        divisor = ((x << 1) + 2) & MASK
+        yield 13, (y, x), y // divisor if divisor else None
     yield 7, (0,), sum(DATA)
     yield 7, (1,), 0
     yield 8, (0, 0), sum(DATA)
@@ -121,6 +134,8 @@ def expected():
         status = 0
         if result is None and (fid == 10 or (fid == 8 and args[0] >= 2)):
             status = 3
+        elif result is None and fid == 13:
+            status = 2
         elif result is None:
             # f3 indexes before dividing, f9 divides before indexing.
             status = 1 if fid == 8 or (fid == 3 and args[1] >= len(DATA)) or args[2] else 2
@@ -180,8 +195,8 @@ def main():
         body, count = harness()
         for regs in (0, 1, 2, 8):
             output = run(driver, src, regs)
-            if output.count("return 1;") != 3 or output.count("return 2;") != 2:
-                raise ValueError("expected three bound checks and two division checks")
+            if output.count("return 1;") != 3 or output.count("return 2;") != 3:
+                raise ValueError("expected three bound checks and three division checks")
             c.write_text(output + body)
             run("clang", "-O2", "-std=c11", "-fsanitize=undefined", "-fno-sanitize-recover=all",
                 c, "-o", exe)

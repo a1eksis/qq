@@ -125,6 +125,24 @@ test "known bits and intervals lose unsupported witnesses after a rewrite":
  proof.code[sum].x=0
  assert(mir_replay.verify(&proof)==none)
 
+test "modular carry and masked shift proofs survive wrap but reject stale divisors":
+ use m=_lower("f(x,y uint) uint: x/((y<<65)+1)\n")
+ use o=_opt(&m)
+ div=_find(&o,ast.BO_DIV); shift=_find(&o,ast.BO_SHL)
+ assert(o.code[div].proof==RANGE)
+ _check(&o,[~0,~0],1,DONE)
+ // A shift of 64 keeps all bits. MAX plus one now produces zero.
+ count=o.code[shift].y
+ o.code[count].x=64
+ assert(mir_replay.verify(&o)==none)
+ use n=_lower("f(x,y uint) uint: x/((y<<1)+2)\n")
+ use r=_opt(&n)
+ d=_find(&r,ast.BO_DIV)
+ assert(r.code[d].proof==CHECKED)
+ _check(&r,[7,~0],0,DIV_ZERO)
+ r.code[d].proof=RANGE
+ assert(mir_replay.verify(&r)==none)
+
 test "dead phi cycles, CSE, split spills and parallel copy cycles":
  use m=_lower(_MIX)
  use o=_opt(&m)

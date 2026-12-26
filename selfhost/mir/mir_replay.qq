@@ -123,18 +123,50 @@ _incoming(m const *Mir) bool uses alloc:
    seen[e.target]=true
  next==m.args.len
 
-// Unsigned intervals with known one and possible one bits. Lose precision
-// on wrap. In particular a wrapped addition does not preserve a lower bound.
+// The interval and the known bits are simultaneous constraints. Keep the
+// common high prefix of the interval and intersect the two sets of bounds.
 pkg struct Range: lo,hi,ones,possible uint
 _top() Range: Range{hi=~0 possible=~0}
-_interval(lo,hi uint) Range: Range{=lo =hi possible=~0}
 _bits(ones,possible uint) Range: Range{lo=ones hi=possible =ones =possible}
+_meet(lo,hi,ones,possible uint) Range:
+ if lo==hi: return _bits(lo,lo)
+ varying=(~0)>>clz(lo^hi)
+ ones|=lo & ~varying; possible&=hi|varying
+ lo max=ones; hi min=possible
+ Range{=lo =hi =ones =possible}
 
 _no_wrap(op uint,x,y Range) bool:
  if op==BO_ADD: x.hi<=~y.hi
  elif op==BO_SUB: x.lo>=y.hi
  elif op==BO_MUL: y.hi==0 || x.hi<=(~0)/y.hi
  else: false
+
+// At a fixed bit the carry is monotone in both lower words. A borrow is
+// monotone in the right word and antitone in the left. Evaluate those
+// extremes, then discard every bit with an unknown input or carry.
+_arithmetic(op uint,a,b Range) Range:
+ lo=0; hi=~0
+ mask=(a.possible^a.ones)|(b.possible^b.ones)
+ value=0
+ if op==BO_ADD:
+  value=a.ones+b.ones; mask|=value^(a.possible+b.possible)
+  if _no_wrap(op,a,b) { lo=a.lo+b.lo; hi=a.hi+b.hi }
+ elif op==BO_SUB:
+  value=a.ones-b.possible; mask|=value^(a.possible-b.ones)
+  if _no_wrap(op,a,b) { lo=a.lo-b.hi; hi=a.hi-b.lo }
+ else:
+  if a.lo==a.hi && _power(a.lo): return _left(b,ctz(a.lo))
+  if b.lo==b.hi && _power(b.lo): return _left(a,ctz(b.lo))
+  // The low product bits below the first unknown input bit are exact.
+  value=a.ones*b.ones; mask|=0-mask
+  if _no_wrap(op,a,b) { lo=a.lo*b.lo; hi=a.hi*b.hi }
+ _meet(lo,hi,value & ~mask,value|mask)
+
+_power(x uint) bool: x!=0 && (x&(x-1))==0
+_left(a Range,n uint) Range:
+ if a.hi<=(~0)>>n: return _meet(a.lo<<n,a.hi<<n,a.ones<<n,a.possible<<n)
+ _bits(a.ones<<n,a.possible<<n)
+_right(a Range,n uint) Range: _meet(a.lo>>n,a.hi>>n,a.ones>>n,a.possible>>n)
 
 pkg derive(v Inst,rs const []Range) Range:
  if v.op==LIT: return _bits(v.x,v.x)
@@ -145,10 +177,27 @@ pkg derive(v Inst,rs const []Range) Range:
  if v.op==BO_AND: return _bits(a.ones&b.ones,a.possible&b.possible)
  if v.op==BO_OR: return _bits(a.ones|b.ones,a.possible|b.possible)
  if v.op==BO_XOR: return _bits((a.ones & ~b.possible)|(b.ones & ~a.possible),(a.possible & ~b.ones)|(b.possible & ~a.ones))
- if !_no_wrap(v.op,a,b): return _top()
- if v.op==BO_ADD: return _interval(a.lo+b.lo,a.hi+b.hi)
- if v.op==BO_SUB: return _interval(a.lo-b.hi,a.hi-b.lo)
- _interval(a.lo*b.lo,a.hi*b.hi)
+ if v.op in BO_SHL,BO_SHR:
+  lo=b.ones&63; hi=b.possible&63
+  if lo==hi: return if v.op==BO_SHL: _left(a,lo) else: _right(a,lo)
+  if v.op==BO_SHR: return _meet(a.lo>>hi,a.hi>>lo,0,~0)
+  if a.hi<=(~0)>>hi: return _meet(a.lo<<lo,a.hi<<hi,0,(~0)<<lo)
+  // Bits that survive the largest count contribute at least their
+  // weight at the smallest count, even if higher bits wrap away.
+  lower=(a.ones & ((~0)>>hi))<<lo
+  return _meet(lower,~0,0,(~0)<<lo)
+ if v.op in BO_DIV,BO_REM:
+  // Only a successful operation reaches its users. Its own zero check
+  // remains mandatory unless replay can justify removing it separately.
+  if b.hi==0: return _top()
+  if b.lo==b.hi && _power(b.lo):
+   if v.op==BO_DIV: return _right(a,ctz(b.lo))
+   return _bits(a.ones&(b.lo-1),a.possible&(b.lo-1))
+  if v.op==BO_DIV: return _meet(a.lo/b.hi,a.hi/(if b.lo==0: 1 else: b.lo),0,~0)
+  if a.hi<b.lo: return a
+  _meet(0,b.hi-1,0,~0)
+ elif v.op in BO_ADD,BO_SUB,BO_MUL: _arithmetic(v.op,a,b)
+ else: _top()
 
 pkg replay(m const *Mir,v Inst,rs const []Range) bool:
  if v.proof==GUARD:
@@ -165,12 +214,16 @@ pkg verify(m const *Mir) ?VerifiedMir uses alloc:
  if !_layout(m): return none
  if !_incoming(m): return none
  has_owners=false
- use rs=vec.with_cap<Range>(m.code.len)
- for b in m.blocks:
-  for id in b.first..b.end:
-   v=m.code[id]
-   if linear(v.ty): has_owners=true
-   if v.op!=PARAM && v.proof!=CHECKED && !replay(m,v,rs[..]): return none
-   rs.push(derive(v,rs[..]))
+ use rs=vec.new<Range>()
+ for id,v in m.code:
+  if linear(v.ty): has_owners=true
+  if v.op==PARAM || v.proof==CHECKED: continue
+  if v.proof==RANGE:
+   // Unoptimized bodies need no interval table. Each requested prefix
+   // uses only the earlier instructions already checked by this pass.
+   if rs.cap==0: rs.reserve(m.code.len)
+   while rs.len<id:
+    r=derive(m.code[rs.len],rs[..]); rs.push(r)
+  if !replay(m,v,rs[..]): return none
  if has_owners && !mir_loans.check(m): return none
  VerifiedMir{body=m}

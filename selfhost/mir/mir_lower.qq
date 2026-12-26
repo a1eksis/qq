@@ -64,7 +64,45 @@ _branch(w *Walk,cond uint,saved const []uint) uint uses alloc:
  w.m.blocks[b].term=Exit{kind=BRANCH value=cond =yes =no}
  b
 
-_if(sm const *Sema,w *Walk,id uint,tail bool) bool uses alloc:
+// During construction each forward jump links to the preceding jump
+// of its kind. The innermost loop resolves both lists before returning.
+struct Cycle: saved const []uint, stop, skip uint
+
+_resolve(w *Walk,at,target uint):
+ while at!=ABSENT:
+  prev=w.m.blocks[at].term.yes.target
+  w.m.blocks[at].term.yes.target=target
+  at=prev
+
+_exit(w *Walk,c *Cycle,stop bool) uses alloc:
+ at=_jump(w,c.saved,if stop: c.stop else: c.skip)
+ if stop: c.stop=at
+ else: c.skip=at
+
+_ret(sm const *Sema,w *Walk,id uint) bool uses alloc:
+ v=_expr(sm,w,id)
+ if v==ABSENT: return false
+ b=_here(w); w.m.blocks[b].term=Exit{kind=RET value=v}
+ true
+
+// Evaluate the exit action only on the false edge. A successful guard
+// preserves local bindings, including those declared inside the loop.
+_guard(sm const *Sema,w *Walk,c *Cycle,id,kind,rhs uint) bool uses alloc:
+ cond=_expr(sm,w,id)
+ if cond==ABSENT: return false
+ use saved=vec.from(w.locals[..])
+ src=_branch(w,cond,saved[..])
+ failed=_enter(w,saved[..])
+ if kind==GK_RETURN:
+  if !_ret(sm,w,rhs): return false
+ elif kind in GK_BREAK,GK_CONT: _exit(w,c,kind==GK_BREAK)
+ else: return false
+ passed=_enter(w,saved[..])
+ w.m.blocks[src].term.no.target=failed
+ w.m.blocks[src].term.yes.target=passed
+ true
+
+_if(sm const *Sema,w *Walk,c *Cycle,id uint,tail bool) bool uses alloc:
  d=sm.ctx.ifs[id]
  if d.has_bind || d.el_n!=0: return false
  cond=_expr(sm,w,d.cond)
@@ -72,13 +110,13 @@ _if(sm const *Sema,w *Walk,id uint,tail bool) bool uses alloc:
  use saved=vec.from(w.locals[..])
  src=_branch(w,cond,saved[..])
  _=_enter(w,saved[..])
- if !_stmts(sm,w,d.th_s,d.th_n,tail): return false
+ if !_stmts(sm,w,c,d.th_s,d.th_n,tail): return false
  yes=if _open(w): _jump(w,saved[..]) else: ABSENT
  w.m.blocks[src].term.no.target=w.m.blocks.len
  no=ABSENT
  if d.eb_n!=0:
   _=_enter(w,saved[..])
-  if !_stmts(sm,w,d.eb_s,d.eb_n,tail): return false
+  if !_stmts(sm,w,c,d.eb_s,d.eb_n,tail): return false
   if !_open(w) && yes==ABSENT: return true
   if _open(w): no=_jump(w,saved[..])
  join=_enter(w,saved[..])
@@ -88,32 +126,54 @@ _if(sm const *Sema,w *Walk,id uint,tail bool) bool uses alloc:
 
 // Reserve a private slot for the range limit. It is evaluated exactly
 // once even when the body mutates a local mentioned in the upper bound.
-_loop(sm const *Sema,w *Walk,st Stmt,iv uint) bool uses alloc:
+_loop(sm const *Sema,w *Walk,st Stmt,si StmtInfo) bool uses alloc:
  counted=st.kind==SK_FOR_RANGE
- if st.flag || st.f!=0 || (counted && (st.filter!=NO || iv>=w.locals.len)): return false
- top=w.locals.len
+ iv=si.var_id; top=w.locals.len
+ if st.f!=0 || (if counted: iv>=top else: st.flag): return false
  if counted:
   lo=_expr(sm,w,st.a); hi=_expr(sm,w,st.b)
   if lo==ABSENT || hi==ABSENT: return false
   w.locals[iv]=lo; w.locals.push(hi)
  use saved=vec.from(w.locals[..])
- _=_jump(w,saved[..],w.m.blocks.len)
- head=_enter(w,saved[..])
- cond=if counted: _bin(w,BO_LT,w.locals[iv],w.locals[top]) else: _expr(sm,w,st.a)
- if cond==ABSENT: return false
- _=_branch(w,cond,saved[..])
- _=_enter(w,saved[..])
+ c=Cycle{saved=saved[..] stop=ABSENT skip=ABSENT}
+ _=_jump(w,c.saved,w.m.blocks.len)
+ head=_enter(w,c.saved)
+ // The checker marks literal-true while loops without a break.
+ forever=!counted && si.flag
+ if !forever:
+  cmp=if st.flag: BO_LE else: BO_LT
+  cond=if counted: _bin(w,cmp,w.locals[iv],w.locals[top]) else: _expr(sm,w,st.a)
+  if cond==ABSENT: return false
+  _=_branch(w,cond,c.saved)
+  _=_enter(w,c.saved)
+ if counted && st.filter!=NO && !_guard(sm,w,&c,st.filter,GK_CONT,NO): return false
  s=if counted: st.c else: st.b
  n=if counted: st.d else: st.c
- if !_stmts(sm,w,s,n,false): return false
+ if !_stmts(sm,w,&c,s,n,false): return false
+ if c.skip!=ABSENT:
+  if counted:
+   if _open(w): _=_jump(w,c.saved,w.m.blocks.len)
+   step=_enter(w,c.saved)
+   _resolve(w,c.skip,step)
+  else: _resolve(w,c.skip,head)
+ end=ABSENT
  if _open(w):
   if counted:
+   // An inclusive range must exit before incrementing the final value,
+   // even on a filtered iteration at the maximum unsigned integer.
+   if st.flag:
+    more=_bin(w,BO_LT,w.locals[iv],w.locals[top])
+    end=_branch(w,more,c.saved)
+    _=_enter(w,c.saved)
    one=w.m.lit(1)
    next=_bin(w,BO_ADD,w.locals[iv],one)
    w.locals[iv]=next
-  _=_jump(w,saved[..],head)
- done=_enter(w,saved[..])
+  _=_jump(w,c.saved,head)
+ if forever: return c.stop==ABSENT
+ done=_enter(w,c.saved)
  w.m.blocks[head].term.no.target=done
+ if end!=ABSENT: w.m.blocks[end].term.no.target=done
+ _resolve(w,c.stop,done)
  if counted { w.locals.truncate(top); w.locals[iv]=ABSENT }
  true
 
@@ -138,21 +198,22 @@ _assign(sm const *Sema,w *Walk,st Stmt,si StmtInfo) bool uses alloc:
  if op!=AO_SET: rhs=_bin(w,ao_to_bo(op),w.locals[e.r1],rhs)
  _set(w,e.r1,rhs,e.ty)
 
-_stmts(sm const *Sema,w *Walk,s,n uint,tail bool) bool uses alloc:
+_stmts(sm const *Sema,w *Walk,c *Cycle,s,n uint,tail bool) bool uses alloc:
  for i..n:
   if !_open(w): return false
   id=sm.ctx.ids[s+i]; st=sm.ctx.stmts[id]; si=sm.sinfo[id]
   last=tail && i+1==n
   if st.kind==SK_RETURN || (last && st.kind==SK_EXPR):
-   v=_expr(sm,w,st.a)
-   if v==ABSENT: return false
-   b=_here(w); w.m.blocks[b].term=Exit{kind=RET value=v}
+   if !_ret(sm,w,st.a): return false
+  elif st.kind in SK_BREAK,SK_CONT: _exit(w,c,st.kind==SK_BREAK)
+  elif st.kind==SK_GUARD:
+   if !_guard(sm,w,c,st.a,st.b,st.c): return false
   elif st.kind in SK_DECL,SK_ASSIGN,SK_INCDEC:
    if !_assign(sm,w,st,si): return false
   elif st.kind==SK_IF:
-   if !_if(sm,w,st.a,last): return false
+   if !_if(sm,w,c,st.a,last): return false
   elif st.kind in SK_WHILE,SK_FOR_RANGE:
-   if !_loop(sm,w,st,si.var_id): return false
+   if !_loop(sm,w,st,si): return false
   else: return false
  true
 
@@ -169,6 +230,7 @@ lower(sm const *Sema,fid uint) ?Mir uses alloc:
   t=_type(param.ty)
   if t==0: return none
   value=w.m.param(t); w.locals[i]=value
- if !_stmts(sm,&w,f.body_s,f.body_n,true): return none
+ outer=Cycle{stop=ABSENT skip=ABSENT}
+ if !_stmts(sm,&w,&outer,f.body_s,f.body_n,true) || outer.stop!=ABSENT || outer.skip!=ABSENT: return none
  if v=mir_replay.verify(&m): return m
  none

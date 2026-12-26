@@ -217,3 +217,25 @@ test "thread parameter permutations without discarding observable branch conditi
  permute="f(x,y uint,b bool) uint { if b { t=x; x=y; y=t }; x-y }\n"
  _case(permute,[9,3,0],6)
  _case(permute,[9,3,1],~5)
+
+const _SCAN="f(s str,n uint) uint:\n a=0; i=0\n while true:\n  i<s.len else return a\n  v=s[i] as uint; i++\n  if v==n: continue\n  a+=v\n"
+const _NESTED="f(n uint) uint:\n a=0\n for i..n:\n  if i==1: continue\n  j=0\n  while j<=i:\n   j++\n   if j==2: continue\n   j<4 else break\n   a=a*10+j\n  if i==3: break\n a\n"
+const _LAST="f(lo,hi,d uint) uint:\n a=0\n for i in lo..=hi if i!=hi:\n  hi=lo\n  i!=lo else continue\n  a+=i/d\n a\n"
+
+test "loop exits transport only enclosing bindings and skip untaken traps":
+ _case(_NESTED,[7],11313)
+ _case(_NESTED,[2],1)
+ _case(_LAST,[~2,~0,1],~2)
+ _case(_LAST,[~0,~0,0],0)
+ _case(_LAST,[1,0,0],0)
+ _case(_LAST,[3,5,0],0,DIV_ZERO)
+ _case("f(n uint) uint { while true { if n==0: return 1; continue } }\n",[2],0,LIMIT)
+ _case(_SCAN,[0,98],196)
+ _case(_SCAN,[2,0],0)
+ use m=_lower(_SCAN)
+ use o=_opt(&m)
+ idx=_find(&o,INDEX)
+ assert(o.code[idx].proof==GUARD)
+ guard=_find(&o,ast.BO_LT)
+ o.code[guard].op=ast.BO_LE
+ assert(mir_replay.verify(&o)==none)

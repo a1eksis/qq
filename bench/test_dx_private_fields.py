@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Check file-private record fields after name resolution in both compilers."""
+"""Check module and package visibility of resolved record fields in both compilers."""
 import argparse
 import json
 import os
@@ -52,6 +52,36 @@ PRIVATE = (
     ("_value", 'update(x *api.Row):\n for f in api.Row.fields: if f.name=="_value": *f.ptr(x)=1'),
 )
 
+# No package-scoped top-level declaration here. Fields alone require package origins.
+PACKAGE = """struct Row: n uint, pkg stamp,count uint, last uint
+struct Box<T>: pkg item T, key T
+struct Action: pkg run fn(uint) uint
+struct View: pkg data[]byte
+struct Window<T>: pkg Name: T, pkg size uint
+struct Mixed: pkg _local uint
+struct Label: pkg uint
+struct Names: pkg,n uint
+struct Record: pkg Label
+struct Unit: pkg
+"""
+
+PACKAGE_USES = (
+    ("stamp", "read(x api.Row) uint: x.stamp"),
+    ("stamp", "address(x *api.Row) *uint: &x.stamp"),
+    ("count", "write(x *api.Row): x.count+=1"),
+    ("count", "named() api.Row: api.Row{count=1}"),
+    ("stamp", "positional() api.Row: api.Row{1,2}"),
+    ("stamp", "short(use x *api.Row) api.Row: {=stamp}"),
+    ("count", "implicit(x api.Row) uint:\n with x\n count"),
+    ("item", "generic(x api.Box<uint>) uint: x.item"),
+    ("item", "literal() api.Box<uint>: api.Box<uint>{item=2}"),
+    ("run", "invoke(a api.Action) uint: a.run(2)"),
+    ("data", "view(v api.View) uint: v.data.len"),
+    ("Name", "upper(w api.Window<uint>) uint: w.Name"),
+    ("count", 'reflect(x api.Row):\n for f in api.Row.fields: if f.name=="count": _=f.get(x)'),
+    ("stamp", 'update(x *api.Row):\n for f in api.Row.fields: if f.name=="stamp": *f.ptr(x)=1'),
+)
+
 VALID = """import api
 import std/vec
 import std/json
@@ -101,7 +131,7 @@ def main():
                 errors = row.get("errors", [])
                 assert result.returncode == int(bool(code)) and row["ok"] == (not code), (exe, text, row)
                 assert tuple(e["code"] for e in errors) == expected, (exe, text, row)
-                if code == "E108":
+                if code in ("E108", "E115"):
                     assert errors[0].get("suggest", {}).get("s") == suggestion, (exe, text, row)
                 if field:
                     assert all(field in e["msg"] and e["file"] == "probe.qq" for e in errors), (exe, text, row)
@@ -125,7 +155,36 @@ def main():
         check("import api\nf(use x *api.Row,_value uint) uint: _valu\n", "E108", suggestion="_value")
         for name, source in PRIVATE:
             check(f"import api\n{source}\n", "E113", name)
-    print("PASS private field access, initialization, reflection and shadowing in both compilers")
+        for path in (folder, child):
+            (path / "api.qq").write_text(PACKAGE)
+        # All the same source expressions are valid within the package.
+        check("import api\n" + "\n".join(source for _, source in PACKAGE_USES) + "\n")
+        check("import api\nf(x api.Mixed) uint: x._local\n", "E113", "_local")
+        for name, source in PACKAGE_USES:
+            check(f"import child/api\n{source}\n", "E113", f"'{name}' is private to package of 'api'")
+        check("""import child/api
+visible(x api.Box<uint>,y api.Names,z api.Record,u api.Unit) uint:
+ row=api.Row{n=3,last=1}
+ x.key+row.last+y.pkg+y.n+z.pkg.pkg+u.pkg
+""")
+        check("import child/api\nf() api.Row: api.Row{stmp=1}\n", "E115")
+        check("import api\nf() api.Row: api.Row{stmp=1}\n", "E115", suggestion="stamp")
+        check("import child/api\nconst stamp=1\nf(use x *api.Row) uint: stmp\n", "E108")
+        def signatures(*flags):
+            output = [subprocess.check_output([exe.resolve(), "sigs", *flags, "api.qq"], cwd=folder, env=env,
+                                              text=True, timeout=20) for exe in (args.qqc, args.qq)]
+            assert output[0] == output[1], output
+            return output[0]
+
+        assert "struct Window<T> {pkg Name: T, pkg size}" in signatures()
+        for public in (False, True):
+            output = signatures("--json", "--layout", *(["--pub"] if public else []))
+            structs = {s["name"]: s.get("fields", []) for s in json.loads(output)["modules"][0]["structs"]}
+            names = [(f["name"], f["offset"]) for f in structs["Row"]]
+            assert names == ([("n", 0), ("last", 24)] if public else
+                             [("n", 0), ("stamp", 8), ("count", 16), ("last", 24)]), names
+            assert [f["name"] for f in structs["Box"] if f.get("pkg")] == ([] if public else ["item"])
+    print("PASS module and package field access, initialization, reflection and signatures in both compilers")
 
 
 if __name__ == "__main__":

@@ -22,8 +22,8 @@ fn drain_typed<T>(
     }
 }
 
-fn mk_field(name: String, ty: TypeExpr, _: bool, span: Span) -> FieldDecl {
-    FieldDecl { name, ty, span }
+fn mk_field(name: String, ty: TypeExpr, is_pkg: bool, span: Span) -> FieldDecl {
+    FieldDecl { name, ty, is_pkg, span }
 }
 
 fn mk_param(name: String, ty: TypeExpr, use_fields: bool, span: Span) -> Param {
@@ -167,7 +167,7 @@ impl Parser<'_> {
                 {
                     let fsp = self.cur().span;
                     let ty = self.parse_type();
-                    fields.push(FieldDecl { name: format!("_{}", fields.len()), ty, span: self.span_from(fsp) });
+                    fields.push(mk_field(format!("_{}", fields.len()), ty, false, self.span_from(fsp)));
                     self.eat(&TokKind::Comma);
                 } else {
                     self.parse_field_group(&mut fields, true);
@@ -297,26 +297,25 @@ impl Parser<'_> {
     /// Parses `a b c` (default uint), `a b c u16`, `a: u16`, `ident byte[16]`, or `p *Task`.
     fn parse_field_group(&mut self, out: &mut Vec<FieldDecl>, stop_at_rparen: bool) {
         let mut pending = Vec::new();
-        while !self.at_stmt_end()
-            && !self.at(&TokKind::RBrace)
-            && !(stop_at_rparen && self.at(&TokKind::RParen))
-        {
+        let mut is_pkg = false;
+        while !self.at_stmt_end() && !self.at(&TokKind::RBrace) && !(stop_at_rparen && self.at(&TokKind::RParen)) {
             if !pending.is_empty() && (self.eat(&TokKind::Colon) || self.starts_explicit_type()) {
                 let ty = self.parse_type_in(true);
                 drain_typed(&mut pending, ty, out, mk_field);
                 self.eat(&TokKind::Comma);
                 return;
             }
-            if self.at_ident() {
-                let (n, sp) = self.expect_ident("field name");
-                pending.push((n, false, sp));
-                self.eat(&TokKind::Comma);
-            } else {
-                if pending.is_empty() {
-                    self.expected("E011", "field name");
-                }
+            if !self.at_ident() {
+                if pending.is_empty() { self.expected("E011", "field name"); }
                 break;
             }
+            // An explicit type after `pkg` keeps it a field name. A modifier lasts through this group.
+            if !stop_at_rparen && self.at_clause_kw("pkg", false) && matches!(self.peek(1).kind, TokKind::Ident(_))
+                && (self.peek(2).kind == TokKind::Colon || !self.starts_type_at(self.pos + 1)
+                    || self.peek(2).kind == TokKind::LBrack && self.peek(3).kind == TokKind::RBrack) { self.bump(); is_pkg = true; }
+            let (n, sp) = self.expect_ident("field name");
+            pending.push((n, is_pkg, sp));
+            self.eat(&TokKind::Comma);
         }
         drain_typed(&mut pending, default_uint(), out, mk_field);
     }

@@ -127,13 +127,14 @@ impl Checked {
             Decl::Struct { name, type_params, packed, fields, .. } => {
                 let pk = if *packed { "packed " } else { "" };
                 if !type_params.is_empty() {
-                    let fs = fmt_names(fields.iter().filter(|f| show_member(opts, &f.name))
-                        .map(|f| named(&f.name, fmt_type_expr(&self.program.arena, &f.ty))), opts.layout, false);
+                    let fs = fmt_names(fields.iter().filter(|f| !opts.only_pub || f.is_public()).map(|f| Named {
+                        is_pkg: f.is_pkg, ..named(&f.name, fmt_type_expr(&self.program.arena, &f.ty))
+                    }), opts.layout, false);
                     return Some(format!("{pk}struct {name}<{}> {{{}}}", type_params.join(", "), fs));
                 }
                 let si = self.types.structs.iter().find(|s| s.module == mi && s.name == *name && !s.name.contains('$'))?;
-                let fs = fmt_names(si.fields.iter().filter(|f| show_member(opts, &f.name)).map(|f| Named {
-                    offset: opts.layout.then_some(f.offset), ..named(&f.name, self.types.display(f.ty))
+                let fs = fmt_names(si.fields.iter().zip(fields).filter(|(_, d)| !opts.only_pub || d.is_public()).map(|(f, d)| Named {
+                    is_pkg: d.is_pkg, offset: opts.layout.then_some(f.offset), ..named(&f.name, self.types.display(f.ty))
                 }), opts.layout, false);
                 Some(if opts.layout { format!("{pk}struct {name}({}/{}) {{{}}}", si.layout.size, si.layout.align, fs) }
                     else { format!("{pk}struct {name} {{{}}}", fs) })
@@ -190,30 +191,39 @@ struct Named<'a> {
     ty: String,
     offset: Option<u64>,
     use_fields: bool,
+    is_pkg: bool,
     default: Option<String>,
 }
 
 fn named(name: &str, ty: String) -> Named<'_> { Named { name, ty, ..Default::default() } }
 
+// `pkg Name` on its own declares a field named `pkg` of type `Name`.
+fn pkg_colon(p: &Named<'_>) -> bool {
+    p.is_pkg && (crate::parser::is_upper_ident(p.name) || crate::types::is_scalar_type_name(p.name))
+}
+
 // An untyped name inherits the next explicit type. Only a trailing uint can stand alone.
 fn fmt_names<'a>(items: impl Iterator<Item = Named<'a>>, keep_uint: bool, params: bool) -> String {
     let mut out = String::new();
     let mut items = items.peekable();
+    let mut in_pkg = false;
     while let Some(p) = items.next() {
         // A bare effect name after a callback's `uses` extends its effect list.
-        let keep = !p.use_fields && p.default.is_none() && Effects::from_name(p.name).is_some()
+        let keep = pkg_colon(&p) || !p.use_fields && p.default.is_none() && Effects::from_name(p.name).is_some()
             && out.rsplit(' ').find(|w| Effects::from_name(w).is_none()) == Some("uses");
         if !out.is_empty() { out.push_str(", "); }
         if p.use_fields { out.push_str("use "); }
+        if p.is_pkg && !in_pkg { out.push_str("pkg "); }
         out.push_str(p.name);
         if let Some(off) = p.offset { out.push_str(&format!("@{off}")); }
         let uint = matches!(&*p.ty, "uint" | "u64");
         let next = items.peek();
         let grouped = p.offset.is_none() && !p.use_fields && p.default.is_none()
-            && next.is_some_and(|n| !n.use_fields && n.ty == p.ty && (uint || n.default.is_none()));
+            && next.is_some_and(|n| !n.use_fields && n.is_pkg == p.is_pkg && !pkg_colon(n) && n.ty == p.ty && (uint || n.default.is_none()));
+        in_pkg = p.is_pkg && grouped && !keep;
         if keep || !grouped && (keep_uint || !uint || (next.is_some() && p.default.is_none())) {
             let bracket = p.offset.is_none() && p.ty.starts_with('[') && (!params || !p.ty.starts_with("[]"));
-            if bracket || params && p.name == "use" && !p.use_fields { out.push(':'); }
+            if bracket || p.offset.is_none() && pkg_colon(&p) || params && p.name == "use" && !p.use_fields { out.push(':'); }
             out.push(' '); out.push_str(&p.ty);
         }
         if let Some(d) = p.default { out.push_str(" = "); out.push_str(&d); }

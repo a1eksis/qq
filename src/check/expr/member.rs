@@ -196,10 +196,17 @@ impl Checker<'_> {
         ty
     }
 
+    pub(in crate::check) fn field_hidden(&self, from: usize, sid: StructId, idx: usize) -> bool {
+        let si = &self.types.structs[sid.0 as usize];
+        si.module != from && !si.name.starts_with("__tup$")
+            && (si.fields[idx].name.starts_with('_')
+                || self.pkg_fields.contains(&(sid, idx)) && self.modules[si.module].outside(&self.modules[from]))
+    }
+
     // Resolve the slot before checking visibility. Positional literals have no field name.
     fn check_field_privacy(&mut self, ctx: &FnCtx, sid: StructId, idx: usize, span: Span) {
         let si = &self.types.structs[sid.0 as usize];
-        if ctx.report && si.module != ctx.module && si.fields[idx].name.starts_with('_') && !si.name.starts_with("__tup$") {
+        if ctx.report && self.field_hidden(ctx.module, sid, idx) {
             self.privacy_error(si.module, &si.fields[idx].name.clone(), span);
             // A shorthand key and its implicit read share a token.
             if let [.., prev, last] = self.diags.items.as_slice()

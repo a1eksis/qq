@@ -59,7 +59,9 @@ impl<'a> Choice<'a> {
                 self.add(n);
             }
         } else {
-            for f in &info.fields { if visible(&f.name) { self.add(&f.name); } }
+            for (i, f) in info.fields.iter().enumerate() {
+                if !c.field_hidden(ctx.module, sid, i) { self.add(&f.name); }
+            }
         }
     }
 }
@@ -176,12 +178,11 @@ impl Checker<'_> {
         }
         // A private field in a nearer `with` can hide an otherwise visible spelling.
         if module.is_none() && !choice.ambiguous && let Some(n) = choice.hit.as_deref()
-            && n.starts_with('_') && ctx.binding(n).is_none()
-            && let Some(im @ ImplicitField::WithField(_, sid, _)) = self.lookup_implicit_field(ctx, n)
-            && (!call || self.callable_field(self.implicit_field_ty(im)))
+            && ctx.binding(n).is_none()
+            && let Some(im @ ImplicitField::WithField(_, sid, i)) = self.lookup_implicit_field(ctx, n)
+            && self.field_hidden(ctx.module, sid, i) && (!call || self.callable_field(self.implicit_field_ty(im)))
         {
-            let info = &self.types.structs[sid.0 as usize];
-            if info.module != ctx.module && !info.name.starts_with("__tup$") { choice.hit = None; }
+            choice.hit = None;
         }
         if module.is_none() && !call && name == "move" && choice.hit.is_none()
             && let Some(tail) = self.sm.files.get(span.file.0 as usize).and_then(|f| f.src.get(span.end as usize..))

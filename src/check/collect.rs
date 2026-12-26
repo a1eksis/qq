@@ -27,6 +27,7 @@ pub(super) struct Checker<'a> {
     pub enum_map: Vec<FxMap<String, EnumId>>,
     pub iface_map: Vec<FxMap<String, IfaceId>>,
     pub struct_spans: Vec<Span>,
+    pub pkg_fields: FxSet<(StructId, usize)>,
     pub enum_spans: Vec<Span>,
     pub fn_map: Vec<FxMap<String, FnId>>,
     pub method_map: Vec<FxMap<String, FnId>>,
@@ -113,7 +114,7 @@ pub fn check_with_opts(program: Program, sm: &SourceMap, diags: &mut DiagBag, op
         err_aliases: FxMap::default(), known_aliases: FxSet::default(),
         dup_decls: FxSet::default(), mod_names: FxMap::default(), modules: &[],
         mod_aliases: vec_fx(nm), struct_map: vec_fx(nm), enum_map: vec_fx(nm), iface_map: vec_fx(nm),
-        struct_spans: Vec::new(), enum_spans: Vec::new(), fn_map: vec_fx(nm),
+        pkg_fields: FxSet::default(), struct_spans: Vec::new(), enum_spans: Vec::new(), fn_map: vec_fx(nm),
         method_map: Vec::new(), enum_method_map: FxMap::default(), global_map: vec_fx(nm), extern_map: vec_fx(nm),
         generic_structs: vec_fx(nm), generic_enums: vec_fx(nm), generic_fns: vec_fx(nm),
         generic_methods: FxMap::default(), mono_structs: FxMap::default(), mono_enums: FxMap::default(),
@@ -359,6 +360,7 @@ impl Checker<'_> {
             let fl = self.types.layout(ty);
             let fa = if packed { 1 } else { fl.align.max(1) };
             off = align_up(off, fa);
+            if f.is_pkg { self.pkg_fields.insert((sid, infos.len())); }
             infos.push(StructFieldInfo { name: f.name.clone(), ty, offset: off });
             match off.checked_add(fl.size) { Some(n) if n <= MAX_TYPE_BYTES => off = n, _ => { ovf = true; off = MAX_TYPE_BYTES; } }
             max_align = max_align.max(fa);

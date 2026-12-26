@@ -217,12 +217,12 @@ _bare_effect(sb *Buf, name str) bool:
   s = head
 
 // A bare [ after a field name can start an anonymous type or end a name group early.
-_field_type(sb *Buf, ty str) uses alloc:
- if str.starts_with(ty, "["): sb.push_byte(':')
+_field_type(sb *Buf, ty str, colon bool=false) uses alloc:
+ if colon || str.starts_with(ty, "["): sb.push_byte(':')
  sb.push_byte(' '); sb.push(ty)
 
-ast_field_type(ctx const *Ctx, ty uint, sb *Buf) uses alloc:
- if _prefix_array(ctx, ty) || ty!=NO && ctx.tys[ty].kind==TE_SLICE && !ctx.tys[ty].flag: sb.push_byte(':')
+ast_field_type(ctx const *Ctx, ty uint, sb *Buf, colon bool=false) uses alloc:
+ if colon || _prefix_array(ctx, ty) || ty!=NO && ctx.tys[ty].kind==TE_SLICE && !ctx.tys[ty].flag: sb.push_byte(':')
  sb.push_byte(' '); fmt_te_to(ctx, ty, sb)
 
 _param_type_sep(sb *Buf, name str, marker, prefix bool) uses alloc:
@@ -296,22 +296,24 @@ _fmt_decl_ex(sm *Sema, mi uint, dl Decl, layout, incl_gen, only_pub bool, sb *Bu
    if si.is_packed: sb.push("packed ")
    sb.push("struct "); sb.push(si.name)
    if layout { sb.push_byte('('); sb.push_u64(si.size); sb.push_byte('/'); sb.push_u64(si.align); sb.push_byte(')') }
-   sb.push(" {"); first = true
+   sb.push(" {"); first = true; in_pkg=false
    for i..si.f_n:
-    f = sm.sfields[si.f_s + i]
-    if only_pub && is_priv(f.name): continue
-    keep = !first && !layout && _bare_effect(sb, f.name)
+    f = sm.sfields[si.f_s + i]; d=sm.ctx.fields[dl.c+i]
+    if only_pub && !d.is_public(): continue
+    colon=_pkg_colon(d)
+    keep = colon || !first && !layout && _bare_effect(sb, f.name)
     if !first: sb.push(", ")
+    if d.is_pkg && !in_pkg: sb.push("pkg ")
     first = false; sb.push(f.name)
     if layout { sb.push_byte('@'); sb.push_u64(f.off); sb.push_byte(' '); sb.push(sm.fmt_ty(f.ty)) }
     else:
-     ni = i + 1
-     while ni < si.f_n && only_pub && is_priv(sm.sfields[si.f_s + ni].name): ni++
-     has_nx = ni < si.f_n
-     if keep || !(has_nx && sm.sfields[si.f_s + ni].ty == f.ty) && (f.ty != T_U64 || has_nx): _field_type(sb, sm.fmt_ty(f.ty))
+     ni=_next_field(sm.ctx,dl,i,only_pub)
+     grouped=ni<si.f_n && _same_scope(sm.ctx.fields[dl.c+ni],d) && sm.sfields[si.f_s+ni].ty==f.ty
+     in_pkg=d.is_pkg && grouped && !keep
+     if keep || !grouped && (f.ty!=T_U64 || ni<si.f_n): _field_type(sb,sm.fmt_ty(f.ty),colon)
    sb.push_byte('}'); return true
  elif k == DK_STRUCT && dl.b > 0 && incl_gen:
-  return fmt_ast_struct(sm.ctx, dl, only_pub, true, sb)
+  return fmt_ast_struct(sm.ctx, dl, only_pub, layout, sb)
  elif k==DK_ENUM&&dl.b>0&&incl_gen: return doc.fmt_ast_decl_to(sm.ctx,dl,only_pub,sb)
  elif k == DK_ENUM && dl.b == 0:
   if eid = sm.enum_map.get(key_mi(&sm.ctx.sp, mi, dl.name)):
@@ -393,19 +395,30 @@ fmt_ast_params(ctx const *Ctx, ps, pn uint, keep_uint bool, sb *Buf) uses alloc:
   if p.def_e != NO { sb.push(" = "); doc_expr.write(ctx, p.def_e, 0, sb) }
  sb.push_byte(')')
 
+// `pkg Name` on its own declares a field named `pkg` of type `Name`.
+_pkg_colon(f Field) bool: f.is_pkg && (is_upper(f.name) || is_scalar_name(f.name))
+_same_scope(nx,f Field) bool: nx.is_pkg==f.is_pkg && !_pkg_colon(nx)
+
+_next_field(ctx const *Ctx,dl Decl,i uint,only_pub bool) uint:
+ i++
+ while i<dl.d && only_pub && !ctx.fields[dl.c+i].is_public(): i++
+ i
+
 fmt_ast_struct(ctx const *Ctx, dl Decl, only_pub, keep_uint bool, sb *Buf) bool uses alloc:
  if dl.flag: sb.push("packed ")
- sb.push("struct "); sb.push(dl.name); push_targs(ctx, dl.a, dl.b, sb); sb.push(" {"); first = true
+ sb.push("struct "); sb.push(dl.name); push_targs(ctx, dl.a, dl.b, sb); sb.push(" {"); first = true; in_pkg=false
  for i..dl.d:
   fl = ctx.fields[dl.c + i]
-  if only_pub && is_priv(fl.name): continue
-  keep = !first && _bare_effect(sb, fl.name)
+  if only_pub && !fl.is_public(): continue
+  colon=_pkg_colon(fl)
+  keep = colon || !first && _bare_effect(sb, fl.name)
   if !first: sb.push(", ")
+  if fl.is_pkg && !in_pkg: sb.push("pkg ")
   first = false; sb.push(fl.name)
-  ni = i + 1
-  while ni < dl.d && only_pub && is_priv(ctx.fields[dl.c + ni].name): ni++
-  has_nx = ni < dl.d
-  if keep || !(has_nx && _te_eq(ctx, fl.ty, ctx.fields[dl.c + ni].ty)) && (keep_uint || !is_uint_te(ctx, fl.ty) || has_nx): ast_field_type(ctx, fl.ty, sb)
+  ni=_next_field(ctx,dl,i,only_pub)
+  grouped=ni<dl.d && _same_scope(ctx.fields[dl.c+ni],fl) && _te_eq(ctx,fl.ty,ctx.fields[dl.c+ni].ty)
+  in_pkg=fl.is_pkg && grouped && !keep
+  if keep || !grouped && (keep_uint || !is_uint_te(ctx,fl.ty) || ni<dl.d): ast_field_type(ctx,fl.ty,sb,colon)
  sb.push_byte('}'); true
 
 // --- JSON formatters (checked) ---

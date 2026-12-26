@@ -1,6 +1,7 @@
 pub(crate) mod visit;
 mod ops;
 mod visibility;
+pub use visibility::FieldDecl;
 pub use ops::{AssignOp, BinOp, UnOp};
 
 use crate::span::{FileId, Span};
@@ -165,13 +166,6 @@ pub struct IfaceMethod {
 pub struct EnumVariant {
     pub name: String,
     pub fields: Vec<FieldDecl>,
-    pub span: Span,
-}
-
-#[derive(Debug, Clone)]
-pub struct FieldDecl {
-    pub name: String,
-    pub ty: TypeExpr,
     pub span: Span,
 }
 

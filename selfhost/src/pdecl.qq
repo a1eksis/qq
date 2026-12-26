@@ -23,6 +23,8 @@ parse_mod(p *Parser,name str) uint uses alloc mem io:
      has_pkg=true
      d.is_pkg=true
      if d.kind==DK_FN: p.ctx.fndecls[d.a].is_pkg=true
+    elif !has_pkg && d.kind==DK_STRUCT:
+     for i..d.d: if p.ctx.fields[d.c+i].is_pkg { has_pkg=true; break }
     p.ctx.decls.push(d)
   p.skip_nl()
   if p.pos==bef && !p.at(TK_EOF) { p.bump(); p.recover_line() }
@@ -330,14 +332,18 @@ _parse_def_e(p *Parser) uint:
  e
 
 _parse_field_grp(p *Parser, stop_rp bool):
- fm = p.ctx.fields.len; typed = false
+ fm = p.ctx.fields.len; typed = false; is_pkg = false
  while !p.at_stmt_end() && !p.at(TK_RBRACE) && !(stop_rp && p.at(TK_RPAREN)):
   if p.ctx.fields.len > fm && (p.eat(TK_COLON) || p.starts_ty()) { typed = true; break }
   if !p.at_id():
    if p.ctx.fields.len == fm: diag_hints.expected(p,"field name","E011")
    break
+  // An explicit type after `pkg` keeps it a field name. A modifier lasts through this group.
+  if !stop_rp && p.at_clause_kw("pkg",false) && p.peek_kind(1)==TK_IDENT:
+   if p.peek_kind(2)==TK_COLON || !p.starts_ty_at(p.pos+1) || (p.peek_kind(2)==TK_LBRACK && p.peek_kind(3)==TK_RBRACK):
+    p.bump(); is_pkg=true
   line = p.cur_line(); col = p.cur_col(); name = p.bump_str()
-  p.ctx.fields.push(Field{=name line col})
+  p.ctx.fields.push(Field{=name line col is_pkg})
   _=p.eat(TK_COMMA)
  if p.ctx.fields.len == fm: return
  ty = if typed: p.parse_ty(true) else: p.def_uint()

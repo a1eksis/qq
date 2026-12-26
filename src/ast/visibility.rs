@@ -1,4 +1,16 @@
-use super::{Decl, Module};
+use super::{Decl, Module, Span, TypeExpr};
+
+#[derive(Debug, Clone)]
+pub struct FieldDecl {
+    pub name: String,
+    pub ty: TypeExpr,
+    pub is_pkg: bool,
+    pub span: Span,
+}
+
+impl FieldDecl {
+    pub(crate) fn is_public(&self) -> bool { !self.is_pkg && !self.name.starts_with('_') }
+}
 
 impl Decl {
     fn name_and_pkg(&self) -> Option<(&str, bool)> {

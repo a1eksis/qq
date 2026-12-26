@@ -1,4 +1,4 @@
-use super::{SigsOpts, fmt_type_expr, show_member, show_mod};
+use super::{SigsOpts, fmt_type_expr, show_mod};
 use crate::ast::{Arena, Decl, FieldDecl, FnDecl, TypeExpr};
 use crate::check::Checked;
 use crate::span::json_esc;
@@ -87,13 +87,12 @@ impl Checked {
                         let fs: Vec<_> = if type_params.is_empty() {
                             let Some(si) = self.types.structs.iter().find(|s| s.module == mi && s.name == *name) else { continue };
                             if opts.layout { parts.push(format!("\"size\":{},\"align\":{}", si.layout.size, si.layout.align)); }
-                            si.fields.iter().filter(|f| show_member(opts, &f.name)).map(|f| {
-                                if opts.layout { format!("{{{},\"offset\":{},{}}}", json_kv("name", &f.name), f.offset, json_kv("ty", &self.types.display(f.ty))) }
-                                else { json_param(&f.name, &self.types.display(f.ty), false, None) }
+                            si.fields.iter().zip(fields).filter(|(_, d)| !opts.only_pub || d.is_public()).map(|(f, d)| {
+                                json_field(d, &self.types.display(f.ty), opts.layout.then_some(f.offset))
                             }).collect()
                         } else {
                             parts.push(format!("\"type_params\":{}", json_str_arr(type_params.iter().map(String::as_str))));
-                            json_fields(&self.program.arena, fields.iter().filter(|f| show_member(opts, &f.name)))
+                            json_fields(&self.program.arena, fields.iter().filter(|f| !opts.only_pub || f.is_public()))
                         };
                         if !fs.is_empty() { parts.push(format!("\"fields\":[{}]", fs.join(","))); }
                         structs.push(self.json_item(mi, name, &parts.join(",")));
@@ -171,7 +170,13 @@ fn json_str_arr<'a>(items: impl IntoIterator<Item = &'a str>) -> String {
 fn json_kv(k: &str, v: &str) -> String { format!("\"{k}\":\"{}\"", json_esc(v)) }
 
 fn json_fields<'a>(arena: &Arena, fields: impl IntoIterator<Item = &'a FieldDecl>) -> Vec<String> {
-    fields.into_iter().map(|f| json_param(&f.name, &fmt_type_expr(arena, &f.ty), false, None)).collect()
+    fields.into_iter().map(|f| json_field(f, &fmt_type_expr(arena, &f.ty), None)).collect()
+}
+
+fn json_field(f: &FieldDecl, ty: &str, offset: Option<u64>) -> String {
+    let scope = if f.is_pkg { ",\"pkg\":true" } else { "" };
+    let off = offset.map(|n| format!(",\"offset\":{n}")).unwrap_or_default();
+    format!("{{{}{scope}{off},{}}}", json_kv("name", &f.name), json_kv("ty", ty))
 }
 
 fn json_param(name: &str, ty: &str, uf: bool, default: Option<String>) -> String {

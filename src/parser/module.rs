@@ -33,6 +33,8 @@ pub fn parse_module(name: String, file: FileId, tokens: &[Token], arena: &mut Ar
                         _ => unreachable!(),
                     }
                     has_pkg = true;
+                } else if !has_pkg && let Decl::Struct { fields, .. } = &d {
+                    has_pkg = fields.iter().any(|f| f.is_pkg);
                 }
                 decls.push(d);
             }

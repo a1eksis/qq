@@ -154,8 +154,7 @@ _fields(c Choice,fc const *chk.FnCtx,sid uint,call bool) Choice:
  if call: return _decls(c,fc,s.module,if s.is_mono: s.orig_name else: s.name,true)
  else:
   for i..s.f_n:
-   f=&sm.sfields[s.f_s+i]
-   if s.module==fc.module||!pool.is_priv(f.name): c=_add(c,f.name)
+   if !safety_chk.field_hidden(sm,fc.module,sid,i): c=_add(c,sm.sfields[s.f_s+i].name)
  c
 
 // After name resolution fails, distinguish a nested handler from an unbound tag.
@@ -178,11 +177,11 @@ name(fc *chk.FnCtx,ex Expr,mi uint,call bool) uses io mem alloc:
    for i..fc.withs.len: c=_fields(c,fc,fc.withs[i].sid,false)
  c=_decls(c,fc,if mi==NO: fc.module else: mi,"",call)
  // A private field in a nearer `with` can hide an otherwise visible spelling.
- if mi==NO && !c.ambiguous && pool.is_priv(c.hit) && fc.lookup(c.hit)==NO && closure.lookup_capture(fc,c.hit)==NO:
+ if mi==NO && !c.ambiguous && c.hit.len>0 && fc.lookup(c.hit)==NO && closure.lookup_capture(fc,c.hit)==NO:
   wi=cexpr.find_with_field(fc,c.hit)
   if wi!=NO && (!call || ccall.implicit_field(fc,c.hit,true)!=NO):
-   owner=fc.sm.structs[fc.withs[wi].sid].module
-   if owner!=fc.module && owner!=NO: c.hit=""
+   sid=fc.withs[wi].sid
+   if safety_chk.field_hidden(fc.sm,fc.module,sid,fc.sm.field_idx(sid,c.hit)): c.hit=""
  if mi==NO && !call && ex.s=="move" && c.hit.len==0:
   if start=name_start(fc.sm.ctx,ex):
    tail=fc.sm.ctx.files[ex.file].src[start+ex.s.len..]

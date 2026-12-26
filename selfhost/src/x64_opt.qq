@@ -1,7 +1,7 @@
 /// x86-64 peephole & codegen optimizations: immediate ALU/shifts, const mul strength reduction,
 /// magic-number unsigned/signed div & rem, fused compare+jcc, SIB indexed load/store, and direct local assigns.
 
-import ast.*; import tys.*; import x64_asm.*; import x64_gen.*; import x64_reg.*; import x64_stack_idx; import x64_narrow_logic
+import ast.*; import tys.*; import x64_asm.*; import x64_gen.*; import x64_reg.*; import x64_stack_idx; import x64_narrow_logic; import x64_mul_add
 fits_i32(v uint) bool: v <= 0x7fffffff || v >= 0xffffffff80000000
 const_u64(sm *Sema, eid uint) bk_util.OptU: bk_util.const_u64(sm, eid)
 
@@ -139,6 +139,7 @@ try_bin_opt(g *XGen, op, lhs, rhs, cty uint) bool uses alloc mem:
  ve, rk, is32 = bk_util.match_rot(g.sm, op, lhs, rhs, cty)
  if ve != NO { lr = _lhs_reg(g, ve); g.a.mov_rr(RAX, lr); if is32: g.a.ror32_i(RAX, rk) else: g.a.ror_i(RAX, rk); return true }
  if x64_opt3.try_lea_bin(g, op, lhs, rhs, cty, RAX): return true
+ if op == BO_ADD && ct.kind == K_INT && x64_mul_add.try_emit(g, lhs, rhs, cty): return true
  rc = const_u64(g.sm, rhs)
  if rc.ok:
   if op == BO_SHL || op == BO_SHR { lr = _lhs_reg(g, lhs); g.a.mov_rr(RAX, lr); if op == BO_SHL: g.a.shl_i(RAX, rc.v) elif sg: g.a.sar_i(RAX, rc.v) else: g.a.shr_i(RAX, rc.v); norm_reg(g, RAX, cty); return true }

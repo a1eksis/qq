@@ -1,0 +1,29 @@
+import ast.*; import tys.*; import x64_asm.*; import x64_gen.*; import x64_reg.*
+
+_neg_factor(g *XGen, mult, ty uint) (uint, uint):
+ sm = g.sm; ex = sm.ctx.exprs[mult]
+ if ex.kind != EK_BINARY || ex.a != BO_MUL || sm.einfo[mult].ty != ty: return (0, 0)
+ if drop_plan.expr_acts(sm, mult).1 > 0 || drop_plan.has_temp(sm, mult): return (0, 0)
+ for flip..2:
+  operand = if flip == 0: ex.b else: ex.c
+  factor = if flip == 0: ex.c else: ex.b
+  c = bk_util.const_u64(sm, factor)
+  if !c.ok || !x64_opt.is_trap_free(sm, factor): continue
+  t = sm.tys[ty]; t.flag = true
+  k = 0 - bk_util.norm_const(c.v, t)
+  if !(k in 3,5,9): continue
+  r = pinned_read(g, operand)
+  if r != 0 && r != R13: return (r, if k == 3: 1 elif k == 5: 2 else: 3)
+ (0, 0)
+
+// The addend can be evaluated first because the product reads a pinned value
+// and a constant. Preserve the result width with the usual subtract emitter.
+pkg try_emit(g *XGen, lhs, rhs, ty uint) bool uses alloc mem:
+ r, scale = _neg_factor(g, lhs, ty)
+ addend = rhs
+ if r == 0 { r, scale = _neg_factor(g, rhs, ty); addend = lhs }
+ if r == 0 || g.sm.einfo[addend].ty != ty || !x64_opt.is_trap_free(g.sm, addend): return false
+ x64_expr.emit_val(g, addend, 0)
+ g.a.lea_idx(RCX, r, r, scale, 0)
+ x64_opt4.emit_alu_reg(g, BO_SUB, RAX, RCX, ty)
+ true

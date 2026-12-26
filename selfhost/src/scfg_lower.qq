@@ -80,6 +80,8 @@ _tail_copy(w *LowerWalk, s, n, dst, eid uint, take bool, returning bool=false) u
  _leave_scope(w,dm,lm)
 
 _catch_expr(w *LowerWalk, eid,res uint, take bool) uses alloc mem io:
+ // A discarded catch may handle an error without writing this iteration's result.
+ if w.block!=w.cfg.entry: expr_op(w,SC_UNINIT,0,eid,NO,NO,res,0,0,0,1)
  ex=w.sm.ctx.exprs[eid]; val=_expr(w,ex.a,take); join=new_block(w); probe_blk=w.block
  for i..ex.c:
   ar=w.sm.ctx.carms[ex.b+i]; body=new_block(w); next=new_block(w)
@@ -87,9 +89,7 @@ _catch_expr(w *LowerWalk, eid,res uint, take bool) uses alloc mem io:
   w.block=body; _tail_copy(w,ar.b_s,ar.b_n,res,eid,take)
   if !w.cfg.blocks[w.block].closed: expr_goto(w,join,eid)
   probe_blk=next
- // The success edge carries the original value. Handled errors already wrote their own tails.
- w.block=probe_blk; branch_value(w,eid,ex.a,val,res,take); expr_goto(w,join,eid)
- w.block=join
+ w.block=probe_blk; branch_value(w,eid,ex.a,val,res,take); expr_goto(w,join,eid); w.block=join
 
 // A cast or the first operand of ? and ?? is evaluated before dispatch.
 _operand(w *LowerWalk, eid uint, take bool, returning bool=false) uint uses alloc mem io:

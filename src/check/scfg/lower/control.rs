@@ -245,6 +245,10 @@ impl<'a> Walker<'a> {
             mut arms: impl ExactSizeIterator<Item = (&'a [StmtId], Option<(&'a Pattern, Span)>)>, dispatch: Dispatch, output: Option<Tail>) {
         let catch = matches!(dispatch, Dispatch::Catch);
         let input = if catch {
+            // A discarded catch may handle an error without writing this iteration's result.
+            if self.block != self.cfg.entry && let (Ok(e), Some(out)) = (site, output) {
+                self.expr_op(e, op(SC_UNINIT).data(SC_NO, SC_NO, out.dst).flag(true));
+            }
             let value = self.input(scrut, output.is_some_and(|o| o.take));
             MatchInput { source: value, value, temporary: false, projection: None }
         } else { self.match_input(scrut, arms.len() != 0) };

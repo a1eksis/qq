@@ -114,6 +114,23 @@ f(p,q *R) uint:
 
 
 def prefix_cases():
+    # A handler can fall through without producing a result. Its writes still affect live loans.
+    catch = """get(p *uint,i uint) *uint!bad:
+ i!=0 else bad
+ p
+run():
+ for i..2:
+  a=0
+  b=0
+"""
+    discard = "  _=get(&a,i) !bad: b=1\n"
+    yield "discarded_catch", catch + discard, []
+    yield "discarded_catch_write", catch + "  v=&b\n" + discard + "  _=*v\n", [
+        ("E130", (10, 6), (8, 5), (9, 21))]
+    for side, column in (("a", 9), ("b", 21)):
+        yield "catch_result_" + side, catch + f"  v=get(&a,i) !bad: &b\n  {side}=1\n  _=*v\n", [
+            ("E130", (10, 6), (8, column), (9, 3))]
+
     # Full array slices keep their fixed extent, including zero elements.
     copy = """copy(src const []byte,dst []byte):
  if src.len>0 && dst.len>0: dst[0]=src[0]

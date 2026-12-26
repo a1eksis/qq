@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Check adjacent heap reuse and the remaining free space in both interpreters."""
+"""Check heap reuse under pressure in both interpreters."""
 
 import argparse
 import os
@@ -56,8 +56,35 @@ _reuse_tail(count uint) uses alloc io:
  assert(guard[0]==55)
  puts("tail live")
 
+_seed_frontier(single,blocked bool) vec.Vec<byte> uses alloc:
+ use left=vec.with_cap<byte>(if single: 8*MIB else: 4*MIB)
+ use right=vec.with_cap<byte>(if single: 0 else: 4*MIB)
+ left.push(9)
+ if !single: right.push(17)
+ assert(left[0]==9)
+ if !single: assert(right[0]==17)
+ if blocked: return vec.with_cap<byte>(MIB)
+ vec.new<byte>()
+
+_frontier(single,blocked bool) uses alloc io:
+ use prefix=vec.with_cap<byte>(MIB)
+ prefix.push(31)
+ use guard=_seed_frontier(single,blocked)
+ if blocked: guard.push(27)
+ puts("frontier seeded")
+ use large=vec.zeros<byte>(11*MIB)
+ large[0]=42; large[11*MIB-1]=51
+ use suffix=vec.zeros<byte>(MIB)
+ suffix[0]=61
+ assert(prefix[0]==31 && large[0]==42 && large[11*MIB-1]==51 && suffix[0]==61)
+ if blocked: assert(guard[0]==27)
+ puts("frontier reused")
+
 main() uses alloc io:
  arg=os.argv(1)
+ if arg=="frontier" || arg=="frontier-single" || arg=="frontier-guard":
+  _frontier(arg=="frontier-single",arg=="frontier-guard")
+  return
  if arg=="tail" { _reuse_tail(5*MIB); return }
  if arg=="tail-overflow" { _reuse_tail(5*MIB+1); return }
  split=arg=="split"
@@ -95,7 +122,12 @@ def main():
             assert (tail.returncode, tail.stdout, tail.stderr) == (0, b"seeded\nfirst live\ntail live\n", b""), (name, tail)
             overflow = subprocess.run([*cmd, "--", "tail-overflow"], cwd=ROOT, env=settings, capture_output=True, timeout=30)
             assert overflow.returncode == 1 and overflow.stdout == b"seeded\nfirst live\n" and oom in overflow.stderr, (name, overflow)
-            print(f"PASS {name} adjacent, split and retained heap ranges")
+            for mode in ("frontier", "frontier-single"):
+                case = subprocess.run([*cmd, "--", mode], cwd=ROOT, env=settings, capture_output=True, timeout=30)
+                assert (case.returncode, case.stdout, case.stderr) == (0, b"frontier seeded\nfrontier reused\n", b""), (name, mode, case)
+            guard = subprocess.run([*cmd, "--", "frontier-guard"], cwd=ROOT, env=settings, capture_output=True, timeout=30)
+            assert guard.returncode == 1 and guard.stdout == b"frontier seeded\n" and oom in guard.stderr, (name, guard)
+            print(f"PASS {name} adjacent, split, retained and frontier heap ranges")
 
 
 if __name__ == "__main__":

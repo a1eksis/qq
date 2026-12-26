@@ -159,7 +159,7 @@ _quar_pop(vm *Vm, need uint) uint:
    return ci
  NO
 
-_quar_coalesce(vm *Vm, need uint) uint uses alloc:
+_quar_coalesce(vm *Vm, need uint) uint uses alloc mem:
  first = NO; start = 0; end = 0
  for ci..vm.chunks.len:
   step(vm); if vm.flow != FL_NONE: return NO
@@ -169,13 +169,15 @@ _quar_coalesce(vm *Vm, need uint) uint uses alloc:
   if first == NO || c.off != end { first = ci; start = c.off }
   end = c.off + c.cap + _REDZONE
   cap = end - start - _REDZONE
-  if cap < need: continue
+  extend = cap < need && end == vm.hp && need - cap <= MEM_END - end
+  if cap < need && !extend: continue
   step_n(vm, ci - first + vm.quar.len - vm.quar_head)
   if vm.flow != FL_NONE: return NO
+  if extend: grow_storage(vm, start + need + _REDZONE)
   // Keep descriptor IDs stable and put the live range at the last matching address.
-  keep_tail = first < ci && cap - need >= 2 * _REDZONE
+  keep_tail = first < ci && cap >= need + 2 * _REDZONE
   out = if keep_tail: ci - 1 else: ci
-  used_cap = if keep_tail: need else: cap
+  used_cap = if keep_tail || extend: need else: cap
   for k in first..ci: vm.chunks[k] = Chunk{off=start}
   vm.chunks[out] = Chunk{off=start cap=used_cap}
   q = 0

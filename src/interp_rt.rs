@@ -1,6 +1,6 @@
 //! OS filesystem, process, environment, and float-formatting runtime helpers for `interp::Vm`.
 
-use crate::interp::{MAX_FDS, MAX_OUT_BYTES, MAX_SOCKS, MEM_BASE, MIN_STACK_GAP, SOCK_FD_BASE, Vm, addr_to_off, ok_i64};
+use crate::interp::{MAX_FDS, MAX_OUT_BYTES, MAX_SOCKS, MEM_BASE, SOCK_FD_BASE, Vm, addr_to_off, ok_i64};
 use crate::mir::TRAP_OOM;
 use std::collections::HashMap;
 use std::fs::{self, OpenOptions};
@@ -90,35 +90,6 @@ impl Vm<'_> {
         self.mark_live(ptr, delta, len, false);
         let off = (ptr - MEM_BASE) as usize + delta;
         self.mem[off..off + len].fill(0xfe);
-    }
-
-    pub(crate) fn alloc_usize(&mut self, size: usize) -> Option<u64> {
-        let need = self.tr(size.max(1).checked_next_multiple_of(16), TRAP_OOM)?;
-        let hit = self.free_list.iter().position(|&(_, cap)| cap >= need);
-        let scanned = hit.map_or(self.free_list.len(), |p| p + 1);
-        if scanned > 0 { self.charge(scanned as u64)?; }
-        let (ptr, cap) = if let Some(pos) = hit {
-            self.free_list.swap_remove(pos)
-        } else {
-            let total = self.tr(need.checked_add(heap::REDZONE), TRAP_OOM)?;
-            let ptr = self.heap_end;
-            let new_end = self.tr(ptr.checked_add(total as u64), TRAP_OOM)?;
-            if new_end < self.sp.saturating_sub(MIN_STACK_GAP) {
-                self.heap_end = new_end;
-                let bm = ((new_end - MEM_BASE) as usize - self.heap_base).div_ceil(8);
-                if self.heap_live.len() < bm { self.heap_live.resize(bm, 0); }
-                (ptr, need)
-            } else {
-                let n = self.free_list.len() as u64;
-                if n < 2 { return self.trap(TRAP_OOM); }
-                self.charge(n * u64::from(1 + n.ilog2()))?;
-                let span = heap::take_adjacent(&mut self.free_list, need);
-                self.tr(span, TRAP_OOM)?
-            }
-        };
-        self.mark_live(ptr, 0, size, true);
-        self.live.insert(ptr, (size, cap));
-        Some(ptr)
     }
 
     pub(crate) fn free(&mut self, ptr: u64) -> Option<()> {

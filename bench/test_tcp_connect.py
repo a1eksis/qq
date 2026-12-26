@@ -296,8 +296,12 @@ def main():
     parser.add_argument("--qq", type=Path, default=ROOT / "bin/qq")
     parser.add_argument("--qqc", type=Path, default=ROOT / "target/release/qqc")
     parser.add_argument("--cc", default="clang")
+    parser.add_argument("--require-ipv6", action="store_true",
+                        help="fail when IPv6 loopback is unavailable")
     args = parser.parse_args()
     have_ipv6 = ipv6_available()
+    if args.require_ipv6 and not have_ipv6:
+        parser.error("IPv6 loopback is required")
     have_dual_stack_name = have_ipv6 and local_dual_stack_name()
     if have_ipv6 and not have_dual_stack_name:
         print("SKIP localhost fallback fixture without both loopback families")

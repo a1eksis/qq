@@ -57,12 +57,11 @@ main() int uses io alloc:
 CHILD = '''import os
 import signal
 import sys
-import threading
 import time
-from pathlib import Path
 mode, path = sys.argv[1:3]
-birth = Path("/proc/self/stat").read_text().rsplit(")", 1)[1].split()[19]
-with Path(path).open("a") as marker:
+with open("/proc/self/stat") as stat:
+    birth = stat.read().rsplit(")", 1)[1].split()[19]
+with open(path, "a") as marker:
     marker.write(f"{os.getpid()} {birth}\\n")
 def write_all(fd, data):
     while data:
@@ -78,6 +77,7 @@ if mode in ("signaled", "exit_143"):
         sys.exit(99)
     sys.exit(143)
 if mode == "dual":
+    import threading
     out = bytes(range(256)) * 4096
     err = out[::-1]
     a = threading.Thread(target=write_all, args=(1, out))
@@ -102,7 +102,8 @@ if mode.startswith("delayed"):
     sys.exit(23)
 if mode.startswith("live"):
     time.sleep(10)
-    Path(path + ".finished").write_text("finished")
+    with open(path + ".finished", "w") as finished:
+        finished.write("finished")
 '''
 
 
@@ -160,6 +161,13 @@ def stop_process(pid: int, birth: str) -> None:
 
 
 def group_processes(group: int) -> list[tuple[int, str]]:
+    # An empty private group has no members for the /proc scan to find.
+    try:
+        os.killpg(group, 0)
+    except ProcessLookupError:
+        return []
+    except PermissionError:
+        pass
     matches = []
     for path in Path("/proc").iterdir():
         if not path.name.isdecimal():
@@ -229,7 +237,8 @@ def run_cases(prefix: list[str], work: Path, environment: dict, label: str,
         timeout = 2.0 if name.startswith("live") else 20.0 if stress else 10.0
         mode = (("empty" if name.endswith("empty") else "zero_stdout") if stress
                 else "empty" if name == "no_tempdir" else name)
-        command = [*prefix, str(cap), str(96 if stress else 1), sys.executable,
+        # The child uses only the standard library. Skip site setup for each launch.
+        command = [*prefix, str(cap), str(96 if stress else 1), sys.executable, "-S",
                    str(helper), mode, str(marker)]
         child_environment = (dict(environment, TMPDIR=str(work / "missing_capture_directory"))
                              if name == "no_tempdir" else environment)

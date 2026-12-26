@@ -92,9 +92,11 @@ _validate_entity_refs(s str)!bad_xml:
   off=str.index_of_byte(s[i..],'&') else return
   i+=off;i,_=xn.reference(s,i+1)?
 
-_attr_step_span(s str,pos *uint) ?(uint,uint,uint,uint)!bad_xml:
+_at_tag_end(s str,i uint) bool: s[i]=='>'||(s[i]=='/'&&i+1<s.len&&s[i+1]=='>')
+
+_attr_step_span(s str,pos *uint,in_tag bool=false) ?(uint,uint,uint,uint)!bad_xml:
  i=_skip_ws(s,*pos)
- if i>=s.len { *pos=i;return none}
+ if i>=s.len||(in_tag&&_at_tag_end(s,i)) { *pos=i;return none}
  if *pos > 0&&i==*pos: fail bad_xml
  ns=i;ne=_scan_name(s,ns)
  if ne==ns: fail bad_xml
@@ -106,7 +108,7 @@ _attr_step_span(s str,pos *uint) ?(uint,uint,uint,uint)!bad_xml:
  i=_attr_content_end(s,i,q)?
  if i>=s.len: fail bad_xml
  ve=i;i++
- if i < s.len&&!_is_xml_ws(s[i]): fail bad_xml
+ if i < s.len&&!_is_xml_ws(s[i])&&!(in_tag&&_at_tag_end(s,i)): fail bad_xml
  *pos=i
  (ns,ne,vs,ve)
 
@@ -118,31 +120,35 @@ _attr_step(s str,pos *uint) ?Attr!bad_xml:
 AttrIter.next() ?Attr!bad_xml:
  if !validated:
   _check_xml_chars(src) else bad_xml
-  _validate_attrs(src)?
+  _=_validate_attrs(src)?
   validated=true
  a=_attr_step(src,&pos)? else return none
  if count>=_MAX_ATTRS: fail bad_xml
  count++
  a
 
-_validate_attrs(s str)!bad_xml:
- if s.len==0: return
+_validate_attrs(s str,in_tag bool=false) uint!bad_xml:
+ if s.len==0: return 0
+ pos=0
+ first_ns,first_ne,_,_=_attr_step_span(s,&pos,in_tag)? else return pos
+ if pos==s.len||(in_tag&&_at_tag_end(s,pos)): return pos
  // Keep small tags off the full duplicate table. Restart there if the buffer fills.
- names str[8]; count=0; pos=0
+ names str[8]; names[0]=s[first_ns..first_ne]; count=1
  while count<names.len:
-  ns,ne,_,_=_attr_step_span(s,&pos)? else return
+  ns,ne,_,_=_attr_step_span(s,&pos,in_tag)? else return pos
   name=s[ns..ne]
   for j..count: if names[j]==name: fail bad_xml
-  if pos==s.len: return
+  if pos==s.len: return pos
   names[count]=name; count++
- _validate_many(s)?
+ if in_tag&&_at_tag_end(s,pos): return pos
+ _validate_many(s,in_tag)?
 
-_validate_many(s str)!bad_xml:
+_validate_many(s str,in_tag bool) uint!bad_xml:
  pos=0; count=0; sd=map.mix_seed(s); k0=sd^0x736f_6d65_7073_6575; k1=(sd*0x9e37_79b9_7f4a_7c15)^0x646f_7261_6e64_6f6d
  ns u32[512]; ne u32[512]; ht u16[1024]
  while true:
   start=pos
-  a_ns,a_ne,_,_=_attr_step_span(s,&pos)? else break
+  a_ns,a_ne,_,_=_attr_step_span(s,&pos,in_tag)? else break
   if count>=_MAX_ATTRS: fail bad_xml
   name=s[a_ns..a_ne]
   if a_ne<=0xffff_ffff:
@@ -155,9 +161,10 @@ _validate_many(s str)!bad_xml:
   else:
    prev_pos=0
    while prev_pos < start:
-    lo,hi,_,_=_attr_step_span(s,&prev_pos)? else break
+    lo,hi,_,_=_attr_step_span(s,&prev_pos,in_tag)? else break
     if s[lo..hi]==name: fail bad_xml
   count++
+ pos
 
 _tag_end(s str,i uint) uint!bad_xml:
  if i<s.len&&s[i]!='>'&&s[i]!='/'&&!_is_xml_ws(s[i]): fail bad_xml
@@ -288,12 +295,11 @@ Scanner.next() Tok!bad_xml:
   if phase==2: fail bad_xml
   ns=pos+1;ne=_scan_name(s,ns)
   if ne==ns: fail bad_xml
-  i=_tag_end(s,ne)?
-  is_empty=i > ne&&s[i - 1]=='/'
-  ae=if is_empty: i - 1 else: i
+  ae=ne+_validate_attrs(s[ne..],true)?
+  if ae==n: fail bad_xml
+  is_empty=s[ae]=='/'
   raw_attrs=s[ne..ae]
-  _validate_attrs(raw_attrs)?
-  pos=i+1
+  pos=ae+1+(is_empty as uint)
   if !is_empty:
    if depth>=max_depth: fail bad_xml
    depth++

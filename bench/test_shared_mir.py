@@ -471,8 +471,8 @@ def main():
         for regs in (0, 1, 2, 8):
             output = run(driver, src, regs)
             checks = output.count("return 1;"), output.count("return 2;")
-            if checks != (37, 21):
-                raise ValueError(f"expected 37 bounds checks and 21 division checks, got {checks}")
+            if checks != (36, 21):
+                raise ValueError(f"expected 36 bounds checks and 21 division checks, got {checks}")
             c.write_text(output + body)
             run("clang", "-O2", "-std=c11", "-fsanitize=undefined", "-fno-sanitize-recover=all",
                 c, "-o", exe)

@@ -71,6 +71,16 @@ _compare(c Inst,arm uint) uint:
  if arm==0: return op
  if op<=BO_NE: BO_EQ+BO_NE-op else: BO_LT+BO_GE-op
 
+_positive_remaining(m const *Mir,c Inst,op,index,view uint) bool:
+ if !(op in BO_LT,BO_LE,BO_GT,BO_GE): return false
+ swapped=op in BO_LT,BO_LE
+ least=m.code[if swapped: c.x else: c.y]
+ if least.op!=LIT || (least.x==0 && (op in BO_LE,BO_GE)): return false
+ delta=m.code[if swapped: c.y else: c.x]
+ if delta.op!=BO_SUB || delta.y!=index: return false
+ len=m.code[delta.x]
+ length(len) && len.x==view
+
 // Return the source text (zero for a nonzero witness) and any parameter
 // used to transport the fact. A direct guard takes priority over an older
 // strict bound. Length equalities remain available independently.
@@ -101,6 +111,9 @@ pkg evidence(m const *Mir,t Exit,arm,arg,proof uint) (uint,uint):
      text=_below(m,v)
      if text!=ABSENT: return (text,arg)
      return (_below(m,b),bound)
+   // The settled weak bound makes the subtraction nonwrapping.
+   if proof==LT_LEN && v.op==PARAM && v.proof==LE_LEN && (v.y==0 || v.y-1==v.x):
+    if _positive_remaining(m,c,op,arg,v.x): return (v.x,ABSENT)
  if v.op==PARAM:
   if proof==NONZERO && v.nonzero: return (0,arg)
  if proof==LT_LEN: return (_below(m,v),arg)

@@ -412,6 +412,38 @@ test "a later edge can revoke one transported fact without losing the other":
  o.code[div].proof=GUARD
  assert(mir_replay.verify(&o)==none)
 
+test "a positive remaining length proves the exact index after a weak bound":
+ for guard in ["s.len-i<2","2>s.len-i","0>=s.len-i","s.len-i<=0"]:
+  use src=f"f(s str,i uint) uint:\n if i>s.len || {guard}: return 0\n s[i] as uint\n"
+  use m=_lower(src.as_str())
+  use o=_opt(&m)
+  assert(o.code[_find(&o,INDEX)].proof==GUARD)
+  _check_pair(&m,&o,[_expect([0,1],98),_expect([0,3],0),_expect([2,0],0),_expect([0,~0],0)])
+  if guard=="s.len-i<2":
+   cmp=_find(&o,ast.BO_LT)
+   o.code[o.code[cmp].y].x=0
+   assert(mir_replay.verify(&o)==none)
+ use two=_lower("f(s,t str,i uint) uint:\n if i>s.len || i>=t.len || s.len-i<1: return 0\n t[i] as uint\n")
+ use preserved=_opt(&two)
+ assert(preserved.code[_find(&preserved,INDEX)].proof==GUARD)
+ _check_pair(&two,&preserved,[_expect([0,1,2],122),_expect([0,3,3],0)])
+
+test "remaining length cannot change the view or survive a missing bound":
+ guards=["s.len-i<2","i>s.len || t.len-i<2","i>s.len || s.len-i>2","i>s.len || s.len-i<0","i>s.len || s.len-j<2"]
+ for k,guard in guards:
+  use src=f"f(s,t str,i,j uint) uint:\n if {guard}: return 0\n s[i] as uint\n"
+  use m=_lower(src.as_str())
+  use o=_opt(&m)
+  idx=_find(&o,INDEX)
+  assert(o.code[idx].proof==CHECKED)
+  _check_pair(&m,&o,[_expect([0,3,if k==0: 4 else: 3,0],0,BOUNDS)])
+  o.code[idx].proof=GUARD
+  assert(mir_replay.verify(&o)==none)
+ use loop=_lower("f(s str,i uint) uint:\n if i>s.len || s.len-i<1: return 0\n a=0\n for k..2 { a+=s[i] as uint; i=s.len }; a\n")
+ use o=_opt(&loop)
+ assert(o.code[_find(&o,INDEX)].proof==CHECKED)
+ _check_pair(&loop,&o,[_expect([0,0],0,BOUNDS),_expect([0,3],0)])
+
 test "a conditional cleanup consumes exactly one owner on both edges": mir_effects_test.conditional_cleanup()
 test "replacement, exclusive and shared loans preserve ordered volatile effects": mir_effects_test.ordered_effects()
 test "an edge cannot duplicate a token or omit a live owner": mir_effects_test.linear_edges()

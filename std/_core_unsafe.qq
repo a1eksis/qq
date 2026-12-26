@@ -1,3 +1,5 @@
+import std/cell
+
 // Live-slot permutations never run user code with an element missing.
 // Both references are bounds checked before the first move.
 pkg swap_at<T>(s []T,i,j uint):
@@ -18,3 +20,32 @@ pkg reverse<T>(s []T):
  last=s.len-1
  for i..(s.len>>1):
   trust { a=s.ptr+i*T.size; b=s.ptr+(last-i)*T.size; t=load(a); store(a,load(b)); *b=t }
+
+// A cleared guard cannot unlock twice. Only the owner of the allocation
+// may release its storage, after retiring every initialized element.
+pkg empty<T>() *T: trust { 0 as *T }
+pkg dispose<T>(s **T) uses alloc:
+ trust { p=load(s); store(s,0 as *T); if p as uint!=0: free(p as *byte) }
+
+// The underlying cell never escapes. Only atomic operations observe its word.
+pkg word_new(v uint) cell.SyncCell<uint>: trust { cell.sync_cell(v) }
+pkg word_load(p const *cell.SyncCell<uint>) uint uses sync: trust { atomic_load(p.as_ptr()) }
+pkg word_store(p const *cell.SyncCell<uint>,x uint) uses sync: trust { atomic_store(p.as_ptr(),x) }
+pkg word_add(p const *cell.SyncCell<uint>,x uint) uint uses sync: trust { atomic_add(p.as_ptr(),x) }
+pkg word_sub(p const *cell.SyncCell<uint>,x uint) uint uses sync: trust { atomic_sub(p.as_ptr(),x) }
+pkg word_xchg(p const *cell.SyncCell<uint>,x uint) uint uses sync: trust { atomic_xchg(p.as_ptr(),x) }
+pkg word_cas(p const *cell.SyncCell<uint>,exp,des uint) uint uses sync: trust { atomic_cas(p.as_ptr(),exp,des) }
+
+// Reserve the high bit for teardown. The winner can only free the
+// resource once the last admitted operation releases its low-bit count.
+pkg const CLOSED=1<<63
+pkg enter(p const *cell.SyncCell<uint>) bool uses sync:
+ while true:
+  cur=word_load(p)
+  if cur>=CLOSED-1: return false
+  if word_cas(p,cur,cur+1)==cur: return true
+
+pkg seal(p const *cell.SyncCell<uint>) uses sync:
+ while true:
+  cur=word_load(p)
+  if (cur&CLOSED)!=0||word_cas(p,cur,cur|CLOSED)==cur: return

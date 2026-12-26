@@ -1,29 +1,17 @@
 /// Atomics, locks, condvar, sync primitives, MPMC `Chan<T>`, threads, and `Pool`.
 
-import std/vec; import std/sync_pool; import std/mem; import std/cell
+import std/vec; import std/sync_pool; import std/mem; import std/cell; import std/_core_unsafe as raw
 
-const _CLOSED_BIT=0x8000_0000_0000_0000
+const _CLOSED_BIT=raw.CLOSED
 const _POOL_DONE_BIT=0x4000_0000_0000_0000
 const _POOL_VALID_BIT=0x1000_0000_0000_0000
 const _POOL_REFS=0x0fff_ffff_ffff_ffff
 const _NO_MASK=0xffff_ffff_ffff_ffff
 _aload(p *uint) uint uses sync: trust { atomic_load(p) }
 
-_gate_enter(g const *Atomic) bool uses sync:
- while true:
-  cur=g.load()
-  if (cur&_CLOSED_BIT)!=0: return false
-  if g.cas(cur,cur+1)==cur: return true
-
-_gate_seal(g const *Atomic) uses sync:
- while true:
-  cur=g.load()
-  if (cur&_CLOSED_BIT)!=0: return
-  if g.cas(cur,cur|_CLOSED_BIT)==cur: return
-
 _gate_leave_locked(g const *Atomic,cv *Cond) uses sync:
  prev=g.sub(1)
- if (prev&_CLOSED_BIT)!=0&&(prev&(~_CLOSED_BIT))==1: cv.broadcast()
+ if prev==_CLOSED_BIT+1: cv.broadcast()
 
 _gate_leave(g const *Atomic,mu *Mutex,cv *Cond) uses sync:
  while true:
@@ -31,21 +19,33 @@ _gate_leave(g const *Atomic,mu *Mutex,cv *Cond) uses sync:
   if (cur&_CLOSED_BIT)!=0 { mu.lock(); _gate_leave_locked(g,cv); mu.unlock(); return }
   if g.cas(cur,cur-1)==cur: return
 
+// Only the winner owns teardown. The others wait for publication.
+_begin_close(closing const *Atomic,mu *Mutex) bool uses sync:
+ if closing.cas(0,1)!=0 { while closing.load()!=2: _=0; return false }
+ if !mu._live() { closing.store(2); return false }
+ true
+// Once sealed, no new caller can increment the count. The final
+// participant signals under the same lock used by the waiter.
+_drain(ops const *Atomic,mu *Mutex,cv *Cond) uses sync:
+ while ops.load()!=_CLOSED_BIT: cv.wait(mu)
+_finish_close(closing const *Atomic,mu *Mutex,cv *Cond) uses alloc sync:
+ mu.unlock(); cv.close(); mu.close(); closing.store(2)
+
 struct Atomic: _v cell.SyncCell<uint>
 /// Creates an atomic unsigned integer initialized to `v`.
-atomic(v uint) Atomic: Atomic{_v=trust { cell.sync_cell(v) }}
+atomic(v uint) Atomic: Atomic{_v=raw.word_new(v)}
 /// Reads the current value atomically.
-Atomic.load() uint uses sync: trust { atomic_load(_v.as_ptr()) }
+Atomic.load() uint uses sync: raw.word_load(&_v)
 /// Atomically replaces the current value with `x`.
-Atomic.store(x uint) uses sync: trust { atomic_store(_v.as_ptr(),x) }
+Atomic.store(x uint) uses sync: raw.word_store(&_v,x)
 /// Atomically adds `x` and returns the previous value.
-Atomic.add(x uint) uint uses sync: trust { atomic_add(_v.as_ptr(),x) }
+Atomic.add(x uint) uint uses sync: raw.word_add(&_v,x)
 /// Atomically subtracts `x` and returns the previous value.
-Atomic.sub(x uint) uint uses sync: trust { atomic_sub(_v.as_ptr(),x) }
+Atomic.sub(x uint) uint uses sync: raw.word_sub(&_v,x)
 /// Atomically replaces the value with `x` and returns the previous value.
-Atomic.xchg(x uint) uint uses sync: trust { atomic_xchg(_v.as_ptr(),x) }
+Atomic.xchg(x uint) uint uses sync: raw.word_xchg(&_v,x)
 /// Atomically compares against `exp` and stores `des` on equality. Always returns the old value.
-Atomic.cas(exp,des uint) uint uses sync: trust { atomic_cas(_v.as_ptr(),exp,des) }
+Atomic.cas(exp,des uint) uint uses sync: raw.word_cas(&_v,exp,des)
 /// Atomically increments the counter and returns its previous value.
 Atomic.inc() uint uses sync: add(1)
 /// Atomically decrements the counter and returns its previous value.
@@ -82,7 +82,7 @@ Cancel.reset() uses sync: v.store(0)
 struct Mutex: h uint
 struct MutexGuard: mu *Mutex
 /// Unlocks the guarded mutex once and clears the guard.
-MutexGuard.close() uses sync { trust { if (mu as uint)!=0 { mu.unlock(); mu=0 as *Mutex } } }
+MutexGuard.close() uses sync: if (mu as uint)!=0 { mu.unlock(); mu=raw.empty<Mutex>() }
 /// Allocates an unlocked mutex.
 mutex() Mutex uses alloc sync: Mutex{h=trust { mutex_new() }}
 /// Waits to acquire the mutex. The mutex must still be open.
@@ -123,9 +123,9 @@ struct RwLock: mu Mutex, cv Cond, readers,readers_wait,writers_wait uint, writin
 struct RwReadGuard: rw *RwLock
 struct RwWriteGuard: rw *RwLock
 /// Releases the guard's read lock once.
-RwReadGuard.close() uses sync { trust { if (rw as uint)!=0 { rw.runlock(); rw=0 as *RwLock } } }
+RwReadGuard.close() uses sync: if (rw as uint)!=0 { rw.runlock(); rw=raw.empty<RwLock>() }
 /// Releases the guard's write lock once.
-RwWriteGuard.close() uses sync { trust { if (rw as uint)!=0 { rw.wunlock(); rw=0 as *RwLock } } }
+RwWriteGuard.close() uses sync: if (rw as uint)!=0 { rw.wunlock(); rw=raw.empty<RwLock>() }
 /// Creates a reader-writer lock that gives waiting writers priority over new readers.
 rwlock() RwLock uses alloc sync: RwLock{mu=mutex() cv=cond()}
 /// Acquires a read lock after active and waiting writers have cleared.
@@ -146,7 +146,7 @@ RwLock.close() uses alloc sync { cv.close(); mu.close() }
 struct Semaphore: mu Mutex, cv Cond, permits,waiters uint
 struct SemGuard: sem *Semaphore
 /// Returns the guard's permit once.
-SemGuard.close() uses sync { trust { if (sem as uint)!=0 { sem.release(); sem=0 as *Semaphore } } }
+SemGuard.close() uses sync: if (sem as uint)!=0 { sem.release(); sem=raw.empty<Semaphore>() }
 /// Creates a semaphore with `n` available permits.
 semaphore(n uint) Semaphore uses alloc sync: Semaphore{mu=mutex() cv=cond() permits=n}
 /// Waits until a permit is available and takes it.
@@ -167,7 +167,7 @@ struct WaitGroup: mu Mutex, cv Cond, count,waiters uint, ops,closing Atomic
 waitgroup() WaitGroup uses alloc sync: WaitGroup{mu=mutex() cv=cond() ops=atomic(0) closing=atomic(0)}
 /// Adds `n` to the outstanding count and traps on overflow.
 WaitGroup.add(n uint) uses sync:
- if !_gate_enter(&ops): return
+ if !raw.enter(&ops._v): return
  mu.lock()
  if (ops.load()&_CLOSED_BIT)==0:
   if n>(_NO_MASK-count) { _gate_leave_locked(&ops,&cv); mu.unlock(); assert(false) }
@@ -175,32 +175,31 @@ WaitGroup.add(n uint) uses sync:
  _gate_leave_locked(&ops,&cv); mu.unlock()
 /// Decrements the count if positive and wakes all waiters when it reaches zero.
 WaitGroup.done() uses sync:
- if !_gate_enter(&ops): return
+ if !raw.enter(&ops._v): return
  mu.lock()
  if count>0 { count--; if count==0&&waiters>0: cv.broadcast() }
  _gate_leave_locked(&ops,&cv); mu.unlock()
 /// Waits until the outstanding count reaches zero.
 WaitGroup.wait() uses sync:
- if !_gate_enter(&ops): return
+ if !raw.enter(&ops._v): return
  mu.lock()
  if count>0 { waiters++; while count>0: cv.wait(&mu); waiters-- }
  _gate_leave_locked(&ops,&cv); mu.unlock()
 /// Waits for outstanding work and active callers to finish, then releases resources.
 WaitGroup.close() uses alloc sync:
- if closing.cas(0,1)!=0 { while closing.load()!=2: _=0; return }
- if !mu._live() { closing.store(2); return }
+ if !_begin_close(&closing,&mu): return
  mu.lock()
- while count>0 { waiters++; while count>0: cv.wait(&mu); waiters-- }
- _gate_seal(&ops)
- while (ops.load()&(~_CLOSED_BIT))>0 { if count>0 { waiters++; while count>0: cv.wait(&mu); waiters-- } else: cv.wait(&mu) }
- mu.unlock(); cv.close(); mu.close(); closing.store(2)
+ if count>0 { waiters++; while count>0: cv.wait(&mu); waiters-- }
+ raw.seal(&ops._v)
+ _drain(&ops,&mu,&cv)
+ _finish_close(&closing,&mu,&cv)
 
 struct Barrier: mu Mutex, cv Cond, n,count,gen,waiters uint, ops,closing Atomic
 /// Creates a reusable barrier for `n` participants. Zero counts as one.
 barrier(n uint) Barrier uses alloc sync: Barrier{mu=mutex() cv=cond() n=(if n==0: 1 else: n) ops=atomic(0) closing=atomic(0)}
 /// Waits for all participants to arrive, then starts the next round.
 Barrier.wait() uses sync:
- if n<=1||!_gate_enter(&ops): return
+ if n<=1||!raw.enter(&ops._v): return
  mu.lock()
  if (ops.load()&_CLOSED_BIT)==0:
   g=gen; count++
@@ -209,12 +208,11 @@ Barrier.wait() uses sync:
  _gate_leave_locked(&ops,&cv); mu.unlock()
 /// Waits for active participants to leave before releasing the barrier's resources.
 Barrier.close() uses alloc sync:
- if closing.cas(0,1)!=0 { while closing.load()!=2: _=0; return }
- if !mu._live() { closing.store(2); return }
- _gate_seal(&ops); mu.lock()
+ if !_begin_close(&closing,&mu): return
+ raw.seal(&ops._v); mu.lock()
  if count>0 { count=0; gen++; cv.broadcast() }
- while (ops.load()&(~_CLOSED_BIT))>0: cv.wait(&mu)
- mu.unlock(); cv.close(); mu.close(); closing.store(2)
+ _drain(&ops,&mu,&cv)
+ _finish_close(&closing,&mu,&cv)
 
 struct Thread: h uint
 /// Low-level thread entry point with a raw integer argument. Prefer `par.go` or `par.go_void`.
@@ -295,7 +293,7 @@ Chan<T>._wait_empty(pos,want uint,sp const *Atomic) uint uses sync:
  mu.unlock(); res
 
 Chan<T>._send(val T,blk bool) bool uses sync:
- if !_gate_enter(&ops): return false
+ if !raw.enter(&ops._v): return false
  defer: _gate_leave(&ops,&mu,&not_full)
  sbase=slots; if (sbase as uint)==0: return false
  pos=tail.load()
@@ -317,7 +315,7 @@ Chan<T>._send(val T,blk bool) bool uses sync:
  false
 
 Chan<T>._recv(blk bool) ?T uses sync:
- if !_gate_enter(&ops): return none
+ if !raw.enter(&ops._v): return none
  defer: _gate_leave(&ops,&mu,&not_full)
  sbase=slots; if (sbase as uint)==0: return none
  pos=head.load()
@@ -349,31 +347,25 @@ Chan<T>.try_recv() ?T uses sync: _recv(false)
 /// Waits for a value and transfers it to the caller. Returns `none` once closed and drained.
 Chan<T>.recv() ?T uses sync: _recv(true)
 
-Chan<T>._mark_closed() uses sync:
- while true:
-  t=tail.load()
-  if (t&_CLOSED_BIT)!=0: break
-  if tail.cas(t,t|_CLOSED_BIT)==t: break
-
 /// Stops sends and wakes waiters. Receivers can still drain queued values.
 Chan<T>.shutdown() uses sync:
- if !_gate_enter(&ops): return
+ if !raw.enter(&ops._v): return
  defer: _gate_leave(&ops,&mu,&not_full)
- _mark_closed(); mu.lock(); not_empty.broadcast(); not_full.broadcast(); mu.unlock()
+ raw.seal(&tail._v); mu.lock(); not_empty.broadcast(); not_full.broadcast(); mu.unlock()
 
 /// Waits for active operations to drain, drops unread values, and frees storage.
 Chan<T>.close() uses alloc sync:
  if !mu._live(): return
- _gate_seal(&ops); _mark_closed()
+ raw.seal(&ops._v); raw.seal(&tail._v)
  mu.lock(); not_empty.broadcast(); not_full.broadcast()
- while (ops.load()&(~_CLOSED_BIT))>0: not_full.wait(&mu)
+ _drain(&ops,&mu,&not_full)
  if T.has_close:
   h=head.load(); ft=tail.load()&(~_CLOSED_BIT)
   while h<ft:
    sl=trust { &slots[if mask!=_NO_MASK: h&mask elif cap>0: h%cap else: 0] }
    if sl.seq.load()==(h<<1)+1: sl.val.drop_live()
    h++
- trust { if (slots as uint)!=0 { free(slots as *byte); slots=0 as *_CSlot<T> } }
+ raw.dispose(&slots)
  mu.unlock(); not_empty.close(); not_full.close(); mu.close()
 
 struct Job: f fn(uint), arg uint
@@ -496,3 +488,9 @@ par_for(p const *Pool,n uint,f fn(uint,uint,uint),ctx uint) uses mem sync:
  if !st.begin_work() { p.leave_state(); f(0,n,ctx); return }
  sync_pool.run(trust { st as *PoolState },n,p._workers,f,ctx)
  p.leave_state()
+
+test "the largest open count cannot be mistaken for a drained gate":
+ g=atomic(_CLOSED_BIT-2)
+ assert(raw.enter(&g._v)&&!raw.enter(&g._v)&&g.load()==_CLOSED_BIT-1)
+ raw.seal(&g._v)
+ assert(!raw.enter(&g._v)&&g.load()==_NO_MASK)

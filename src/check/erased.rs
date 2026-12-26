@@ -17,7 +17,7 @@ pub(super) type Bound = (Span, FnId, Option<FnId>, Effects);
 
 pub(super) fn retention_message(cleanup: bool) -> &'static str {
     if cleanup { "OwnedFn cleanup cannot store a reference to its environment in a global" }
-    else { "OwnedFn invocation cannot store a reference to its environment in a global" }
+    else { "OwnedFn invocation cannot store or return a reference to its environment" }
 }
 
 #[derive(Default)]
@@ -41,10 +41,8 @@ impl Checker<'_> {
         if let Some(&ty) = self.erased.signatures.get(&sig) { return ty; }
         let Ty::Closure { mut params, ret, effects } = self.types.get(sig).clone() else { unreachable!() };
         if params.contains(&self.types.error) || ret == self.types.error { return self.types.error; }
-        if params.iter().any(|&t| !self.numeric_element(t, false))
-            || ret != self.types.void && !self.numeric_element(ret, false)
-        {
-            if report { self.diags.error("E116", span, "OwnedFn requires numeric or bool parameters and a scalar or void result"); }
+        if params.iter().any(|&t| self.contains_void(t)) {
+            if report { self.diags.error("E116", span, "OwnedFn parameters must have a value type"); }
             return self.types.error;
         }
         // Indirect call summaries group targets by function pointer type. Keep
@@ -154,7 +152,12 @@ impl Checker<'_> {
     pub(super) fn check_erased_retention(&mut self, sum: &super::safety_sum::SafetySummaries) {
         for &(span, invoke, close, _) in &self.erased.bounds {
             for (cleanup, method) in [(false, Some(invoke)), (true, close)] {
-                if method.is_some_and(|f| sum.stores_to_global(f, 0)) {
+                let Some(f) = method else { continue };
+                let i = f.0 as usize;
+                let to_arg = |rows: &[u64]| rows.iter().skip(1).any(|row| row & 1 != 0);
+                if (sum.fn_ret_borrows[i] | sum.fn_ret_arena[i]) & 1 != 0 || sum.stores_to_global(f, 0)
+                    || to_arg(&sum.fn_stores_arg[i]) || to_arg(&sum.fn_stores_arena[i]) || to_arg(&sum.fn_callback_args[i])
+                {
                     self.diags.error("E122", span, retention_message(cleanup));
                 }
             }

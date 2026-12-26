@@ -30,6 +30,7 @@ pub(super) enum ReceiverWrite { None, Scalar, Other }
 pub(super) struct SafetySummaries {
     pub owning: Vec<bool>, pub non_copy: Vec<bool>, pub is_ar: Vec<bool>, pub has_ar: Vec<bool>,
     pub receiver_write: Vec<ReceiverWrite>, pub fn_self_export: Vec<bool>,
+    pub fn_callback_args: Vec<Box<[u64]>>,
     pub fn_ret_borrows: Vec<u64>, pub fn_ret_arena: Vec<u64>, pub fn_stores_arg: Vec<Box<[u64]>>, pub fn_stores_arena: Vec<Box<[u64]>>, pub fn_stores_global: Vec<u64>,
     pub fn_closes_arg: Vec<u64>, pub fn_closes_ptr: Vec<u64>, pub indirect_close: bool, pub fn_must_close_arg: Vec<u64>,
     pub fn_mutates_param: Vec<u64>, pub fn_arena_mut: Vec<u64>, pub fn_backing_mut: Vec<u64>,
@@ -358,7 +359,8 @@ impl Checker<'_> {
                     matched(ty, fid, shift);
                 }
             }
-            out.insert(ty, mask.unwrap_or_else(|| if self.erased.private_targets.contains_key(&ty) { 0 } else { u64::MAX }));
+            // A private marker with no known pack site still accepts caller-supplied values.
+            out.insert(ty, mask.unwrap_or(u64::MAX));
         }
         out
     }
@@ -431,7 +433,10 @@ impl Checker<'_> {
             let at = self.expr_ty[a.value.0 as usize];
             self.check_indirect_temp_owner_view(arena, id, a.value, ai, if is_clos { 63 } else { 64 }, gm, stores, sum, sc);
             if at != NO_TY && !sum.is_owning_ty(&self.types, at) && ty_has_mut_owning_ptr(&self.types, sum, at, &mut Vec::new()) {
-                self.close_target(arena, id, a.value, span, sum, sc, st, "close");
+                // Passing &owner to a const parameter neither closes nor mutates it.
+                if self.call_arg_is_mut(callee, None, ai) {
+                    self.close_target(arena, id, a.value, span, sum, sc, st, "close");
+                }
             } else if at != NO_TY && contains_mut_ptr(&self.types, at, &mut Vec::new()) {
                 let av = if let Expr::AddrOf(p) = arena.get_expr(a.value).0 { *p } else { a.value };
                 self.invalidate_target(arena, sum, sc, st, av, key, span);

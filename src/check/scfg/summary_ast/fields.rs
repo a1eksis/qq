@@ -3,6 +3,23 @@ use super::*;
 use super::super::summary::IntraEdge;
 
 impl Walk<'_> {
+    pub(super) fn finish_receiver(&mut self) {
+        // A Cell changes its contents through shared references. Restrict this
+        // exception to const validation so the loan solver still sees the write.
+        if self.facts.const_validation && let Some((swap, _)) = cell_write(self.c, self.sig) {
+            let shared = if swap { 3 } else { 1 };
+            self.cur.mut_p &= !shared;
+            self.cur.scalar_mut &= !shared;
+        }
+        // The adapter owns its environment separately. Each conversion checks
+        // the concrete method before dispatch can hide the receiver's identity.
+        if self.sig.recv.is_some_and(|sid| self.c.types.structs[sid.0 as usize].erased_signature.is_some()) {
+            self.cur.ret_b &= !1;
+            self.cur.ret_a &= !1;
+            if self.facts.const_validation { self.cur.mut_p |= 1; }
+        }
+    }
+
     pub(super) fn receiver(&self) -> bool { self.sig.recv.is_some() || self.sig.recv_enum.is_some() }
 
     pub(super) fn receiver_ident(&self, id: ExprId) -> bool {

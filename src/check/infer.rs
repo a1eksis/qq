@@ -240,9 +240,9 @@ impl Checker<'_> {
         let mut arg_tys = vec![self.types.error; call.args.len()];
         let mut has_lam = false;
         let mut pending = false;
-        // An explicitly typed move lambda can constrain its peers immediately.
+        // Explicit move parameters can constrain peers. With no parameters, wait for a result hint.
         let deferred = |id| matches!(call.arena.get_expr(id).0, Expr::Lambda { move_captures, params, .. }
-            if !*move_captures || params.iter().any(|p| p.ty.is_none()));
+            if !*move_captures || params.is_empty() || params.iter().any(|p| p.ty.is_none()));
         for (i, a) in call.args.iter().enumerate() {
             if deferred(a.value) { has_lam = true; }
             else {

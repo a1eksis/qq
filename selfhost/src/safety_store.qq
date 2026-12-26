@@ -89,7 +89,24 @@ external(sm *Sema,id uint) bool uses alloc:
 // Store the expression ID plus one so omitted arguments keep their zero value.
 struct FlowArg: b,a,expr uint
 
+// Each row describes the views received by a caller-supplied callback.
+// Only the concrete OwnedFn boundary treats such views as exposed.
+pkg invoke_args(fl *safety_sum.FlowCtx, callbacks, sources uint) uses alloc:
+ if sources==0 || fl.sum.callback_args.spans.len==0: return
+ while callbacks!=0:
+  i=ctz(callbacks); callbacks&=callbacks-1
+  if i>=fl.callback_args.len: fl.callback_args.grow_zeros(i+1)
+  fl.callback_args[i]|=sources
+
 propagate(fl *safety_sum.FlowCtx,fid uint,args const []FlowArg,writable,gdst,hi_all,recv_dst,record uint) uses alloc:
+ if fid<fl.sum.callback_args.spans.len:
+  calls=fl.sum.callback_args.spans[fid]
+  for i..calls.n:
+   row=fl.sum.callback_args.rows[calls.start+i]; sources=0
+   while row!=0:
+    s=ctz(row); row&=row-1
+    sources|=args[s].b|args[s].a
+   invoke_args(fl,args[i].b|args[i].a,sources)
  sp0=fl.sum.stores.spans[fid]; spa=fl.sum.stores_a.spans[fid]
  for d..(if sp0.n>spa.n: sp0.n else: spa.n):
   bit=1<<d

@@ -15,7 +15,19 @@ pub(super) const DIAG_ERASED_CLEANUP: u8 = 19;
 pub(super) fn erased_findings<'a>(c: &'a Checked, sm: &'a SourceMap, sum: &'a Summary) -> impl Iterator<Item = Diag> + 'a {
     c.erased_bounds.iter().flat_map(move |&(span, invoke, close, _)| {
         [(DIAG_ERASED_INVOKE, Some(invoke)), (DIAG_ERASED_CLEANUP, close)].into_iter().filter_map(move |(kind, target)| {
-            if sum.fns[target?.0 as usize].glob_p & 1 == 0 { return None; }
+            let fid = target?.0;
+            let method = sum.fns[fid as usize];
+            if (method.glob_p | method.ret_b | method.ret_a) & 1 == 0 {
+                let stores = &sum.stores[..sum.indexed_stores];
+                let start = stores.partition_point(|e| e.fid < fid);
+                let end = stores.partition_point(|e| e.fid <= fid);
+                // Passing a view to the caller's callback can expose the environment
+                // without creating a store between arbitrary callback arguments.
+                let forwarded = sum.invoke_args[fid as usize].iter().any(|e| e.exposes_receiver(c, fid));
+                if !forwarded && !stores[start..end].iter().any(|e| e.src_slot == 0 && e.dst_slot != 0) {
+                    return None;
+                }
+            }
             let (line, col) = sm.get(span.file).line_byte_col(span.start);
             let site = ScfgSpan::from_span(span, line, col);
             Some(Diag { kind, fn_id: SC_NO, primary: site, origin: site, invalidation: site, ..Diag::default() })

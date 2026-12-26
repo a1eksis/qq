@@ -66,7 +66,7 @@ _error(fc *chk.FnCtx, ex Expr, msg str) uint uses alloc mem io:
 
 // Lambda IDs are distinct in each generic specialization. The regular body
 // worklist infers the method result and effects, including forward calls.
-_register(fc *chk.FnCtx,id uint,ex Expr,ptys const []uint,caps const []CapItem) uint uses alloc mem:
+_register(fc *chk.FnCtx,id uint,ex Expr,ptys const []uint,caps const []CapItem,ret uint) uint uses alloc mem:
  sm=fc.sm; sid=sm.structs.len; fs=sm.sfields.len
  sm.moved.records.push(Record{id sid sm.moved.fields.len})
  for cp in caps:
@@ -76,7 +76,7 @@ _register(fc *chk.FnCtx,id uint,ex Expr,ptys const []uint,caps const []CapItem) 
  name=pool.join_u(&sm.ctx.sp,"__owned$",id)
  sm.structs.push(SInfo{module=NO orig_mod=NO f_s=fs f_n=caps.len align=1 name=name})
  sm.index_fields(sid)
- fid=lambda.register(fc,id,ex,"__invoke$",ptys,recv=sid)
+ fid=lambda.register(fc,id,ex,"__invoke$",ptys,ret,recv=sid)
  sm.structs[sid].invoke_plus_one=fid+1
  fid
 
@@ -114,7 +114,7 @@ _parameters(fc *chk.FnCtx,ex Expr,ptys const []uint) bool uses alloc mem io:
   if ex.b>1 && p.name!="_": seen.set(p.name,1)
  true
 
-check_literal(fc *chk.FnCtx,id uint,ex Expr,ptys const []uint) uint uses alloc mem io:
+check_literal(fc *chk.FnCtx,id uint,ex Expr,ptys const []uint,ret uint) uint uses alloc mem io:
  sm=fc.sm
  if ex.b!=0 && !_parameters(fc,ex,ptys): return T_ERR
  use caps=capture.find_captures(fc,ex)
@@ -125,7 +125,7 @@ check_literal(fc *chk.FnCtx,id uint,ex Expr,ptys const []uint) uint uses alloc m
   if cp.ty==T_ERR: return T_ERR
   if cp.ty==NO || infer.contains_void(sm,cp.ty): return infer.value_error(fc,id)
  fid=sm.lam_map.get(id) ?? NO
- if fid==NO: fid=_register(fc,id,ex,ptys,caps[..])
+ if fid==NO: fid=_register(fc,id,ex,ptys,caps[..],ret)
  elif !_refresh(sm,fid,caps[..]):
   return _error(fc,ex,"owned closure captures changed during inference")
  sid=sm.fns[fid].recv

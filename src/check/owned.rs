@@ -77,9 +77,12 @@ impl Checker<'_> {
                                     params: &[LambdaParam], body: &[StmtId], expected: Option<TyId>) -> TyId {
         let span = arena.get_expr(id).1;
         let hint = expected.and_then(|t| self.types.erased_signature(t).or_else(|| ctx.in_probe.then_some(t)));
-        let hints = match hint.map(|t| self.types.get(t)) {
-            Some(Ty::Closure { params, .. }) => params.clone(),
-            _ => Vec::new(),
+        let (hints, result) = match hint.map(|t| self.types.get(t)) {
+            Some(Ty::Closure { params, ret, .. }) => {
+                let result = (*ret != self.types.void && *ret != self.types.error && *ret != NO_TY).then_some(*ret);
+                (params.clone(), result)
+            }
+            _ => (Vec::new(), None),
         };
         let Some(ptys) = self.lambda_param_types(arena, ctx, params, &hints) else { return self.types.error };
         let mut names = FxSet::default();
@@ -122,7 +125,7 @@ impl Checker<'_> {
                 name: c.0.to_string(), ty: c.1, offset: 0,
             }).collect();
             let signature = params.iter().zip(ptys).map(|(p, ty)| (p.name.clone(), ty, false)).collect();
-            let fid = self.register_lambda(ctx, body, span, INVOKE.into(), signature, None);
+            let fid = self.register_lambda(ctx, body, span, INVOKE.into(), signature, result);
             self.fns[fid.0 as usize].recv = Some(s);
             self.types.structs[s.0 as usize].owned_invoke = Some(fid);
             s

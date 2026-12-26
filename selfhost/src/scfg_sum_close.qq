@@ -67,9 +67,36 @@ pkg erased_findings(sm *Sema, sum const *ScfgSum, out *Vec<ScfgDiag>, limit uint
  for site in sm.erased.sites:
   adapter=sm.erased.adapters[site.adapter]
   for phase,target in [adapter.target,adapter.cleanup]:
-   if target==NO || (sum.fns[target].glob_p & 1)==0: continue
+   if target==NO: continue
+   method=&sum.fns[target]
+   if ((method.glob_p|method.ret_b|method.ret_a)&1)==0:
+    exposed=false
+    for i..sum.store_n[target]:
+     edge=sum.stores[sum.store_s[target]+i]
+     if edge.src_slot==0 && edge.dst_slot!=0 { exposed=true; break }
+    // A caller's callback can retain a view of the concrete environment.
+    if !exposed:
+     for arg in sum.invoke_args[target]:
+      if _exposes_receiver(sm,target,arg) { exposed=true; break }
+    if !exposed: continue
    if out.len>=limit: return
    ex=sm.ctx.exprs[site.id]
    span=ScfgSpan{file=ex.file line=ex.line col=ex.col}
    kind=if phase==0: SC_DIAG_ERASED_INVOKE else: SC_DIAG_ERASED_CLEANUP
    out.push(ScfgDiag{kind=kind as byte fn_id=NO primary=span origin=span invalidation=span})
+
+// The wrapper owns its environment separately. The conversion checks each concrete method.
+pkg dispatch_summary(w *SumWalk):
+ w.cur.glob_p &= ~1
+ w.cur.ret_b &= ~1
+ w.cur.ret_a &= ~1
+ if w.const_validation: w.cur.mut_p |= 1
+
+_exposes_receiver(sm const *Sema, target uint, arg ScfgInvokeArg) bool:
+ if arg.source_slot!=0 || arg.callback_slot==0: return false
+ f=&sm.fns[target]
+ if arg.callback_slot>f.par_n: return false
+ ty=sm.fparams[f.par_s+arg.callback_slot-1].ty
+ if ty>=sm.tys.len || sm.tys[ty].kind!=K_CLOSURE: return false
+ cb=&sm.tys[ty]
+ arg.callback_arg!=0 && arg.callback_arg<=cb.b && is_view_ty(sm,sm.tids[cb.a+arg.callback_arg-1])

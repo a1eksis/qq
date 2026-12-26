@@ -26,8 +26,7 @@ pkg signature(sm const *Sema, ty uint) uint:
  for t in sm.erased.types: if t.ty==ty: return t.sig
  NO
 
-// A private target without any packing site can only have the declared
-// effects. Its scalar arguments cannot refer to caller storage.
+// A private target without a packing site can only have the declared effects.
 pkg target_effects(sm const *Sema, ty uint) uint:
  for t in sm.erased.types:
   fs=sm.structs[sm.tys[t.ty].a].f_s
@@ -56,14 +55,12 @@ _helper(sm *Sema, name str, recv, ps, pn, ret, effects, fi, ln, col uint, mod ui
 
 pkg intern(sm *Sema, ps, pn, ret, effects, fi, ln, col uint, report bool) uint uses alloc mem io:
  if ret==T_ERR || ret==NO: return T_ERR
- valid=sm.tys[ret].kind in K_VOID,K_BOOL,K_INT,K_FLOAT
  for i..pn:
   ty=sm.tids[ps+i]
   if ty==T_ERR || ty==NO: return T_ERR
-  if !(sm.tys[ty].kind in K_BOOL,K_INT,K_FLOAT): valid=false
- if !valid:
-  if report: err_code(sm.ctx,"E116",fi,ln,col,"OwnedFn requires numeric or bool parameters and a scalar or void result")
-  return T_ERR
+  if infer.contains_void(sm,ty):
+   if report: err_code(sm.ctx,"E116",fi,ln,col,"OwnedFn parameters must have a value type")
+   return T_ERR
  sig=sm.mk_closure(ps,pn,ret,effects)
  for t in sm.erased.types: if t.sig==sig: return t.ty
  ip=_marker(sm,sig,"__invoke$")
@@ -152,7 +149,12 @@ _effects(fc *chk.FnCtx, id, fid, allowed uint, label str) uses alloc mem io:
 
 pkg retention_message(cleanup bool) str:
  if cleanup: "OwnedFn cleanup cannot store a reference to its environment in a global"
- else: "OwnedFn invocation cannot store a reference to its environment in a global"
+ else: "OwnedFn invocation cannot store or return a reference to its environment"
+
+_to_argument(t const *safety_store.Table, fid uint) bool:
+ span=t.spans[fid]
+ for d in 1..span.n: if (t.rows[span.start+d]&1)!=0: return true
+ false
 
 // Moving the wrapper removes the original local from the call site. Check
 // retention on the concrete methods before a caller can lose that identity.
@@ -162,7 +164,9 @@ pkg check_escape(sm *Sema, sum *safety_sum.SafetySum, from uint) uses alloc mem 
   if a.pack<from: continue
   ex=sm.ctx.exprs[site.id]
   for phase,target in [a.target,a.cleanup]:
-   if target==NO || !sum.stores_to_global(target,0): continue
+   if target==NO: continue
+   retained=((sum.ret_b[target]|sum.ret_a[target])&1)!=0 || sum.stores_to_global(target,0)
+   if !retained && !_to_argument(&sum.stores,target) && !_to_argument(&sum.stores_a,target) && !_to_argument(&sum.callback_args,target): continue
    err_code(sm.ctx,"E122",ex.file,ex.line,ex.col,retention_message(phase!=0))
 
 pkg fn_value(fc *chk.FnCtx, id, fid, ein uint) uint uses alloc mem io:

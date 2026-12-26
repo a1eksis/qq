@@ -11,6 +11,8 @@ pub(super) struct FlowCache {
     changed: Vec<u64>,
     checked: Vec<u64>,
     reads: Vec<RefCell<Vec<u32>>>,
+    callbacks: Vec<Box<[u64]>>,
+    pending: RefCell<Vec<u64>>,
 }
 
 #[derive(Clone, Copy)]
@@ -18,11 +20,14 @@ pub(super) struct FlowInputs<'a> {
     borrows: &'a [u64],
     pub owning: &'a [bool],
     reads: &'a RefCell<Vec<u32>>,
+    callbacks: &'a [Box<[u64]>],
+    pending: &'a RefCell<Vec<u64>>,
 }
 
 impl FlowCache {
     pub(super) fn new(n: usize) -> Self {
-        Self { clock: 0, changed: vec![0; n + 1], checked: vec![0; n], reads: vec![RefCell::default(); n] }
+        Self { clock: 0, changed: vec![0; n + 1], checked: vec![0; n], reads: vec![RefCell::default(); n],
+            callbacks: Vec::new(), pending: RefCell::default() }
     }
 
     pub(super) fn begin<'a>(&'a mut self, i: usize, borrows: &'a [u64], owning: &'a [bool], first: bool) -> Option<FlowInputs<'a>> {
@@ -31,7 +36,16 @@ impl FlowCache {
         // Snapshot before evaluating a recursive call so a change to itself invalidates the body.
         self.checked[i] = self.clock;
         reads.get_mut().clear();
-        Some(FlowInputs { borrows, owning, reads })
+        Some(FlowInputs { borrows, owning, reads, callbacks: &self.callbacks, pending: &self.pending })
+    }
+
+    fn finish_callbacks(&mut self, fi: usize) -> bool {
+        let Some(row) = self.callbacks.get_mut(fi) else { return false };
+        let pending = self.pending.get_mut();
+        let changed = **row != **pending;
+        if changed { *row = Box::from(pending.as_slice()); }
+        pending.clear();
+        changed
     }
 
     pub(super) fn changed(&mut self, i: usize) {
@@ -49,6 +63,31 @@ impl FlowCache {
 }
 
 impl FlowInputs<'_> {
+    // Rows map a callback parameter to the views it receives. Only the
+    // concrete OwnedFn conversion needs to allow for unseen callers here.
+    pub(super) fn invoke(self, mut callbacks: u64, args: u64) {
+        if callbacks == 0 || args == 0 || self.callbacks.is_empty() { return; }
+        let mut row = self.pending.borrow_mut();
+        while callbacks != 0 {
+            let i = callbacks.trailing_zeros() as usize;
+            callbacks &= callbacks - 1;
+            if row.len() <= i { row.resize(i + 1, 0); }
+            row[i] |= args;
+        }
+    }
+
+    pub(super) fn forward(self, fi: usize, slots: &[u64; 64]) {
+        let Some(row) = self.callbacks.get(fi) else { return };
+        for (i, mut args) in row.iter().copied().enumerate() {
+            let mut sources = 0;
+            while args != 0 {
+                sources |= slots[args.trailing_zeros() as usize];
+                args &= args - 1;
+            }
+            self.invoke(slots[i], sources);
+        }
+    }
+
     pub(super) fn observe(self, i: usize) {
         let mut reads = self.reads.borrow_mut();
         if reads.last() != Some(&(i as u32)) { reads.push(i as u32); }
@@ -148,6 +187,7 @@ impl Checker<'_> {
         let (mut st_g, mut cl_a, mut cl_p, mut mp_a, mut am_a) = (vec![0u64; nf], vec![0u64; nf], vec![0u64; nf], vec![0u64; nf], vec![0u64; nf]);
         let (mut conv_f, mut fg_dirty, mut fg_map, mut fe_map) = (false, true, FxMap::default(), FxMap::default());
         let mut cache = FlowCache::new(nf);
+        if !self.erased.bounds.is_empty() { cache.callbacks.resize(nf, Box::default()); }
         for pass in 0..64 {
             if std::mem::take(&mut fg_dirty) {
                 let mut next_fe = FxMap::default();
@@ -170,16 +210,23 @@ impl Checker<'_> {
             for (fid, _, _, _, body) in &self.fn_bodies {
                 let fi = fid.0 as usize;
                 let Some(rb) = cache.begin(fi, &ret_b, &owning, pass == 0) else { continue };
-                let (m, ma, sm, sma, sg, cl, cp, mp, am, bm) = self.compute_fn_flow(arena, fi, body, rb, &ret_a, &st_m, &st_ma, &st_g, &cl_a, &cl_p, &mp_a, &am_a, &backing, &is_ar, &has_ar, &fg_map, &fe_map, &mut seen);
-                // Even when no local packing site is visible, an erased call
-                // can mutate its environment and requires an exclusive receiver.
-                let mp = if self.fns[fi].recv.is_some_and(|s| self.types.structs[s.0 as usize].erased_signature.is_some()) { mp | 1 } else { mp };
-                let (rm, ra) = if esc_ret[fi] { (m, ma) } else { (0, 0) };
+                let (m, ma, mut sm, mut sma, mut sg, cl, cp, mp, am, bm) = self.compute_fn_flow(arena, fi, body, rb, &ret_a, &st_m, &st_ma, &st_g, &cl_a, &cl_p, &mp_a, &am_a, &backing, &is_ar, &has_ar, &fg_map, &fe_map, &mut seen);
+                let (mut rm, mut ra) = if esc_ret[fi] { (m, ma) } else { (0, 0) };
+                let mut mp = mp;
+                if self.fns[fi].recv.is_some_and(|s| self.types.structs[s.0 as usize].erased_signature.is_some()) {
+                    // Every pack site rules out references to the environment escaping.
+                    // Dispatch still borrows it exclusively, even without a local target.
+                    mp |= 1;
+                    sg &= !1;
+                    rm &= !1;
+                    ra &= !1;
+                    for row in sm[1..].iter_mut().chain(&mut sma[1..]) { *row &= !1; }
+                }
                 // The scratch matrix always has 64 rows. Most final summaries need none.
                 let n = sm.iter().rposition(|r| *r != 0).map_or(0, |i| i + 1);
                 let na = sma.iter().rposition(|r| *r != 0).map_or(0, |i| i + 1);
                 let (stored, stored_a) = (sm[..n] != *st_m[fi], sma[..na] != *st_ma[fi]);
-                if rm != ret_b[fi] || ra != ret_a[fi] || stored || stored_a || sg != st_g[fi] || cl != cl_a[fi] || cp != cl_p[fi] || mp != mp_a[fi] || am != am_a[fi] || bm != backing[fi] {
+                if cache.finish_callbacks(fi) || rm != ret_b[fi] || ra != ret_a[fi] || stored || stored_a || sg != st_g[fi] || cl != cl_a[fi] || cp != cl_p[fi] || mp != mp_a[fi] || am != am_a[fi] || bm != backing[fi] {
                     cache.changed(fi);
                     backing[fi] = bm;
                     fg_dirty |= sg != st_g[fi] || stored || stored_a;
@@ -219,6 +266,7 @@ impl Checker<'_> {
         let mut sum = SafetySummaries {
             indirect_close,
             owning, non_copy, is_ar, has_ar, fn_must_close_arg: vec![0; nf], receiver_write, fn_self_export: vec![!conv_f; nf], fn_ret_borrows: ret_b, fn_ret_arena: ret_a,
+            fn_callback_args: cache.callbacks,
             fn_stores_arg: st_m, fn_stores_arena: st_ao, fn_stores_global: st_g, fn_closes_arg: cl_a, fn_closes_ptr: cl_p, fn_mutates_param: mp_a,
             fn_arena_mut: am_a, fn_backing_mut: backing, iface_summary, fnptr_stores, fnptr_glob: fg_map, closure_cap_flows,
             globals: Default::default(), self_stores: Default::default(), intra: Default::default(),

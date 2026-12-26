@@ -11,6 +11,7 @@ clear_sum(s *SafetySum):
  s.mut_param.clear(); s.arena_mut.clear(); s.backing_mut.clear()
  s.iface_cl.clear(); s.iface_sg.clear()
  s.stores.spans.clear(); s.stores.rows.clear()
+ s.callback_args.spans.clear(); s.callback_args.rows.clear()
  s.stores_a.spans.clear(); s.stores_a.rows.clear()
  s.stores_only_a.spans.clear(); s.stores_only_a.rows.clear()
  s.indirect.spans.clear(); s.indirect.rows.clear()
@@ -48,6 +49,7 @@ extend_helpers(sm *Sema, out *SafetySum) uses alloc mem:
  out.mut_self.grow_zeros(nf); out.self_export.grow_zeros(nf); out.rebound.grow_zeros(nf); out.ret_b.grow_zeros(nf); out.ret_a.grow_zeros(nf)
  out.stores_global.grow_zeros(nf); out.closes_arg.grow_zeros(nf); out.must_closes_arg.grow_zeros(nf)
  out.closes_ptr.grow_zeros(nf); out.mut_param.grow_zeros(nf); out.arena_mut.grow_zeros(nf); out.backing_mut.grow_zeros(nf)
+ if sm.erased.sites.len!=0: out.callback_args.spans.grow_fill(nf,safety_store.Span{})
  out.stores.spans.grow_fill(nf, safety_store.Span{}); out.stores_a.spans.grow_fill(nf, safety_store.Span{}); out.stores_only_a.spans.grow_fill(nf, safety_store.Span{})
  if sm.globals.len > 0 { out.globals.fn_mut.grow_zeros(nf); out.globals.fn_ret.grow_zeros(nf); out.globals.fn_out_d.grow_zeros(nf); out.globals.fn_out_g.grow_zeros(nf) }
  for fi in from..nf:
@@ -58,6 +60,9 @@ extend_helpers(sm *Sema, out *SafetySum) uses alloc mem:
   if fi < out.globals.fn_mut.len: out.globals.fn_mut[fi] = gm
   out.closes_ptr[fi] = rp; out.stores_global[fi] = rg; out.closes_arg[fi] = 1; out.must_closes_arg[fi] = 1
   out.mut_param[fi] = 1; out.arena_mut[fi] = ram; out.backing_mut[fi] = rbm
+
+_update_callbacks(t *safety_store.Table, fi uint, args []uint) bool uses alloc:
+ fi<t.spans.len && (args.len!=0 || t.has(fi)) && t.update(fi,args)
 
 eval_fn(indirect_close bool, fl *FlowCtx, fi uint, is_esc bool, need_za, need_zd *bool) FnFlowRes uses alloc mem:
  sm = fl.sm; ns = sm.structs.len
@@ -86,8 +91,17 @@ eval_fn(indirect_close bool, fl *FlowCtx, fi uint, is_esc bool, need_za, need_zd
  for k..fl.store_n: fl.store[k] = 0
  for k..fl.store_an: fl.store_a[k] = 0
  fl.store_n = 0; fl.store_an = 0; fl.rebound = 0
+ fl.callback_args.clear()
  _=stmts_flow(fl, f_bs, f_bn, true)
- if sm.fns[fi].erased_helper && f_recv!=NO: fl.mut_p|=1
+ if sm.fns[fi].erased_helper && f_recv!=NO:
+  // Packing rules out environment references in results and output arguments.
+  // Dispatch still requires exclusive access.
+  fl.mut_p|=1
+  fl.glob &= ~1
+  fl.ret &= ~1
+  fl.ret_a &= ~1
+  for d in 1..fl.store_n: fl.store[d] &= ~1
+  for d in 1..fl.store_an: fl.store_a[d] &= ~1
  if uninit_drop { fl.close &= ~1; fl.ret_close &= ~1 }
  // Box owns its pointee. Only the element's cleanup can close a borrow.
  if ic != 0 && (fl.close_p & 1) != 0 && f_recv < ns && sm.structs[f_recv].module == sm.fns[fi].module:
@@ -119,6 +133,7 @@ compute_summaries_into(fc *chk.FnCtx, from uint, out *SafetySum) uses alloc mem:
  out.owning.reserve(ns + ne)
  out.is_ar.grow_zeros(ns); out.has_ar.grow_zeros(ns); out.mut_self.grow_zeros(nf); out.self_export.grow_zeros(nf)
  out.rebound.grow_zeros(nf); out.ret_b.grow_zeros(nf); out.ret_a.grow_zeros(nf)
+ if sm.erased.sites.len!=0: out.callback_args.spans.grow_fill(nf,safety_store.Span{})
  out.stores.spans.grow_fill(nf, safety_store.Span{}); out.stores_a.spans.grow_fill(nf, safety_store.Span{})
  out.stores_only_a.spans.grow_fill(nf, safety_store.Span{}); out.indirect.spans.grow_fill(sm.imethods.len + sm.tys.len, safety_store.Span{})
  out.stores_global.grow_zeros(nf); out.closes_arg.grow_zeros(nf); out.must_closes_arg.reserve(nf)
@@ -220,7 +235,7 @@ cleanup_update(fc *chk.FnCtx, out *SafetySum, recheck *Vec<byte>) int uses alloc
   rm = res.rm; ra = res.ra; rg = res.rg; rc = res.rc; rcp = res.rcp; rmp = res.rmp; ram = res.ram; rbm = res.rbm
   st_c = (fl.store_n != 0 || out.stores.has(fi)) && out.stores.update(fi, fl.store[..fl.store_n])
   sta_c = (fl.store_an != 0 || out.stores_a.has(fi)) && out.stores_a.update(fi, fl.store_a[..fl.store_an])
-  sd = st_c || sta_c || rm != out.ret_b[fi] || ra != out.ret_a[fi] || rg != out.stores_global[fi] || rc != out.closes_arg[fi] || rcp != out.closes_ptr[fi] || rmp != out.mut_param[fi] || ram != out.arena_mut[fi] || rbm != out.backing_mut[fi]
+  sd = _update_callbacks(&out.callback_args,fi,fl.callback_args[..]) || st_c || sta_c || rm != out.ret_b[fi] || ra != out.ret_a[fi] || rg != out.stores_global[fi] || rc != out.closes_arg[fi] || rcp != out.closes_ptr[fi] || rmp != out.mut_param[fi] || ram != out.arena_mut[fi] || rbm != out.backing_mut[fi]
   if sd:
    if rg != out.stores_global[fi] || st_c || sta_c: any_rg_st = true
    if sm.ifaces.len > 0 && sm.fns[fi].recv != NO: any_iface = true
@@ -321,7 +336,7 @@ _flow_fp(fc *chk.FnCtx, out *SafetySum, from uint, ord *Vec<uint>, todo *Vec<byt
    sd = rm != out.ret_b[fi] || ra != out.ret_a[fi] || rg != out.stores_global[fi] || rc != out.closes_arg[fi] || rcp != out.closes_ptr[fi] || rmp != out.mut_param[fi] || ram != out.arena_mut[fi] || rbm != out.backing_mut[fi]
    st_chg = (fl.store_n!=0 || out.stores.has(fi)) && out.stores.update(fi,fl.store[..fl.store_n])
    sta_chg = (fl.store_an!=0 || out.stores_a.has(fi)) && out.stores_a.update(fi,fl.store_a[..fl.store_an])
-   if st_chg || sta_chg: sd=true
+   if _update_callbacks(&out.callback_args,fi,fl.callback_args[..]) || st_chg || sta_chg: sd=true
    if sd:
     if (rg != out.stores_global[fi] || st_chg || sta_chg) && fi < fpc.in_fp.len && (fpc.in_fp[fi] != 0): fp_sg_chg = true
     out.ret_b[fi] = rm; out.ret_a[fi] = ra; out.stores_global[fi] = rg; out.closes_arg[fi] = rc; out.closes_ptr[fi] = rcp; out.mut_param[fi] = rmp; out.arena_mut[fi] = ram; out.backing_mut[fi]=rbm

@@ -342,8 +342,7 @@ impl Checker<'_> {
         if let Some(es) = effs {
             let mut ef = Effects::EMPTY;
             for e in es { if let Some(b) = Effects::from_name(e) { ef = ef.union(b); } }
-            // An OwnedFn hint may have an unresolved return type. The probe
-            // only supplies parameter types and does not allocate a wrapper.
+            // Supply known parameter and result types without allocating a wrapper.
             Some(self.types.closure(ps, r, ef))
         } else { Some(self.types.fn_ptr(ps, r)) }
     }

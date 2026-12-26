@@ -20,10 +20,28 @@ CLEANUP = "cleanup"
 
 # Expected findings identify the conversion site, even when two sites share an adapter.
 CASES = (
+    *((name, MATRIX_SRC["owned_fn_" + name], ((INVOKE, 3, 2),))
+      for name in ("environment_result", "environment_output", "wide_output", "environment_callback")),
+    ("environment_forwarded", MATRIX_SRC["owned_fn_environment_forwarded"], ((INVOKE, 4, 2),)),
+    ("implicit_view", """make() (OwnedFn(Fn(str))) uses alloc:
+ data byte[2]=[65,66]
+ move |visit| { visit(data) }
+other():
+ read Fn(str)=|s| { _=s.len }
+""", ((INVOKE, 3, 2),)),
+    ("thin_reader", """read(p const *uint): _=*p
+other():
+ visit fn(const *uint)=read
+make() (OwnedFn(fn(const *uint))) uses alloc:
+ n=1
+ move |visit| { visit(&n) }
+""", ()),
+    *((name, MATRIX_SRC["owned_fn_" + name], ()) for name in
+      ("typed_values", "environment_local", "unpacked_result")),
     ("invoke_retention", MATRIX_SRC["owned_fn_invoke_retention"], ((INVOKE, 4, 2),)),
     ("cleanup_retention", MATRIX_SRC["owned_fn_cleanup_retention"], ((CLEANUP, 6, 2),)),
     *((name, MATRIX_SRC["owned_fn_" + name], ()) for name in
-      ("separate_dispatch", "forward_live", "producer_failure_before_receiver")),
+      ("separate_dispatch", "forward_live", "producer_failure_before_receiver", "wide_scalar", "caller_storage")),
     ("both_void_targets", MARK + FACTORY + " m=Mark{1}\n move || { saved=&m.n }\n",
      ((INVOKE, 6, 2), (CLEANUP, 6, 2))),
     ("forwarded", SAVED + "save(x *uint) uses state: saved=x\n"
@@ -65,8 +83,9 @@ CASES = (
 
 def check_case(binaries, folder, name, source, phases):
     (folder / "main.qq").write_text(source)
-    expected = Counter(("E122", f"OwnedFn {phase} cannot store a reference to its environment in a global",
-                        "main.qq", line, col) for phase, line, col in phases)
+    messages = {INVOKE: "OwnedFn invocation cannot store or return a reference to its environment",
+                CLEANUP: "OwnedFn cleanup cannot store a reference to its environment in a global"}
+    expected = Counter(("E122", messages[phase], "main.qq", line, col) for phase, line, col in phases)
     case = Case(name, "temporal", "check", "err:E122" if phases else "pass", source)
     reports = []
     markers = []

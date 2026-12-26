@@ -115,6 +115,9 @@ impl Walk<'_> {
             let prefix = lhs.map_or(default_path, |lhs| self.store_path(lhs, dst_slot));
             let dst_path = compose_path(prefix, suffix);
             for (src_slot, arena_src) in self.origins.slots(src.0, src.1, src.5) {
+                // Only a concrete method can expose its environment. The dispatch
+                // receiver is a separate wrapper, and each pack checks that method.
+                if src_slot == 0 && dst_slot != 0 && self.sig.recv.is_some_and(|s| self.c.types.structs[s.0 as usize].erased_signature.is_some()) { continue; }
                 let (src_path, borrow_src) = if src_slot == dst_slot {
                     let Some(path) = self.sibling_source(src_slot, dst_path, lhs, suffix != 0, rhs) else { continue };
                     path

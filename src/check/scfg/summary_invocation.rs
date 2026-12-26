@@ -11,6 +11,19 @@ pub(crate) struct InvokeArg {
     pub source_path: u32,
 }
 
+impl InvokeArg {
+    pub(super) fn exposes_receiver(self, c: &Checked, fid: u32) -> bool {
+        if self.source_slot != 0 || self.callback_slot == 0 { return false; }
+        let sig = &c.fns[fid as usize];
+        let Some((_, ty, _)) = sig.params.get(self.callback_slot as usize - 1) else { return false };
+        // A thin function has no caller-owned captures. Its global effects
+        // are already included in the method's summary.
+        let crate::types::Ty::Closure { params, .. } = c.types.get(*ty) else { return false };
+        self.callback_arg != 0 && params.get(self.callback_arg as usize - 1).is_some_and(|&arg|
+            super::super::super::safety_util::is_escape_ty(&c.types, arg, &mut Vec::new()))
+    }
+}
+
 pub fn call_invoke_args<'a>(c: &Checked, sum: &'a Summary, eid: u32) -> &'a [InvokeArg] {
     let fid = direct_call_id(c, eid).or_else(|| boxed_iface_target(c, eid).map(|f| f.0));
     fid.and_then(|fid| sum.invoke_args.get(fid as usize)).map_or(&[], Vec::as_slice)

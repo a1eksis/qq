@@ -383,17 +383,18 @@ impl Checker<'_> {
                     let (mut all, mut g, mut env_in) = (0u64, 0u64, 0u64);
                     let indirect = gm.is_some() && !external;
                     for (ai, a) in args.iter().enumerate() {
-                        let am = self.expr_flow(arena, a.value, fl);
+                        let pt = self.view_param_type(a.value, *callee, resolved, ai);
+                        let am = self.binding_flow(arena, a.value, pt, false, fl);
                         let au = am.0 | am.1;
-                        if !self.is_escape_expr_ty(a.value) { continue; }
                         all |= au;
                         if let Some(m) = gm && (ai >= 63 || m & (1u64 << (ai + 1)) != 0) { g |= au; }
                         if cm_u != 0 && (ai >= 63 || em & (1u64 << (ai + 1)) != 0) { env_in |= au; }
                         // An unknown callback can close a forwarded pointer to an owner.
-                        if indirect && au != 0 && self.flow_owner_ptr(a.value, fl) {
+                        if indirect && au != 0 && self.flow_owner_ptr(a.value, fl) && self.call_arg_is_mut(*callee, resolved, ai) {
                             self.flow_close_arg(arena, id, a.value, fl, false);
                         }
                     }
+                    fl.rb.invoke(cm_u, all);
                     self.flow_closure_env_store(arena, *callee, cm_u, env_in, &mut g, fl);
                     if gm.is_some() { fl.mut_p |= all | cm_u; if !fl.in_arena_trust { fl.ar_m |= all | cm_u; } fl.glob |= g; expand_store(&mut fl.store, all, all); (if self.is_send_expr_ty(id) { 0 } else if self.is_escape_expr_ty(id) { all | cm_u } else { all }, 0) } else { (0, 0) }
                 }
@@ -480,6 +481,7 @@ impl Checker<'_> {
             if !fl.in_arena_trust && (fam & bit != 0 || (fmp & bit != 0 && self.in_ar_place(arena, fl.is_ar, a.value))) { fl.ar_m |= am.0 & ad; }
             if fc & bit != 0 { self.flow_close_arg(arena, id, a.value, fl, fcp & bit != 0); }
         }
+        fl.rb.forward(fi, &slots);
         for d in 0..fl.sm[fi].len().max(fl.sm_a[fi].len()) {
             let (mut r0, mut ra) = (fl.sm[fi].get(d).copied().unwrap_or(0), fl.sm_a[fi].get(d).copied().unwrap_or(0));
             let (is_gd, mut sv) = (glob_dst & (1u64 << d) != 0, (0u64, 0u64));

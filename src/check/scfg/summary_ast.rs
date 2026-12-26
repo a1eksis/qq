@@ -488,12 +488,6 @@ pub(super) fn scan_ast(c: &Checked, sum: &mut Summary, facts: &super::Facts, sig
         w.cur.mut_p |= 1;
         w.cur.mut_self_fmask |= 1 << 63;
     }
-    // A Cell changes its contents through shared references. Restrict this
-    // exception to const validation so the loan solver still sees the write.
-    if facts.const_validation && let Some((swap, _)) = cell_write(c, sig) {
-        let shared = if swap { 3 } else { 1 };
-        w.cur.mut_p &= !shared;
-        w.cur.scalar_mut &= !shared;
-    }
+    w.finish_receiver();
     (w.cur, w.has_calls)
 }

@@ -154,7 +154,25 @@ _write_text(a *Asm, writer uint) uses alloc:
  a.add_i(RSI, 4)
  a.call_pos(writer)
 
-_handler(a *Asm, ro *Buf, table, count, fmt, writer uint, bounds bool) uint uses alloc:
+_oom_stub(a *Asm, ro *Buf) uint uses alloc:
+ lea_ro(a, RSI, ro.len)
+ msg = "qq trap 0x12 (oom)\n"
+ a64_asm.put32(ro, msg.len)
+ ro.push(msg)
+ a.jmp_rel32()
+
+_handler(a *Asm, ro *Buf, table, count, fmt, writer uint, bounds bool, oom_jmp uint) uint uses alloc:
+ oom_lookup = 0
+ if oom_jmp != 0:
+  a.patch_here(oom_jmp)
+  a.load(R8, RSP, 0, 8)
+  a.and_i(RSP, -16)
+  a.sub_i(RSP, 32)
+  a.mov_rr(RBX, RBP)
+  a.mov_rr(R13, RSI)
+  a.mov_ri64(R12, 1)
+  a.mov_ri64(R15, interp_rt.BT_MAX)
+  oom_lookup = a.jmp_rel32()
  p = a.pos()
  // A failed check reaches this code by CALL or Jcc. No return is possible.
  a.and_i(RSP, -16)
@@ -170,6 +188,7 @@ _handler(a *Asm, ro *Buf, table, count, fmt, writer uint, bounds bool) uint uses
  _write_text(a, writer)
  a.add_i(R14, 5)
  if bounds: _bounds(a, ro, fmt, writer)
+ if oom_jmp != 0: a.mov_ri64(R13, 0)
  a.mov_rr(RBX, RBP)
  a.mov_ri64(R15, interp_rt.BT_MAX)
  frame = a.pos()
@@ -183,9 +202,18 @@ _handler(a *Asm, ro *Buf, table, count, fmt, writer uint, bounds bool) uint uses
  a.test_(R12, R12)
  parent = a.jcc_rel32(CC_NE)
 
- // Binary search the ordered (return PC, record offset) pairs. Only a
- // return to a recorded qq call permits another frame read.
+ // The cursor points to the caller frame belonging to the return PC.
+ advance = a.pos()
+ a.test_(RBX, RBX)
+ invalid_base = a.jcc_rel32(CC_E)
+ a.load(R11, RBX, 0, 8)
+ a.cmp(R11, RBX)
+ invalid = a.jcc_rel32(CC_BE)
+ a.test_i(R11, 15)
+ unaligned = a.jcc_rel32(CC_NE)
  a.load(R8, RBX, 8, 8)
+ a.mov_rr(RBX, R11)
+ if oom_lookup != 0: a.patch_here(oom_lookup)
  lea_ro(a, R9, table)
  a.mov_ri64(R10, 0)
  a.mov_ri64(R11, count)
@@ -204,30 +232,55 @@ _handler(a *Asm, ro *Buf, table, count, fmt, writer uint, bounds bool) uint uses
  a.lea(R10, RAX, 1)
  a.jmp_pos(search)
  a.patch_here(found)
- a.load(R11, RBX, 0, 8)
- a.cmp(R11, RBX)
- invalid = a.jcc_rel32(CC_BE)
- a.test_i(R11, 15)
- unaligned = a.jcc_rel32(CC_NE)
- a.mov_rr(RBX, R11)
  a.load_idx(R14, R9, RAX, 3, 4, 4)
+ skip_runtime = 0
+ if oom_jmp != 0:
+  a.test_(R14, R14)
+  skip_runtime = a.jcc_rel32(CC_E)
+  a.test_(R13, R13)
+  printed = a.jcc_rel32(CC_E)
+  a.mov_rr(RSI, R13)
+  a.load(RDX, RSI, 0, 4)
+  a.add_i(RSI, 4)
+  a.call_pos(writer)
+  a.mov_ri64(R13, 0)
+  a.patch_here(printed)
  lea_ro(a, R10, 0)
  a.add(R14, R10)
  a.patch_here(parent)
  a.test_(R15, R15)
  a.jcc_pos(CC_NE, frame)
  _literal(a, ro, writer, "  ... (stack truncated)\n")
+ if oom_jmp != 0:
+  done = a.jmp_rel32()
+  a.patch_here(skip_runtime)
+  // Only a framed realloc immediately below alloc can be transparent.
+  a.test_(R13, R13)
+  finished = a.jcc_rel32(CC_E)
+  a.test_(R12, R12)
+  repeated = a.jcc_rel32(CC_E)
+  a.mov_ri64(R12, 0)
+  a.jmp_pos(advance)
+  a.patch_here(finished)
+  a.patch_here(repeated)
+  a.patch_here(done)
  a.patch_here(stop)
+ a.patch_here(invalid_base)
  a.patch_here(invalid)
  a.patch_here(unaligned)
+ if oom_jmp != 0:
+  a.test_(R13, R13)
+  printed = a.jcc_rel32(CC_E)
+  _literal(a, ro, writer, "qq trap 0x12\n")
+  a.patch_here(printed)
  a.mov_ri64(RDI, 1)
  sys(a, SYS_EXIT_GROUP)
  a.ud2()
  p
 
-/// The ELF text base is independent of section lengths. Only compiler-emitted
-/// checks have a known frame. Runtime failures keep their compact handler.
-pkg emit(g *XGen) uint uses alloc mem:
+/// The ELF text base is independent of section lengths. Runtime calls are
+/// recorded after their machine code has been emitted.
+_emit(g *XGen, fmt, oom_jmp uint) uses alloc mem:
  lay = elf64.compute_layout(elf64.BASE_VA, elf64.PAGE_X64, 0, 0, 0)
  use b = str.buf_new()
  use rec = str.buf_new()
@@ -240,22 +293,24 @@ pkg emit(g *XGen) uint uses alloc mem:
  for i..n:
   fx = g.a.fixes[i]
   if fx.kind != FX_SITE: continue
-  s = g.sites[fx.a]
-  if s.detail != 0: bounds = true
-  if s.code != 0: continue
+  off = 0
+  if fx.a != ast.NO:
+   s = g.sites[fx.a]
+   if s.detail != 0: bounds = true
+   if s.code != 0: continue
+   off = _record(g, s, &names, &headers, &b, &rec)
   pc = lay.text_va + fx.off + 1
   if pc <= last || pc > 0xffffffff: g.a.overflow = true
   last = pc
   a64_asm.put32(&callers, pc)
-  a64_asm.put32(&callers, _record(g, s, &names, &headers, &b, &rec))
+  a64_asm.put32(&callers, off)
  table = g.ro.len
  g.ro.push(callers.as_str())
- fmt = emit_fmt_u64(&g.a, RDI, RSI)
  writer = _writer(&g.a)
- handler = _handler(&g.a, &g.ro, table, callers.len / 8, fmt, writer, bounds)
+ handler = _handler(&g.a, &g.ro, table, callers.len / 8, fmt, writer, bounds, oom_jmp)
  for i..n:
   fx = g.a.fixes[i]
-  if fx.kind != FX_SITE: continue
+  if fx.kind != FX_SITE || fx.a == ast.NO: continue
   s = g.sites[fx.a]
   if s.code == 0: continue
   off = _record(g, s, &names, &headers, &b, &rec)
@@ -263,4 +318,13 @@ pkg emit(g *XGen) uint uses alloc mem:
   lea_ro(&g.a, RSI, off)
   g.a.jmp_pos(handler)
  if g.ro.len > 0xffffffff: g.a.overflow = true
- fmt
+
+pkg emit_linux_runtime(g *XGen) RtOut uses alloc mem:
+ trace_oom = g.debug && (rt_bit(g.rt_used, RT_ALLOC) || rt_bit(g.rt_used, RT_REALLOC))
+ has_bt = g.debug && (g.has_trap || trace_oom)
+ fmt = if has_bt: emit_fmt_u64(&g.a, RDI, RSI) else: 0
+ oom_pos = if trace_oom: g.a.pos() else: 0
+ oom_jmp = if trace_oom: _oom_stub(&g.a, &g.ro) else: 0
+ rt = emit_runtime(&g.a, g.glob_sz, g.rt_used & (~x64_vec.FAST_RT_MASK), g.has_trap && !g.debug, g.need_hs, g.need_cap, g.need_crc_str, &g.ro, fmt, g.a.need_cv_wait_timeout, oom_pos)
+ if has_bt: _emit(g, fmt, oom_jmp)
+ rt

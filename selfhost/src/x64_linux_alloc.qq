@@ -129,7 +129,7 @@ _unlink(a *Asm, unlock uint=ast.NO) uses alloc:
  a.patch_here(last)
 
 /// Allocate a 16-byte aligned block, rounding zero up to one byte.
-emit_alloc(a *Asm, heap_off, trap_pos, lock_slow uint, has_threads bool) uint uses alloc:
+emit_alloc(a *Asm, heap_off, trap_pos, lock_slow uint, has_threads, trace_oom bool) uint uses alloc:
  p = a.pos()
  a.cmp_i(RDI, _MAX_SMALL); j_large = a.jcc_rel32(CC_A)
  a.mov_ri64(RAX, 16); a.cmp(RDI, RAX); a.cmovcc(CC_A, RAX, RDI)
@@ -167,7 +167,8 @@ emit_alloc(a *Asm, heap_off, trap_pos, lock_slow uint, has_threads bool) uint us
  a.push(R11)
  a.xor32(RDI, RDI); a.mov_ri64(RDX, 3); a.mov_ri64(R10, 0x22)
  a.mov_ri64(R8, U64_MAX); a.xor32(R9, R9); sys(a, _SYS_MMAP)
- a.cmp_i(RAX, -4095); a.jcc_pos(CC_AE, trap_pos)
+ a.cmp_i(RAX, -4095)
+ oom = if trace_oom: a.jcc_rel32(CC_AE) else { a.jcc_pos(CC_AE, trap_pos); ast.NO }
  a.pop(R11)
  if has_threads: a.pop(R9)
  a.pop(R8); a.pop(RCX)
@@ -184,6 +185,11 @@ emit_alloc(a *Asm, heap_off, trap_pos, lock_slow uint, has_threads bool) uint us
  a.add(RSI, RDI); a.store(RDI, END, RSI, 8)
  a.lea(RDX, R8, HEAD); a.store(RDI, PREV_LINK, RDX, 8); a.store(R8, HEAD, RDI, 8)
  a.add_i(RAX, HEADER); a.lea_idx(RDX, RAX, R11, 0, 0); a.jmp_pos(carve)
+ if trace_oom:
+  // Expose the caller's return PC after the failing syscall.
+  a.patch_here(oom)
+  a.add_i(RSP, if has_threads: 32 else: 24)
+  a.jmp_pos(trap_pos)
  // Large direct mmap (`size > 65536`) or OOM (`size >= 2^63`)
  a.patch_here(j_large)
  a.test_(RDI, RDI); a.jcc_pos(CC_S, trap_pos)
@@ -223,7 +229,7 @@ emit_free(a *Asm, heap_off, lock_slow uint, has_threads bool) uint uses alloc:
  p
 
 /// `realloc(RDI=ptr, RSI=size) -> RAX`: leaf in-place fast path for small fits, slab grow/shrink, `mremap` for large.
-emit_realloc(a *Asm, alloc_pos, free_pos, trap_pos uint) uint uses alloc:
+emit_realloc(a *Asm, alloc_pos, free_pos, trap_pos uint, trace_oom bool) uint uses alloc:
  p = a.pos()
  a.test_(RDI, RDI); j_null = a.jcc_rel32(CC_E)
  a.test_(RSI, RSI); j_nz = a.jcc_rel32(CC_NE); a.mov_ri64(RSI, 1); a.patch_here(j_nz)
@@ -237,7 +243,9 @@ emit_realloc(a *Asm, alloc_pos, free_pos, trap_pos uint) uint uses alloc:
  a.mov_rr(RBX, RDI); a.mov_rr(R12, RSI); a.mov_rr(R13, RCX)
  a.cmp_i(R13, CLASSES); j_do_large = a.jcc_rel32(CC_AE)
  // Small -> larger (small or large): alloc, copy `16 << old_cls` via `rep movsq`, free old
- a.mov_rr(RDI, R12); a.call_pos(alloc_pos); a.mov_rr(R12, RAX)
+ a.mov_rr(RDI, R12); a.call_pos(alloc_pos)
+ if trace_oom: a.add_fix(FX_SITE, a.pos() - 1, ast.NO)
+ a.mov_rr(R12, RAX)
  a.mov_rr(RCX, R13); a.mov_ri64(R8, 16); a.shl(R8); a.mov_rr(RCX, R8)
  a.mov_rr(RDI, R12); a.mov_rr(RSI, RBX); a.shr_i(RCX, 3); _rep_movsq(a)
  a.mov_rr(RDI, RBX); a.call_pos(free_pos)
@@ -247,6 +255,7 @@ emit_realloc(a *Asm, alloc_pos, free_pos, trap_pos uint) uint uses alloc:
  a.cmp_i(R12, _MAX_SMALL); j_l2l = a.jcc_rel32(CC_A)
  // Large -> small shrink: alloc small, copy `min(old_total - 16, new_size)`, munmap old
  a.mov_rr(RDI, R12); a.call_pos(alloc_pos)
+ if trace_oom: a.add_fix(FX_SITE, a.pos() - 1, ast.NO)
  a.lea(RCX, R13, -16); a.cmp(RCX, R12); a.cmovcc(CC_A, RCX, R12)
  a.mov_rr(R12, RAX); a.mov_rr(R8, RCX)
  a.mov_rr(RDI, R12); a.mov_rr(RSI, RBX); a.shr_i(RCX, 3); _rep_movsq(a)
@@ -261,7 +270,9 @@ emit_realloc(a *Asm, alloc_pos, free_pos, trap_pos uint) uint uses alloc:
  sys(a, _SYS_MREMAP); a.cmp_i(RAX, -4095); j_fb = a.jcc_rel32(CC_AE)
  a.store(RAX, 0, R12, 8); a.add_i(RAX, 16); j_done2 = a.jmp_rel32()
  a.patch_here(j_fb); a.cmp(R12, R13); j_shrink = a.jcc_rel32(CC_B)
- a.lea(RDI, R12, -16); a.call_pos(alloc_pos); a.mov_rr(R12, RAX)
+ a.lea(RDI, R12, -16); a.call_pos(alloc_pos)
+ if trace_oom: a.add_fix(FX_SITE, a.pos() - 1, ast.NO)
+ a.mov_rr(R12, RAX)
  a.lea(RCX, R13, -16); a.mov_rr(RDI, R12); a.mov_rr(RSI, RBX); a.shr_i(RCX, 3); _rep_movsq(a)
  a.lea(RDI, RBX, -16); a.mov_rr(RSI, R13); sys(a, _SYS_MUNMAP)
  a.mov_rr(RAX, R12); j_done3 = a.jmp_rel32()

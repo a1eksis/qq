@@ -133,6 +133,112 @@ def test_x64_traps(qq: str, p: Path):
         check_frames(r.stderr, p.name, inner_line, main_line)
 
 
+def build_x64_oom(qq: str, td: Path, name: str, source: str, debug=True):
+    src, exe = td / f"{name}.qq", td / (name + ("_debug" if debug else "_plain"))
+    src.write_text(source)
+    flags = ["-g"] if debug else []
+    build = run([qq, "build", "-t", "x86_64-linux", "--release", "--verify-output",
+                 *flags, "-o", str(exe), str(src)])
+    assert build.returncode == 0, build.stderr
+    return exe
+
+
+def test_x64_oom_sites(qq: str, td: Path, runner):
+    source = """recur(n uint, p *byte) uint uses alloc:
+ if n > 0: return recur(n-1,p)+1
+ _=trust { realloc(p,0x8000_0000_0000_0000) }
+ 0
+main() uint uses alloc io:
+ if args_len()==1:
+  _=trust { alloc(0x8000_0000_0000_0000) }
+  return 2
+ p=trust { alloc(8) }
+ f=recur
+ f(if args_len()==2: 3 else: 80,p)
+"""
+    debug = build_x64_oom(qq, td, "oom_sites", source)
+    plain = build_x64_oom(qq, td, "oom_sites", source, debug=False)
+    compact = run([*runner, plain])
+    assert (compact.returncode, compact.stdout, compact.stderr) == (1, "", "qq trap 0x12\n"), compact
+    header = "qq trap 0x12 (oom)\n"
+    recur = "  in recur (oom_sites.qq:2)\n"
+    for argv, expected in (
+        ([], "  in main (oom_sites.qq:7)\n"),
+        (["x"], "  in recur (oom_sites.qq:3)\n" + recur * 3 + "  in main (oom_sites.qq:11)\n"),
+        (["x", "y"], "  in recur (oom_sites.qq:3)\n" + recur * 63 + "  ... (stack truncated)\n"),
+    ):
+        trace = run([*runner, debug, *argv])
+        assert (trace.returncode, trace.stdout, trace.stderr) == (1, "", header + expected), trace
+
+    startup = build_x64_oom(qq, td, "oom_startup", """initial() uint:
+ n=0
+ for i..4: n+=i
+ n
+mut value=initial()
+main() uint uses alloc state:
+ if value!=6: return 2
+ _=trust { alloc(0x8000_0000_0000_0000) }
+ 0
+""")
+    trace = run([*runner, startup])
+    expected = header + "  in main (oom_startup.qq:8)\n"
+    assert (trace.returncode, trace.stdout, trace.stderr) == (1, "", expected), trace
+
+
+def run_x64_oom_after_ready(exe: Path, *args):
+    import resource
+    import select
+
+    with subprocess.Popen([exe, *args], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                          stderr=subprocess.PIPE) as proc:
+        try:
+            ready, _, _ = select.select([proc.stdout], [], [], 10)
+            assert ready and proc.stdout.read(1) == b"R", "allocation fixture did not reach its gate"
+            status = Path(f"/proc/{proc.pid}/status").read_text()
+            vm_kib = next(int(line.split()[1]) for line in status.splitlines() if line.startswith("VmSize:"))
+            cap = (vm_kib + 32) * 1024
+            resource.prlimit(proc.pid, resource.RLIMIT_AS, (cap, cap))
+            stdout, stderr = proc.communicate(b"x", timeout=10)
+            return proc.returncode, stdout, stderr.decode()
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait()
+
+
+def test_x64_oom_mmap(qq: str, td: Path):
+    realloc = build_x64_oom(qq, td, "oom_realloc", """main() uint uses alloc io mem sync:
+ p=trust { alloc(64) }
+ _=write_fd(1,"R".ptr,1)
+ gate byte=0
+ _=read_fd(0,&gate,1)
+ if args_len()==2:
+  _=mutex_new()
+  return 2
+ _=trust { realloc(p,40000) }
+ 3
+""")
+    trace = run_x64_oom_after_ready(realloc)
+    assert trace == (1, b"", "qq trap 0x12 (oom)\n  in main (oom_realloc.qq:9)\n"), trace
+    # Allocating inside an unrecorded runtime helper keeps the compact reason.
+    trace = run_x64_oom_after_ready(realloc, "mutex")
+    assert trace == (1, b"", "qq trap 0x12\n"), trace
+
+    worker = build_x64_oom(qq, td, "oom_worker", """worker(n uint) uses alloc io mem:
+ _=write_fd(1,"R".ptr,1)
+ gate byte=0
+ _=read_fd(0,&gate,1)
+ _=trust { alloc(n) }
+main() uint uses alloc io mem sync:
+ h=thread_spawn(worker,40000)
+ if h==0: return 2
+ _=thread_join(h)
+ 3
+""")
+    trace = run_x64_oom_after_ready(worker)
+    assert trace == (1, b"", "qq trap 0x12 (oom)\n  in worker (oom_worker.qq:5)\n"), trace
+
+
 def test_c11_and_native_debuginfo(qq: str, td: Path):
     # A user directory named std is distinct from the selected SDK.
     p = td / "std" / "dbg.qq"
@@ -220,6 +326,13 @@ def main():
         td = Path(d)
         test_trap_backtraces(args.qq, td)
         print("PASS: trap backtraces (nested frames, bounds operands and truncation)")
+        runner = direct_runner("x86_64-linux", ROOT)
+        if runner is not None:
+            test_x64_oom_sites(args.qq, td, runner)
+            print("PASS: x86_64-linux allocator call sites, recursion and global initialization")
+        if runner == () and Path("/proc/self/status").is_file():
+            test_x64_oom_mmap(args.qq, td)
+            print("PASS: x86_64-linux mmap failures in realloc and a worker")
         test_c11_and_native_debuginfo(args.qq, td)
         print("PASS: C11 #line + native -g DWARF (.debug_info, gdb, deterministic)")
         for target in ("x86_64-linux", "aarch64-linux", "riscv64-linux"):

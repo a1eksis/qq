@@ -19,8 +19,8 @@ struct Docs:
 // A virtual root stores its text in ctx.sp. The loader owns every other file.
 Docs._reset() uses alloc mem:
  if current==NO: return
- ctx=sm.ctx
  analysis.clear();sm.reset()
+ ctx=sm.ctx
  if ctx.editor_single_file: ctx.files.clear()
  ctx.editor_single_file=false
  ctx.editor_roots.clear()
@@ -247,22 +247,22 @@ Docs.format(id_raw,params str) uses io alloc mem:
  json.push_str(&sb, formatted); sb.push("}]")
  lsp_wire.send_res(id_raw, sb.as_str())
 
-_word_at(line str,i uint,off *uint) str:
- if i>=line.len || !str.is_alnum(line[i]): return ""
+_word_at(line str,i uint,off *uint) uint:
+ if i>=line.len || !str.is_alnum(line[i]): return 0
  s = i
  while s > 0 && str.is_alnum(line[s - 1]): s--
  e = i + 1
  while e < line.len && str.is_alnum(line[e]): e++
  *off=s
- line[s..e]
+ e-s
 
 // Limit hover matches to identifier tokens and interpolated expressions.
-Docs._identifier(ln,off uint,word str) bool uses alloc mem io:
+Docs._identifier(ln,off,width uint) bool uses alloc mem io:
  ctx=sm.ctx
  if idents.len==0 && parsed:
   toks=lex.lex_vec(ctx,0,ctx.files[0].src)
   for t in toks: if t.kind==tok.TK_IDENT: idents.push(t.start)
- at=li.offs[ln]+off; lo=0; hi=idents.len
+ at=li.offs[ln]+off; word=ctx.files[0].src[at..at+width]; lo=0; hi=idents.len
  while lo<hi:
   mid=(lo+hi)/2
   if idents[mid]<at: lo=mid+1 else: hi=mid
@@ -324,9 +324,9 @@ Docs.navigate(id_raw,params,method str) uses io alloc mem:
    else: lsp_wire.send_res(id_raw,out.as_str())
  else:
   start=col
-  word=_word_at(line,col,&start)
-  if word.len==0 || !_identifier(ln,start,word) { lsp_wire.send_res(id_raw,"null"); return }
-  out=lsp_hover.render(&sm,0,li.offs[ln]+start,word.len,&li,&analysis)
+  width=_word_at(line,col,&start)
+  if width==0 || !_identifier(ln,start,width) { lsp_wire.send_res(id_raw,"null"); return }
+  out=lsp_hover.render(&sm,0,li.offs[ln]+start,width,&li,&analysis)
   lsp_wire.send_res(id_raw,out.as_str())
 
 Docs.rename(id_raw,params str,prepare,enabled bool) uses io alloc mem:

@@ -63,7 +63,7 @@ fingerprint(cfg *H2Config) str.Buf uses alloc:
  b.push(tail[..] as str); b
 /// HTTP/2 request with owned header storage (preserves insertion order).
 struct H2Req: method, authority, scheme, path str, hdr_buf str.Buf, hdrs vec.Vec<hpack.Hdr>, pseudo_order byte[4], header_order, body str
-/// Borrows the four pseudo-header values for a new request.
+/// Borrows the pseudo-header values for a new request. OPTIONS `*` omits authority.
 request(method,authority,scheme,path str) H2Req: H2Req{=method authority scheme path}
 /// Copies a regular header into the request, preserving duplicates.
 H2Req.header(name,val str) uses alloc { no=hdr_buf.len; hdr_buf.push(name); vo=hdr_buf.len; hdr_buf.push(val); hdrs.push(hpack.Hdr{noff=no nlen=name.len voff=vo vlen=val.len}) }
@@ -405,7 +405,7 @@ test "h2 header validation and request encoding":
  brq3=request("GET","e","http","/"); brq3.header("Content-Length","5"); assert(!_valid_req(&brq3))
  b3=request("GET /","e","http","/"); b4=request("GET","a b","http","/"); b5=request("GET","e","ht tp","/"); b6=request("GET","e","http","/a b")
  assert(!_valid_req(&b3)&&!_valid_req(&b4)&&!_valid_req(&b5)&&!_valid_req(&b6))
- // #62: validate_req_headers rejects missing/empty :authority, empty CONNECT :authority, and bad :path.
+ // #62: validate ordinary and CONNECT authority rules, plus authority-free OPTIONS *.
  zcfg=H2Config{}; rna=request("GET","","http","/na"); zblk=encode_req_headers(&zcfg,&rna)
  zdb=str.buf_new(); zdh=vec.new<hpack.Hdr>(); hpack.decode_block(zblk.as_str(),8,&zdb,&zdh)?
  assert(zdh.len==3&&!validate_req_headers(zdb.as_str(),&zdh))
@@ -417,8 +417,8 @@ test "h2 header validation and request encoding":
  for bad_p in ["","*","no-slash","/a#f","/a\\b"]:
   bp=str.buf_new(); hpack.enc_header(&bp,":method","GET",false); hpack.enc_header(&bp,":scheme","https",false); hpack.enc_header(&bp,":path",bad_p,false); hpack.enc_header(&bp,":authority","ok.test",false)
   zdb.clear(); zdh.clear(); hpack.decode_block(bp.as_str(),8,&zdb,&zdh)?; assert(!validate_req_headers(zdb.as_str(),&zdh))
- op_star=str.buf_new(); hpack.enc_header(&op_star,":method","OPTIONS",false); hpack.enc_header(&op_star,":scheme","https",false); hpack.enc_header(&op_star,":path","*",false); hpack.enc_header(&op_star,":authority","ok.test",false)
- zdb.clear(); zdh.clear(); hpack.decode_block(op_star.as_str(),8,&zdb,&zdh)?; assert(validate_req_headers(zdb.as_str(),&zdh))
+ op_star=str.buf_new(); hpack.enc_header(&op_star,":method","OPTIONS",false); hpack.enc_header(&op_star,":scheme","https",false); hpack.enc_header(&op_star,":path","*",false); zdb.clear(); zdh.clear(); hpack.decode_block(op_star.as_str(),8,&zdb,&zdh)?; assert(validate_req_headers(zdb.as_str(),&zdh))
+ op_star_auth=str.buf_new(); hpack.enc_header(&op_star_auth,":method","OPTIONS",false); hpack.enc_header(&op_star_auth,":scheme","https",false); hpack.enc_header(&op_star_auth,":path","*",false); hpack.enc_header(&op_star_auth,":authority","ok.test",false); zdb.clear(); zdh.clear(); hpack.decode_block(op_star_auth.as_str(),8,&zdb,&zdh)?; assert(!validate_req_headers(zdb.as_str(),&zdh))
  bad_rb=str.buf_new(); hpack.enc_header(&bad_rb,"x-a","1",false); hpack.enc_header(&bad_rb,":method","GET",false)
  zdb.clear(); zdh.clear(); hpack.decode_block(bad_rb.as_str(),8,&zdb,&zdh)?; assert(!validate_req_headers(zdb.as_str(),&zdh))
  conn_req=request("CONNECT","h:443","",""); assert(_valid_req(&conn_req)); conn_blk=encode_req_headers(&cfg2,&conn_req); zdb.clear(); zdh.clear(); hpack.decode_block(conn_blk.as_str(),8,&zdb,&zdh)?; assert(zdh.len==2&&validate_req_headers(zdb.as_str(),&zdh))

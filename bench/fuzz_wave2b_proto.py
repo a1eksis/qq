@@ -1512,8 +1512,15 @@ def build_proto_all_deterministic() -> List[Case]:
     cases.append(Case(
         "h2_good_options_star",
         OP_H2_REQ_HDRS,
-        h2_blk([(b":method", b"OPTIONS"), (b":scheme", b"https"), (b":path", b"*"), (b":authority", b"ok.test")]),
+        h2_blk([(b":method", b"OPTIONS"), (b":scheme", b"https"), (b":path", b"*")]),
         "H2_VALID=1",
+        "h2_req_hdrs",
+    ))
+    cases.append(Case(
+        "h2_bad_options_star_authority",
+        OP_H2_REQ_HDRS,
+        h2_blk([(b":method", b"OPTIONS"), (b":scheme", b"https"), (b":path", b"*"), (b":authority", b"ok.test")]),
+        "H2_VALID=0",
         "h2_req_hdrs",
     ))
     # Adversarial RFC 9113 section 8.3.1 authority vs host checks

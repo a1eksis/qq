@@ -79,12 +79,12 @@ pkg req_list_size(method,authority,scheme,path str,hdrs *vec.Vec<hpack.Hdr>) uin
 
 pkg valid_req(method,authority,scheme,path,body str,hdr_buf str,hdrs *vec.Vec<hpack.Hdr>) bool:
  if !_method(method): return false
- is_conn=method=="CONNECT"
+ is_conn=method=="CONNECT"; is_star=method=="OPTIONS"&&path=="*"
  if is_conn:
   if scheme.len!=0||path.len!=0||!http_host.valid_target("CONNECT",authority): return false
  else:
   if !valid_scheme(scheme)||!_path(method,path): return false
-  if !http_host.valid(authority): return false
+  if is_star { if authority.len!=0: return false } elif !http_host.valid(authority): return false
  dp=if is_conn: 0 else: _scheme_port(scheme)
  has_cl=false; has_host=false
  for h in hdrs:
@@ -92,7 +92,8 @@ pkg valid_req(method,authority,scheme,path,body str,hdr_buf str,hdrs *vec.Vec<hp
   if nm.len==0||!valid_h2_val(vl)||is_conn_hdr(nm): return false
   if nm.len==2&&str.eq_ignore_ascii(nm,"te")&&!str.eq_ignore_ascii(vl,"trailers"): return false
   if nm.len==4&&str.eq_ignore_ascii(nm,"host"):
-   if has_host||!http_host.matches_target(vl,authority,false,dp): return false
+   bad_host=if is_star: !http_host.valid(vl) else: !http_host.matches_target(vl,authority,false,dp)
+   if has_host||bad_host: return false
    has_host=true
   if nm.len==14&&str.eq_ignore_ascii(nm,"content-length"):
    cv=http_wire.decimal(vl) else return false
@@ -174,6 +175,8 @@ pkg validate_req_headers(pool str,hdrs *vec.Vec<hpack.Hdr>) bool:
  if method=="CONNECT":
   if pm!=9||!http_host.valid_target("CONNECT",auth): return false
   return !has_host||http_host.matches_target(host_v,auth,false,0)
- if pm!=15: return false
- if !http_host.valid(auth)||!_path(method,path): return false
+ if (pm&7)!=7||!valid_scheme(scheme)||!_path(method,path): return false
+ if method=="OPTIONS"&&path=="*":
+  return pm==7&&(!has_host||http_host.valid(host_v))
+ if pm!=15||!http_host.valid(auth): return false
  !has_host||http_host.matches_target(host_v,auth,false,_scheme_port(scheme))

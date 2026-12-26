@@ -235,7 +235,7 @@ impl Checker<'_> {
             && let Some(header) = tail.trim_start_matches([' ', '\t']).strip_prefix('|')
             && header.lines().next().is_some_and(|line| line.contains('|'))
         {
-            self.diags.error("E108", span, "undefined identifier 'move'. Owned closures require a braced body, as in 'move || { x+1 }' or 'move |x uint| { x+1 }'");
+            self.diags.error("E108", span, "undefined identifier 'move'. Use 'move || { x+1 }' or indent the body after 'move ||:'");
             return;
         }
         if module.is_none() && !call && name == "null" && choice.hit.is_none() && !choice.ambiguous {

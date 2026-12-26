@@ -1,0 +1,93 @@
+/// Regression tests for XML 1.0 DOCTYPE grammar validation and text/attribute normalization.
+
+import std/str
+import std/xml
+
+_accepts(s str) bool:
+ sc = xml.scanner(s)
+ while true:
+  t = sc.next() !bad_xml: return false
+  if t.kind == xml.TokKind.eof: return true
+ false
+
+test "XML DOCTYPE validates external IDs and internal-subset declarations strictly":
+ good = [
+  "<!DOCTYPE a><a/>",
+  "<!DOCTYPE a SYSTEM \"a.dtd\"><a/>",
+  "<!DOCTYPE a SYSTEM 'a.dtd'><a/>",
+  "<!DOCTYPE a PUBLIC \"-//W3C//DTD X 1.0//EN\" \"http://example.test/x.dtd\"><a/>",
+  "<!DOCTYPE a [<!ELEMENT a EMPTY><!ELEMENT b ANY><!ELEMENT c (#PCDATA)><!ELEMENT d (#PCDATA|a|b)*><!ELEMENT e (a,(b|c)+,d?)>]><a/>",
+  "<!DOCTYPE a [<!ATTLIST a id ID #REQUIRED kind (one|two) 'one' ver CDATA #FIXED \"1\" n NOTATION (gif|png) #IMPLIED>]><a/>",
+  "<!DOCTYPE a [<!ENTITY e \"val &amp; &#65;\"><!ENTITY % pe \"<!ELEMENT x EMPTY>\"><!ENTITY ext SYSTEM \"x.ent\" NDATA gif>%pe;]><a/>",
+  "<!DOCTYPE a [<!NOTATION gif PUBLIC \"-//CompuServe//NOTATION Graphics Interchange Format//EN\"><!NOTATION png SYSTEM \"image/png\">]><a/>",
+  "<!DOCTYPE a [<!-- ok --><?target body?>]><a/>",
+  "<!DOCTYPE a SYSTEM \"a.dtd\" [<!ELEMENT a EMPTY>]><a/>"
+ ]
+ for s in good: assert(_accepts(s))
+
+ bad = [
+  "<!DOCTYPE a SYSTEM?\"x\"><a/>",
+  "<!DOCTYPE a PUBLIC\"x\"><a/>",
+  "<!DOCTYPE a PUBLIC \"id\"><a/>",
+  "<!DOCTYPE a SYSTEM><a/>",
+  "<!DOCTYPE a SYSTEM \"a\" \"b\"><a/>",
+  "<!DOCTYPE a PUBLIC \"bad\tchar\" \"sys\"><a/>",
+  "<!DOCTYPE a PUBLIC \"bad\\x\" \"sys\"><a/>",
+  "<!DOCTYPE a garbage><a/>",
+  "<!DOCTYPE a [<![IGNORE[<!ELEMENT a EMPTY>]]>]><a/>",
+  "<!DOCTYPE a [<![INCLUDE[<!ELEMENT a EMPTY>]]>]><a/>",
+  "<!DOCTYPE a [</-- c -->]><a/>",
+  "<!DOCTYPE a [<!ELEMENT a >]><a/>",
+  "<!DOCTYPE a [<!ELEMENT a (b,c|d)>]><a/>",
+  "<!DOCTYPE a [<!ELEMENT a (#PCDATA|b)>]><a/>",
+  "<!DOCTYPE a [<!ELEMENT a ((#PCDATA))>]><a/>",
+  "<!DOCTYPE a [<!ELEMENT a EMPTYx>]><a/>",
+  "<!DOCTYPE a [<!ATTLIST a x CDATAx #IMPLIED>]><a/>",
+  "<!DOCTYPE a [<!ATTLIST a x CDATA '<'>]><a/>",
+  "<!DOCTYPE a [<!ENTITY % pe SYSTEM \"x\" NDATA gif>]><a/>",
+  "<!DOCTYPE a [<!ENTITY e \"&bad\">]><a/>",
+  "<!DOCTYPE a [<!ENTITY e \"%bad\">]><a/>",
+  "<!DOCTYPE a [<!NOTATION n>]><a/>",
+  "<!DOCTYPE a [<!UNKNOWN x>]><a/>",
+  "<!DOCTYPE a [stray]><a/>",
+  "<!DOCTYPE a [%bad]><a/>",
+  "<!DOCTYPE a [<!ELEMENT a EMPTY>] extra><a/>"
+ ]
+ for s in bad: assert(!_accepts(s))
+
+test "XML normalize_text and unescape_attr implement XML 1.0 sections 2.11 and 3.3.3":
+ // Line ending normalization: \r\n -> \n and standalone \r -> \n, while &#13; stays \r.
+ t = xml.normalize_text("a\r\nb\rc\n&#13;&#10;&amp;")?
+ assert(t.as_str() == "a\nb\nc\n\r\n&")
+
+ // Attribute normalization: literal \r\n, \r, \n, \t -> single space, while &#9;, &#10;, &#13; are preserved.
+ a = xml.unescape_attr("x\r\ny\rz\nw\t&#9;&#10;&#13;&lt;")?
+ assert(a.as_str() == "x y z w \t\n\r<")
+
+ // Into variants append cleanly and roll back on malformed input.
+ out = str.buf_from("pre:")
+ xml.normalize_text_into("1\r\n2\r3", &out)?
+ assert(out.as_str() == "pre:1\n2\n3")
+ failed = false
+ xml.normalize_text_into("ok\r\n&unknown;", &out) !bad_xml: failed = true
+ assert(failed && out.as_str() == "pre:1\n2\n3")
+
+ out.clear(); out.push("attr:")
+ xml.unescape_attr_into("a\r\nb\tc&#10;", &out)?
+ assert(out.as_str() == "attr:a b c\n")
+ failed = false
+ xml.unescape_attr_into("a\t&#0;", &out) !bad_xml: failed = true
+ assert(failed && out.as_str() == "attr:a b c\n")
+
+ // End-to-end with Scanner tokens.
+ doc = "<r v=\"a\r\nb\tc&#13;&#10;\">p\r\nq\rr&#13;</r>"
+ sc = xml.scanner(doc)
+ t0 = sc.next()?; assert(t0.kind == xml.TokKind.start)
+ it = t0.attr_iter()
+ attr = it.next()? else { assert(false); return }
+ nv = xml.unescape_attr(attr.val)?
+ assert(nv.as_str() == "a b c\r\n")
+ t1 = sc.next()?; assert(t1.kind == xml.TokKind.text)
+ nt = xml.normalize_text(t1.raw)?
+ assert(nt.as_str() == "p\nq\nr\r")
+ assert(sc.next()?.kind == xml.TokKind.end && sc.next()?.kind == xml.TokKind.eof)

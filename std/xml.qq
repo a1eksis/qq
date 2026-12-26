@@ -214,38 +214,10 @@ _validate_tags(s str,max_depth uint)!bad_xml:
    i=j+1
  if d!=0: fail bad_xml
 
-_skip_doctype(s str,i uint) uint!bad_xml:
- // Skip `<!DOCTYPE Name ...>` including optional `[...]` internal subset with ZERO expansion.
- n=s.len;i=_skip_ws(s,i)
- ne=_scan_name(s,i)
- if ne==i||(ne<n&&s[ne]!='>'&&s[ne]!='['&&!_is_xml_ws(s[ne])): fail bad_xml
- i=ne;bracket=0
- while i < n:
-  c=s[i]
-  if !_is_xml_byte(c): fail bad_xml
-  if c=='"'||c=='\'':
-   q=c;i++
-   while i < n&&s[i]!=q:
-    if !_is_xml_byte(s[i]): fail bad_xml
-    i++
-   if i>=n: fail bad_xml
-   i++
-  elif c=='<'&&i+3 < n&&s[i+1]=='!'&&s[i+2]=='-'&&s[i+3]=='-':
-   end=str.find(s[i+4..],"-->") else bad_xml
-   body=s[i+4..i+4+end]
-   if str.contains(body,"--")||(body.len > 0&&body[body.len - 1]=='-')||!_check_xml_chars(body): fail bad_xml
-   i+=4+end+3
-  elif c=='<'&&i+1<n&&s[i+1]=='?':
-   bracket>0 else bad_xml;pi=i;i=xd.pi_end(s,i)?;if !_check_xml_chars(s[pi..i]): fail bad_xml
-  elif c=='[' { if bracket>=16: fail bad_xml; bracket++;i++ }
-  elif c==']' { if bracket==0: fail bad_xml; bracket--;i++ }
-  elif c=='>'&&bracket==0:
-   return i+1
-  else: i++
- fail bad_xml
+_skip_doctype(s str,i uint) uint!bad_xml: xd.skip_doctype(s,i)?
 
 /// Scans and returns the next zero-copy XML token, or `TokKind.eof` at end of input.
-/// Validates root, tags, XML characters, phases and nesting. DTD grammar and entities stay opaque.
+/// Validates root, tags, XML characters, phases, nesting and DOCTYPE grammar without expanding entities.
 Scanner.next() Tok!bad_xml:
  if !validated:
   _validate_tags(src,max_depth)?
@@ -336,14 +308,19 @@ Scanner.next() Tok!bad_xml:
 /// XML entity decode into `out`: decodes `&lt;`, `&gt;`, `&amp;`, `&quot;`, `&apos;`
 /// and numeric/hex character references (`&#123;`, `&#x1F600;`).
 /// Rejects unknown entities, surrogates, NUL (`&#0;`), and illegal XML 1.0 control chars.
-unescape_into(s str,out *Buf)!bad_xml uses alloc:
+unescape_into(s str,out *Buf)!bad_xml uses alloc: _decode_into(s,out,false,false)?
+
+_decode_into(s str,out *Buf,norm_eol,attr bool)!bad_xml uses alloc:
  saved=out.len
  i=0;n=s.len
  while i < n:
   amp_off=0
   if !_check_xml_chars(s[i..],&amp_off) {out.truncate(saved);fail bad_xml}
-  if amp_off==n-i {out.push(s[i..]);return}
-  if amp_off>0: out.push(s[i..i+amp_off])
+  if amp_off==n-i:
+   if norm_eol: xd.push_norm_chunk(s[i..],out,attr) else: out.push(s[i..])
+   return
+  if amp_off>0:
+   if norm_eol: xd.push_norm_chunk(s[i..i+amp_off],out,attr) else: out.push(s[i..i+amp_off])
   amp=i+amp_off
   end,cp=xn.reference(s,amp+1) !bad_xml {out.truncate(saved);fail bad_xml}
   if cp!=0:
@@ -361,10 +338,21 @@ unescape_into(s str,out *Buf)!bad_xml uses alloc:
   i=end
 
 /// XML entity decode: decodes XML 1.0 entities and character references into a fresh `Buf`.
-unescape(s str) Buf!bad_xml uses alloc:
- out=str.buf_with_cap(s.len)
- unescape_into(s,&out)?
- out
+unescape(s str) Buf!bad_xml uses alloc { out=str.buf_with_cap(s.len); unescape_into(s,&out)?; out }
+
+/// Normalizes XML 1.0 line endings (`\r\n` and `\r` -> `\n`) and decodes entities into `out`.
+/// Character references such as `&#13;` are decoded after line-ending normalization per XML 1.0 §2.11.
+normalize_text_into(s str,out *Buf)!bad_xml uses alloc: _decode_into(s,out,true,false)?
+
+/// Normalizes XML 1.0 line endings and decodes entities into a fresh `Buf`.
+normalize_text(s str) Buf!bad_xml uses alloc { out=str.buf_with_cap(s.len); normalize_text_into(s,&out)?; out }
+
+/// Applies XML 1.0 §2.11 and §3.3.3 attribute-value normalization (`\r\n`, `\r`, `\n`, `\t` -> `' '`)
+/// while preserving decoded character references such as `&#10;`, `&#13;`, and `&#9;`.
+unescape_attr_into(s str,out *Buf)!bad_xml uses alloc: _decode_into(s,out,true,true)?
+
+/// Applies XML 1.0 §2.11 and §3.3.3 attribute-value normalization into a fresh `Buf`.
+unescape_attr(s str) Buf!bad_xml uses alloc { out=str.buf_with_cap(s.len); unescape_attr_into(s,&out)?; out }
 
 /// Escapes `&`, `<`, `>`, `"`, and `'` for safe XML 1.0 text and attribute serialization.
 /// Replaces illegal XML 1.0 characters (NUL, C0 controls, U+FFFE, U+FFFF, invalid UTF-8) with U+FFFD.

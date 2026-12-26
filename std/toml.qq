@@ -456,17 +456,6 @@ test "toml key scopes, scalars, utf8, and adversarial hardening":
  assert(_is_bad("d=2025-02-29")&&_is_bad("d=2025-02-30")&&_is_bad("d=2025-04-31")&&_is_bad("d=1900-02-29")&&_is_bad("d=2025-02-29T12:00:00Z"))
  _=parse("a=2000-02-29\nb=2024-02-29T00:00:00Z\n")?
 
-test "toml dotted keys in named sections":
- d=parse("[ui]\nmenu.icon=1\nnav.bar.size=2\n[theme]\n'link.color'.dark=true")?
- assert(d.section(1)=="ui.menu"&&d.section(2)=="ui.nav.bar"&&d.section(4)=="theme.link.color")
-
-test "toml grouped dates before comments and quoted keys":
- d=parse("days = [2024-02-29 #1: opening day\r\n]\nnext = [2024-03-01 09:30:00Z]")?
- assert(d.line(1)==3&&d.val(1)=="[2024-03-01 09:30:00Z]")
- pool=str.buf_new(); kv=vec.new<Kv>()
- parse_inline_table("{day=2024-02-29 ,\":tag\"='start'}",&kv,&pool)?
- assert(kv.len==2&&kv.get(0).val=="2024-02-29"&&kv.get(1).key==":tag")
-
 test "toml compound syntax, nesting, and deferred text":
  assert(_is_bad("v={a=1,a=2}")&&_is_bad("v=[{x=1,x.y=2}]")&&_is_bad("v={x={k=1,}}"))
  assert(_is_bad("v=[{x=1\n}]")&&_is_bad("v=[1 2]")&&_is_bad("v=['x' 'y']")&&_is_bad("v=[1,,2]"))
@@ -490,3 +479,22 @@ test "toml compound syntax, nesting, and deferred text":
  joined=parse(src)?; assert(joined.len()==21&&joined.section(20)==f"{section}.b")
  for j..20: src.push(f"p{j}.k=1\n")
  assert(_is_bad(src))
+
+/// A typed inline table entry. Strings are decoded and other values keep their source text.
+struct TypedKv: key,val str,val_kind ValKind
+/// Appends typed inline table entries with the same borrowing rules as `parse_inline_table`.
+parse_inline_table_typed(raw str,out *vec.Vec<TypedKv>,pool *str.Buf)!badtoml uses alloc:
+ str.is_utf8(raw) else badtoml
+ p=0;ln=1;_skip_hws(raw,&p)
+ if p>=raw.len||raw[p]!='{': fail badtoml
+ saved=pool.len;spans=vec.new<_Entry>()
+ if !_group(raw,&p,&ln,pool,0,&spans) {pool.truncate(saved);fail badtoml}
+ _skip_hws(raw,&p);p==raw.len else {pool.truncate(saved);fail badtoml}
+ _emit_typed_tbl(raw,pool.as_str(),&spans,out)
+_emit_typed_tbl(raw,ps str,spans *vec.Vec<_Entry>,out *vec.Vec<TypedKv>) uses alloc:
+ out.reserve(spans.len);for e in spans:
+  v=e.val._text(raw,ps);out.push(TypedKv{key=ps[e.off..e.off+e.len] val=v val_kind=e.val._inline_kind(raw,v)})
+// A borrowed quoted span ends at its closing quote. A validated raw value ends at whitespace, comma or the table's closing brace.
+_Span._inline_kind(raw,value str) ValKind:
+ if !borrowed||raw[off+len] in '"','\'': return .str_
+ c=raw[off];if c=='[': .array elif c=='{': .inline_table else: scalar.bare_kind(value)

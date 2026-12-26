@@ -152,7 +152,7 @@ impl Checker<'_> {
                 if !st.intra.is_empty() && dest != Dest::Place && !is_skip_scalar && !(projected && { let it = self.expr_ty[id.0 as usize]; it != NO_TY && self.vec_buf_elem(it).is_some() }) { self.intra_check_read(arena, id, sc, st); }
                 if consume && sum.is_move_expr(&self.types, &self.expr_ty, id) && !self.ret_owner_view(id, ret_pos, sc) { self.consume_field(arena, id, sum, sc, st, ret_pos); }
                 (be && (carries_ref || self.is_ty(id, |t| matches!(t, Ty::Array { .. })) || matches!(self.expr_res.get(&id), Some(ExprRes::MethodCall { .. } | ExprRes::IfaceCall { .. }))))
-                    || (self.is_ty(id, |t| matches!(t, Ty::Array { .. })) && self.local_root_vid(arena, id, sc).is_some())
+                    || (self.is_ty(id, |t| matches!(t, Ty::Array { .. })) && !(ret_pos && self.returns_array(id, sc)) && (self.local_root_vid(arena, id, sc).is_some() || self.with_copy_root(arena, id, sc)))
                     || self.array_call_storage(arena, id) || (matches!(self.expr_res.get(&id), Some(ExprRes::FieldAccess(sid, _)) if self.owning_field_view(id, *sid, sum, sc))
                         && !self.is_ty(*base, |t| matches!(t, Ty::Ptr { .. })) && self.place_root(arena, *base, sc, true).is_some_and(|v| !sc.params.contains_key(&v)))
             }
@@ -166,7 +166,7 @@ impl Checker<'_> {
                 if let Some(root) = temporary { self.invalidate_temp(arena, root, sum, sc, st); }
                 let bt = self.expr_ty[base.0 as usize];
                 if !be && bt != NO_TY && matches!(self.types.get(bt), Ty::Array { .. }) {
-                    self.local_root_vid(arena, *base, sc).is_some() || self.temp_array_root(arena, *base)
+                    self.local_root_vid(arena, *base, sc).is_some() || self.temp_array_root(arena, *base) || self.with_copy_root(arena, *base, sc)
                 } else if !be && bt != NO_TY && let Some((_, is_ptr, _)) = self.vec_buf_elem(bt) {
                     let rvid = self.local_root_vid(arena, *base, sc);
                     let is_temp = rvid.is_none() && !is_ptr && self.escape_store_target(arena, *base, sum, sc, st, true).is_none();
@@ -184,6 +184,7 @@ impl Checker<'_> {
                 }
                 if consume && sum.is_move_expr(&self.types, &self.expr_ty, id) && !self.ret_owner_view(id, ret_pos, sc) { self.consume_place(arena, id, sum, sc, st); }
                 be && (self.is_ty(id, |t| matches!(t, Ty::Array { .. })) || self.is_escape_expr_ty(id) && (!consume || self.array_contents_escape(*base, sc, st)))
+                    || (self.is_ty(id, |t| matches!(t, Ty::Array { .. })) && !(ret_pos && self.returns_array(id, sc)) && self.with_copy_root(arena, id, sc))
                     || self.array_call_storage(arena, id)
             }
             Expr::Coalesce { lhs, rhs } => self.safety_coalesce(arena, id, *lhs, *rhs, sum, sc, st, dest),
@@ -343,7 +344,7 @@ impl Checker<'_> {
                 let can_st = rt != NO_TY && can_store_escape(&self.types, self.mod_meta(), rt, &mut Vec::new());
                 let rvid = self.local_root_vid(arena, *recv, sc);
                 let recv_is_ptr = self.is_ty(*recv, |t| matches!(t, Ty::Ptr { .. }));
-                let recv_is_temp = rvid.is_none() && !recv_is_ptr && self.escape_store_target(arena, *recv, sum, sc, st, true).is_none();
+                let recv_is_temp = rvid.is_none() && !recv_is_ptr && (self.with_copy_root(arena, *recv, sc) || self.escape_store_target(arena, *recv, sum, sc, st, true).is_none());
                 let by_val = self.is_uninit_method(*func, "take") || self.is_uninit_method(*func, "take_live") || self.is_cell_method(*func, "get") || self.is_cell_method(*func, "replace") || self.is_cell_method(*func, "swap") || self.pure_cursor_recv(arena, *recv, *func, sum, sc);
                 let recv_is_local = recv_esc || (!by_val && (recv_is_temp || (!recv_is_ptr && rvid.is_some_and(|v| sc.params.get(&v) != Some(&true)))))
                     || rvid.is_some_and(|v| st.alias.contains(&v) || st.raii.contains(&v) || st.deferred.contains(&v));

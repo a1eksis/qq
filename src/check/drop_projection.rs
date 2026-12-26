@@ -112,7 +112,7 @@ impl Checker<'_> {
 
     pub(super) fn temp_array_slice(&self, arena: &Arena, id: ExprId, sc: &SCtx) -> bool {
         self.is_ty(id, |t| matches!(t, Ty::Array { .. }))
-            && (self.local_root_vid(arena, id, sc).is_some() || self.temp_array_root(arena, id))
+            && (self.local_root_vid(arena, id, sc).is_some() || self.temp_array_root(arena, id) || self.with_copy_root(arena, id, sc))
     }
 
     // Inline array results live in the caller's frame. Only a view borrows this

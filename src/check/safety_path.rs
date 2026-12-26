@@ -75,6 +75,20 @@ impl Checker<'_> {
         msg
     }
 
+    pub(super) fn with_copy_root(&self, arena: &Arena, mut id: ExprId, sc: &SCtx) -> bool {
+        loop {
+            if let Some(ExprRes::WithField(wn, ..)) = self.expr_res.get(&id) {
+                return sc.with_roots.get(wn).is_some_and(|w| w.is_local_esc);
+            }
+            match arena.get_expr(id).0 {
+                Expr::Field { base, .. } if self.is_ty(*base, |t| matches!(t, Ty::Struct(_))) => id = *base,
+                Expr::Index { base, .. } if self.is_ty(*base, |t| matches!(t, Ty::Array { .. })) => id = *base,
+                Expr::AddrOf(inner) | Expr::Cast { inner, .. } => id = *inner,
+                _ => return false,
+            }
+        }
+    }
+
     pub(super) fn local_root_vid(&self, arena: &Arena, id: ExprId, sc: &SCtx) -> Option<VarId> {
         self.place_root(arena, id, sc, false)
     }
@@ -263,7 +277,9 @@ impl Checker<'_> {
             Some(ExprRes::SelfField(..)) => (sc.self_vid, false, dest != Dest::Place),
             Some(ExprRes::WithField(key, ..)) => {
                 let Some(w) = sc.with_roots.get(key) else { return false };
-                let esc = self.is_escape_expr_ty(id) && (w.is_local_esc || w.vid.is_some_and(|v| st.alias.contains(&v)));
+                let arr_esc = self.is_ty(id, |t| matches!(t, Ty::Array { .. })) && !(dest == Dest::Return && self.returns_array(id, sc));
+                let esc = (w.is_local_esc && arr_esc)
+                    || (self.is_escape_expr_ty(id) && (w.val_esc || w.vid.is_some_and(|v| st.alias.contains(&v))));
                 (w.place.as_ref().map(|p| p.vid), esc, true)
             }
             _ => return false,

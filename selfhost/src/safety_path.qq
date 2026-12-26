@@ -86,6 +86,19 @@ read_bound_field(sc *SCtx, id, slot uint, st *State, projected, read bool) uses 
  elif !projected && st.cpaths.len > 0: check_closed_field(sc, id, st)
  if read && st.intra_i.len > 0: safety_intra.check_read(sc, id, st)
 
+with_copy_root(sc *SCtx, id uint) bool:
+ sm = sc.sm; cur = id
+ while cur != NO && cur < sm.ctx.exprs.len:
+  ei = &sm.einfo[cur]
+  if ei.rk == tys.RK_WITH_FIELD: return ei.r1 < sc.with_has.len && sc.with_has[ei.r1] != 0 && sc.with_roots[ei.r1].is_local_esc
+  ex = &sm.ctx.exprs[cur]; k = ex.kind
+  if k == EK_FIELD && sm.tys[sm.einfo[ex.a].ty].kind == tys.K_STRUCT: cur = ex.a
+  elif k == EK_INDEX && sm.tys[sm.einfo[ex.a].ty].kind == tys.K_ARRAY: cur = ex.a
+  elif k == EK_ADDROF: cur = ex.a
+  elif k == EK_CAST: cur = ex.b
+  else: return false
+ false
+
 check_closed_field(sc *SCtx, id uint, st *State) uses alloc mem io:
  p = safety_borrow.extract_var_path(sc, id)
  if p.ok && p.path.len > 0 && p.vid < st.flags.len && (st.flags[p.vid] & FL_CLOSED) == 0 && state_is_path_closed(sc, st, p.vid, p.path):

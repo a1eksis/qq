@@ -261,16 +261,16 @@ impl Checker<'_> {
             }
             Stmt::With(target) => {
                 self.check_with_temp(arena, *target, sum, sc);
-                let is_p = self.escape_store_target(arena, *target, sum, sc, st, true).is_some();
-                let vid = self.local_root_vid(arena, *target, sc);
-                let is_c = self.is_const_rooted(arena, *target, sum, sc);
+                let is_val_copy = !self.is_ty(*target, |t| matches!(t, Ty::Ptr { .. }));
+                let is_p = !is_val_copy && self.escape_store_target(arena, *target, sum, sc, st, true).is_some();
+                let (vid, is_c) = (self.local_root_vid(arena, *target, sc), self.is_const_rooted(arena, *target, sum, sc));
                 let e_esc = self.safety_expr(arena, *target, sum, sc, st, Dest::Read);
-                let is_l = e_esc || (!self.is_ty(*target, |t| matches!(t, Ty::Ptr { .. })) && vid.is_some());
+                let is_l = e_esc || is_val_copy;
                 if let Some((key, _)) = self.stmt_with_key.get(&sid) {
                     let place = self.with_place(arena, *target, sc);
                     let aliases = self.with_aliases(arena, *target, place.as_ref(), sum, sc, st);
                     let (owner, named) = self.with_owner(arena, *target, sc);
-                    sc.with_roots.insert(key.clone(), WithRoot { is_param_esc: is_p, is_local_esc: is_l, is_const: is_c, vid, place, aliases, owner, named });
+                    sc.with_roots.insert(key.clone(), WithRoot { is_param_esc: is_p, is_local_esc: is_l, is_const: is_c, val_esc: e_esc, vid, place, aliases, owner, named });
                 }
             }
             Stmt::Return(val) => { self.function_exit(arena, *val, sum, sc, st); st.diverged = true; }

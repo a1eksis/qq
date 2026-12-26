@@ -53,10 +53,9 @@ _safety_expr(sc *SCtx, id uint, st *State, dest byte, projected, transient bool)
    slot = if rk == RK_WITH_FIELD: r1 else: NO
    safety_path.read_bound_field(sc, id, slot, st, projected, rk == RK_WITH_FIELD || dest != drop_live.DEST_PLACE)
    if consume && sc.sum.is_move_ty(sm, ety) && !view_coerce.ret_owner_view(sc, id, ret_pos): safety.consume_place(sc, id, st)
-   if rk == RK_WITH_FIELD && (etf & 1) != 0:
-    if r1 < sc.with_has.len && sc.with_has[r1] != 0:
-     wr = sc.with_roots[r1]
-     esc = wr.is_local_esc || (wr.vid != NO && wr.vid < st.flags.len && (st.flags[wr.vid] & FL_ALIAS) != 0)
+   if rk == RK_WITH_FIELD && r1 < sc.with_has.len && sc.with_has[r1] != 0:
+    wr = sc.with_roots[r1]; ae = (etf & 64) != 0 && !(ret_pos && safety_projection.returns_array(sc, id))
+    esc = (wr.is_local_esc && ae) || ((etf & 1) != 0 && ((sc.with_has[r1] & 4) != 0 || (wr.vid != NO && wr.vid < st.flags.len && (st.flags[wr.vid] & FL_ALIAS) != 0)))
   elif rk == RK_CAPTURE:
    v = safety_arena.cap_vid(sc, ei.r1)
    if v < st.flags.len:
@@ -106,7 +105,7 @@ _safety_expr(sc *SCtx, id uint, st *State, dest byte, projected, transient bool)
   if !projected && st.cpaths.len > 0: safety_path.check_closed_field(sc, id, st)
   if st.intra_i.len > 0 && dest != drop_live.DEST_PLACE && !(sm.einfo[id].rk == RK_FIELD && !is_ptr_f && (itf & 1) == 0 && sm.vec_buf_elem(sm.einfo[ea].ty) != NO) && !(projected && sm.vec_buf_elem(id_ty) != NO): safety_intra.check_read(sc, id, st)
   if consume && sc.sum.is_move_ty(sm, id_ty) && !view_coerce.ret_owner_view(sc, id, ret_pos): safety.consume_place(sc, id, st, ret_pos)
-  esc = (be && (is_ptr_f || (itf & 1) != 0 || (itf & 64) != 0 || (sm.einfo[id].rk in RK_METHOD,RK_IFACE_CALL))) || ((itf & 64) != 0 && (local_root_vid(sm, id) != NO || safety_projection.array_call_storage(sm,id))) || (sm.einfo[id].rk == RK_FIELD && safety_borrow.owning_field_view(sc, id, sm.einfo[id].r1) && !sm.is_ptr(sm.einfo[ea].ty) && safety_borrow.local_owning_root(sc, ea))
+  esc = (be && (is_ptr_f || (itf & 1) != 0 || (itf & 64) != 0 || (sm.einfo[id].rk in RK_METHOD,RK_IFACE_CALL))) || ((itf & 64) != 0 && !(ret_pos && safety_projection.returns_array(sc, id)) && (local_root_vid(sm, id) != NO || safety_path.with_copy_root(sc, id) || safety_projection.array_call_storage(sm,id))) || (sm.einfo[id].rk == RK_FIELD && safety_borrow.owning_field_view(sc, id, sm.einfo[id].r1) && !sm.is_ptr(sm.einfo[ea].ty) && safety_borrow.local_owning_root(sc, ea))
   if ret_pos: safety_projection.check_return(sc,st,id,esc)
   return esc
  hb, br = view_coerce.safety_block_expr(sc, id, st, dest)
@@ -131,11 +130,11 @@ _safety_expr(sc *SCtx, id uint, st *State, dest byte, projected, transient bool)
     emit_e123(sc, id, fi, ln, col, msg)
   id_ty = sm.einfo[id].ty; itf = if id_ty < sm.ty_flags.len: sm.ty_flags[id_ty] else: 0
   if consume && sc.sum.is_move_ty(sm, id_ty) && !view_coerce.ret_owner_view(sc, id, ret_pos): safety.consume_place(sc, id, st)
-  esc = be && ((itf&64)!=0 || (itf&1)!=0 && (!consume || safety_projection.array_contents_escape(sm,st,ea))) || safety_projection.array_call_storage(sm,id)
+  esc = (be && ((itf&64)!=0 || (itf&1)!=0 && (!consume || safety_projection.array_contents_escape(sc,st,ea)))) || ((itf&64)!=0 && !(ret_pos && safety_projection.returns_array(sc,id)) && safety_path.with_copy_root(sc,id)) || safety_projection.array_call_storage(sm,id)
  elif k == EK_CAST:
   t = sm.einfo[id].ty; fr = sm.einfo[eb].ty; nx = if t == fr || (t != NO && sm.tys[t].kind == K_OPT && sm.tys[t].a == fr): dest elif view_coerce.owner_view(sm, eb, t): drop_live.DEST_READ else: drop_live.dest_value(dest)
   esc = safety_expr(sc, eb, st, nx, false, transient)
-  if !esc && (((ctx.exprs[eb].kind == EK_ARRAY || safety_projection.temp_array_slice(sm, eb)) && sm.is_slice_like(sm.unwrap_opts(t))) || view_coerce.owner_view_escapes(sc, eb, t, st)): esc = true
+  if !esc && (((ctx.exprs[eb].kind == EK_ARRAY || safety_projection.temp_array_slice(sm, eb) || (sm.einfo[eb].ty != NO && sm.tys[sm.einfo[eb].ty].kind == K_ARRAY && safety_path.with_copy_root(sc, eb))) && sm.is_slice_like(sm.unwrap_opts(t))) || view_coerce.owner_view_escapes(sc, eb, t, st)): esc = true
  elif k == EK_UNARY: _=safety_expr(sc, eb, st, drop_live.DEST_READ)
  elif k == EK_TRY:
   if dest in drop_live.DEST_READ,drop_live.DEST_PLACE: _ = check_opt_try_place(sc, id, false)
@@ -163,7 +162,7 @@ _safety_expr(sc *SCtx, id uint, st *State, dest byte, projected, transient bool)
   if !esc:
    bt = sm.einfo[ea].ty
    if bt != NO && sm.tys[bt].kind == K_ARRAY:
-    if local_root_vid(sm, ea) != NO || safety_projection.temp_array_root(sm, ea): esc = true
+    if local_root_vid(sm, ea) != NO || safety_projection.temp_array_root(sm, ea) || safety_path.with_copy_root(sc, ea): esc = true
    elif sm.vec_buf_elem(bt) != NO:
     is_ptr = sm.is_ptr(bt); r = local_root_vid(sm, ea)
     is_temp = r == NO && !is_ptr && safety_borrow.escape_store_target(sc, st, ea, true).len == 0
@@ -402,7 +401,7 @@ _safety_call(sc *SCtx, id uint, st *State, keep_result bool) bool uses alloc mem
     if need_rl:
      if !recv_is_local:
       rp = sm.is_ptr(sm.einfo[rv].ty)
-      rtmp = rvid == NO && !rp && safety_borrow.escape_store_target(sc, st, rv, true).len == 0
+      rtmp = rvid == NO && !rp && (safety_path.with_copy_root(sc, rv) || safety_borrow.escape_store_target(sc, st, rv, true).len == 0)
       bv = safety_flags.is_uninit_method(sm, fid, "take") || safety_flags.is_uninit_method(sm, fid, "take_live") || safety_flags.is_cell_method(sm, fid, "get") || safety_flags.is_cell_method(sm, fid, "replace") || safety_flags.is_cell_method(sm, fid, "swap") || safety_cursor.pure_cursor_recv(sc, rv, fid)
       if (!bv && (rtmp || (!rp && rvid != NO && rvid < sc.is_param.len && sc.is_param[rvid] != 2))) || (rvid != NO && rvid < st.flags.len && (st.flags[rvid] & (FL_ALIAS | FL_RD)) != 0): recv_is_local = true
      if recv_is_local && sc.sum.stores_to_global(fid, 0) && !sm.fns[fid].erased_helper:

@@ -188,6 +188,9 @@ impl Checker<'_> {
         if let Some(ExprRes::Local(n)) = self.expr_res.get(&id) && let Some(v) = sc.lookup(n) {
             return st.alias.contains(&v);
         }
+        if let Some(ExprRes::WithField(wn, ..)) = self.expr_res.get(&id) && let Some(w) = sc.with_roots.get(wn) {
+            return w.val_esc || w.vid.is_some_and(|v| st.alias.contains(&v));
+        }
         self.is_escape_expr_ty(id)
     }
 

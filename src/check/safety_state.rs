@@ -158,9 +158,7 @@ pub(super) struct LoopEdges {
 
 #[derive(Clone, Default)]
 pub(super) struct WithRoot {
-    pub is_param_esc: bool,
-    pub is_local_esc: bool,
-    pub is_const: bool,
+    pub is_param_esc: bool, pub is_local_esc: bool, pub is_const: bool, pub val_esc: bool,
     pub vid: Option<VarId>,
     pub place: Option<super::safety_path::BoundPlace>,
     pub aliases: Vec<(VarId, String)>,

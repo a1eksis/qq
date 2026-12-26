@@ -695,4 +695,62 @@ iter_view_ok(xs []str) str:
   if s.len>best.len: best=s
  best
 """, selfhost_strict=True),
+    Case("with_copy_stack_escape", "temporal", "check", "err:E122",
+         """struct Leaf: x int, buf byte[4], grid byte[4][2], q const *int, s const []byte
+struct Wrap: leaf Leaf
+struct ArrWrap: items Leaf[2]
+struct Out: p const *byte, s const []byte
+Leaf.view() const []byte: buf[..]
+make_leaf() Leaf: Leaf{x=1, buf=[1,2,3,4], grid=[[1,2,3,4],[5,6,7,8]], q=trust { 0 as const *int }, s="ok"}
+mut G Leaf = Leaf{x=1, buf=[1,2,3,4], grid=[[1,2,3,4],[5,6,7,8]], q=trust { 0 as const *int }, s="ok"}
+deref_addr(p const *Leaf) const *int { with *p; &x }
+deref_slice(p const *Leaf) const []byte { with *p; buf[..] }
+deref_coerce(p const *Leaf) const []byte { with *p; buf }
+deref_cast(p const *Leaf) const []byte { with *p; buf as const []byte }
+deref_ptr(p const *Leaf) const *byte uses mem { with *p; buf.ptr }
+field_addr(p const *Wrap) const *int { with p.leaf; &x }
+field_slice(p const *Wrap) const []byte { with p.leaf; buf[..] }
+deref_field_addr(p const *Wrap) const *int { with (*p).leaf; &x }
+deref_field_coerce(p const *Wrap) const []byte { with (*p).leaf; buf }
+call_addr() const *int { with make_leaf(); &x }
+call_slice() const []byte { with make_leaf(); buf[..] }
+glob_addr() const *int uses state { with G; &x }
+glob_coerce() const []byte uses state { with G; buf }
+idx_addr(arr const []Leaf) const *int { with arr[0]; &x }
+idx_slice(arr const []Leaf) const []byte { with arr[0]; buf[..] }
+nested_leaf_addr(p const *Wrap) const *int { with *p; with leaf; &x }
+nested_leaf_slice(p const *Wrap) const []byte { with *p; with leaf; buf[..] }
+nested_field_ptr(p const *Wrap) const *byte uses mem { with *p; leaf.buf.ptr }
+nested_grid_ptr(p const *Wrap) const *byte uses mem { with *p; leaf.grid[0].ptr }
+nested_arr_ptr(p const *ArrWrap) const *byte uses mem { with *p; items[0].buf.ptr }
+nested_method_view(p const *Wrap) const []byte { with *p; leaf.view() }
+nested_out_ptr(p const *Wrap, o *Out) uses mem { with *p; o.p = leaf.buf.ptr }
+nested_out_slice(p const *Wrap, o *Out) { with *p; o.s = leaf.buf }
+local_val_esc() const *int { a int = 7; l = Leaf{x=1, buf=[1,2,3,4], grid=[[1,2,3,4],[5,6,7,8]], q=&a, s="ok"}; with l; q }
+""", min_count=24, selfhost_strict=True),
+    Case("with_copy_stack_escape_ok", "temporal", "check", "pass",
+         """struct Leaf: x int, buf byte[4], grid byte[4][2], q const *int, s const []byte
+struct Wrap: leaf Leaf
+struct PtrWrap: ptr const *Leaf
+struct StrLeaf: labels str[2]
+Leaf.view() const []byte: buf[..]
+mut G Leaf = Leaf{x=1, buf=[1,2,3,4], grid=[[1,2,3,4],[5,6,7,8]], q=trust { 0 as const *int }, s="ok"}
+copied_ptr(p const *Leaf) const *int { with *p; q }
+copied_slice(p const *Leaf) const []byte { with *p; s }
+nested_copied_ptr(p const *Wrap) const *int { with *p; leaf.q }
+nested_copied_slice(p const *Wrap) const []byte { with *p; leaf.s }
+copied_slice_ptr(p const *Wrap) const *byte uses mem { with *p; leaf.s.ptr }
+copied_ptr_field_addr(p const *PtrWrap) const *int { with *p; &ptr.x }
+copied_ptr_field_view(p const *PtrWrap) const []byte { with *p; ptr.view() }
+ptr_with_addr(p const *Leaf) const *int { with p; &x }
+ptr_with_slice(p const *Leaf) const []byte { with p; buf[..] }
+ptr_with_view(p const *Wrap) const []byte { with p; leaf.view() }
+ret_arr_copy(p const *Leaf) byte[4] { with *p; buf }
+ret_nested_arr_copy(p const *Wrap) byte[4] { with *p; leaf.buf }
+ret_nested_grid_copy(p const *Wrap) byte[4] { with *p; leaf.grid[0] }
+copied_str_elem(p const *StrLeaf) str { with *p; labels[0] }
+copied_str_arr(p const *StrLeaf) str[2] { with *p; a = labels; a }
+glob_ptr_addr() const *int uses state { with &G; &x }
+glob_copy_field() const []byte uses state { with G; s }
+""", selfhost_strict=True),
 ])

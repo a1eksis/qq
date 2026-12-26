@@ -38,6 +38,8 @@ section{padding:var(--gap);margin:24px 0}
 #status{font-variant-numeric:tabular-nums}
 button{background:var(--panel);color:var(--accent);font:inherit;font-size:13px;font-weight:600;border-color:var(--edge);padding:6px 12px;border-radius:8px}
 button:hover{background:var(--edge);border-color:var(--edge)}
+#skip-graph{margin-top:8px}
+#skip-graph[aria-pressed=true]{background:var(--edge)}
 textarea{width:100%;display:block;margin:10px 0;resize:vertical;padding:16px var(--gap);font:14px/1.5 ui-monospace,monospace;color:var(--ink)}
 textarea:focus,button:focus-visible{outline:2px solid var(--accent)}
 @media(max-width:550px){
@@ -64,6 +66,20 @@ _write_path(path *Buf,frames const []profile.Frame,i uint):
   if j!=0: path.push_byte(';')
   path.push(frames[chain[j]].name)
 
+_frame_tab() str: if web.slot_get(1)==0: "0" else: "-1"
+
+_toggle_skip():
+ skip=web.slot_get(1)==0
+ web.slot_set(1,skip as int)
+ web.set_attr(web.by_id("skip-graph"),"aria-pressed",if skip: "true" else: "false")
+ tab=_frame_tab()
+ // Include hidden bars so reusing them after an edit preserves the setting.
+ for i in 1..(profile.MAX_FRAMES+1):
+  key=f"bar{i}"
+  bar=web.by_id(key)
+  if !bar.valid(): break
+  web.set_attr(bar,"tabindex",tab)
+
 // Reuse elements as the input shrinks and grows.
 _draw(graph web.El,i uint,f profile.Frame,total uint,path str):
  key=f"bar{i}"
@@ -72,7 +88,7 @@ _draw(graph web.El,i uint,f profile.Frame,total uint,path str):
  detail=web.by_id(tip)
  if !bar.valid():
   bar=web.node(graph,"span",key)
-  web.set_attr(bar,"tabindex","0")
+  web.set_attr(bar,"tabindex",_frame_tab())
   web.set_attr(bar,"role","img")
   detail=web.node(graph,"output",tip)
   web.set_attr(detail,"aria-hidden","true")
@@ -148,6 +164,7 @@ main() uses io alloc state:
  web.set_attr(status,"role","status")
  _=web.node(page,"h1",label="Flame graph")
  _=web.node(page,"p",label="Read from the bottom up. Wider frames appear in more samples.")
+ web.set_attr(web.button(page,"skip-graph","Skip graph",_toggle_skip),"aria-pressed","false")
  section=web.node(page,"section")
  graph=web.node(section,"div","graph")
  web.set_attr(web.node(graph,"p","hint"),"role","status")

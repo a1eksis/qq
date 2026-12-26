@@ -17,7 +17,7 @@ For the smallest version, [pass a few numbers](multi/main.qq) to a [sibling modu
 
 ## Draw a flame graph in the browser
 
-[The parser](flamegraph/profile.qq) combines stacks with a common prefix. [The page](flamegraph/main.qq) turns sample counts into widths. Paste your own folded stacks or change a count in the sample. Hover over a frame or focus it with Tab to see its total and self samples.
+[The parser](flamegraph/profile.qq) combines stacks with a common prefix. [The page](flamegraph/main.qq) turns sample counts into widths. Paste your own folded stacks or change a count in the sample. Hover over a frame, focus it with Tab or open Frame details when a bar is too narrow to point at.
 
 ```sh
 qq test examples/flamegraph/profile.qq

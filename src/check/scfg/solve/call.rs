@@ -377,6 +377,9 @@ pub(super) fn transfer_call(c: &Checked, cfg: &Scfg, st: &mut State, facts: &Fac
                 let allow_temp = recv.is_some_and(|id| facts.owns(c.ty_of(id)));
                 let kind = if (cs.ret_a & 1 != 0 || cs.is_arena) && cs.ret_b & 1 == 0 { 3 } else { 0 };
                 let external_view = expr_ty(c, op.origin_expr).is_some_and(|ty| matches!(c.types.get(ty), Ty::Str | Ty::Bytes | Ty::Slice { .. }));
+                if table.is_none() && !owns_return && matches!(vec, VecOp::Item | VecOp::Slice) {
+                    receiver::joined_table(c, cfg, st, op, dk, vec, recv);
+                }
                 if let Some(key) = table && vec == VecOp::Slice {
                     projection::borrow_table(st, dk, key, op.span);
                 } else if let Some(key) = table && !owns_return && vec == VecOp::Item {

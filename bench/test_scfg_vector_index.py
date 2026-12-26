@@ -213,6 +213,27 @@ f() uses alloc:
  read(v.as_slice()[0],v.as_slice()[0])
  v.push("y")
 """, "pass"
+    # The call stores into a possible table after the two pointer alternatives join.
+    joined = """import std/vec
+struct Pair: first str, second str
+put(s,t str,v *vec.Vec<Pair>) uses alloc: v.push(Pair{s t})
+read(which bool) uses alloc:
+ a byte[4]
+ b byte[4]
+ x=vec.new<Pair>()
+ y=vec.new<Pair>()
+ p=if which: &x else: &y
+ put(a as str,b as str,p)
+"""
+    yield "joined_live", joined + " _=p.get(0).first.len\n", "pass"
+    yield "joined_first", joined + " a[0]=3\n _=p.get(0).first.len\n", "write"
+    yield "joined_copy", joined + " item=p.get(0)\n b[0]=3\n _=item.second.len\n", "write"
+    yield "joined_slice", joined + " saved=p.as_const_slice()\n a[0]=3\n _=saved[0].first.len\n", "write"
+    yield "joined_rebound", joined + """ z=vec.from([Pair{"x" "y"}])
+ p=&z
+ a[0]=3
+ _=p.get(0).first.len
+""", "pass"
     yield "scalar", """import std/vec
 f() uses alloc:
  v=vec.new<uint>()

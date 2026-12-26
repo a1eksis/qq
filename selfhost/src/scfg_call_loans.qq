@@ -94,3 +94,17 @@ pkg consumed(sm *Sema, st const *ScfgState, eid, ae, pi, key uint) bool:
  for d in st.deps:
   if key_root_only(d.place)==key && dep_lifetime(d) && key_is_local_or_temp(d.target): return false
  true
+
+// A helper can write through a pointer after its alternatives join. Keep
+// the receiver loans and read the elements of every possible table.
+pkg joined_table(sm *Sema, cfg const *Scfg, st *ScfgState, op ScfgOp, dst, vo, ty uint) uses alloc:
+ if ty>=sm.tys.len || sm.tys[ty].kind!=K_PTR: return
+ item=sm.vec_buf_elem(ty)
+ if !is_view_ty(sm,item): return
+ use deps=vec.new<ScfgDep>()
+ collect_source_deps(&st.deps,place_key(cfg,op.place),&deps)
+ for i..deps.len:
+  d=deps[i]
+  if !dep_physical(d) || (d.flags & 1)==0: continue
+  if vo==SC_VEC_SLICE: borrow_table(st,dst,d.target,op.span)
+  else: copy_elements(st,dst,d.target,false)

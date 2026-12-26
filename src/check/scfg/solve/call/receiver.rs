@@ -107,6 +107,19 @@ pub(super) fn has_ptr_base(c: &Checked, mut eid: u32) -> bool {
     false
 }
 
+// A helper can write through a pointer after its alternatives join. Keep
+// the receiver loans and read the elements of every possible table.
+pub(super) fn joined_table(c: &Checked, cfg: &Scfg, st: &mut State, op: ScfgOp, dst: u64, vec: VecOp, recv: Option<ExprId>) {
+    let Some((_, true, elem)) = recv.and_then(|id| c.vec_buf_elem(c.ty_of(id))) else { return; };
+    if !is_view_ty(c, elem) { return; }
+    let key = place_key(cfg, op.place);
+    let tables: Vec<_> = st.source_deps(key).filter(|d| d.physical() && d.address).map(|d| d.target).collect();
+    for table in tables {
+        if vec == VecOp::Slice { projection::borrow_table(st, dst, table, op.span); }
+        else { projection::copy_elements(st, dst, table, false); }
+    }
+}
+
 // A slice from a vector field follows the selected owner through a copied pointer.
 // Keep the receiver loan as well so a subsequent move or close remains visible.
 fn vector_field(c: &Checked, cfg: &Scfg, st: &mut State, op: ScfgOp, dst: u64) -> bool {

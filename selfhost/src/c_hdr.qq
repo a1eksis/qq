@@ -138,10 +138,7 @@ _mark_ty(c *_PlanCtx, tid uint) uses alloc mem:
  match t.kind:
   K_STR: c.need_str = true
   K_BYTES: _add_slice(c, T_U8, false)
-  K_SLICE:
-   elem = if t.a == T_U8: T_U8 else: t.a
-   _mark_ty(c, elem)
-   _add_slice(c, elem, t.flag)
+  K_SLICE: { _mark_ty(c, t.a); _add_slice(c, t.a, t.flag) }
   K_PTR | K_ARRAY: _mark_ty(c, t.a)
   K_STRUCT: _mark_struct(c, t.a)
   _: _ = 0
@@ -234,27 +231,28 @@ _push_slice_tag(p const *AbiPlan, sm const *Sema, elem uint, b *str.Buf) uses al
   K_STRUCT: b.push(p.s_names[t.a])
   _: b.push("u8")
 
-_push_pub_ty(p const *AbiPlan, sm const *Sema, tid uint, b *str.Buf) uses alloc:
+_push_pub_ty(p const *AbiPlan, sm const *Sema, tid uint, b *str.Buf, member bool=false) uses alloc:
  if tid == NO || tid == T_VOID { b.push("void"); return }
  t = sm.tys[tid]
+ scoped = member && t.kind in K_STR, K_BYTES, K_SLICE
+ if scoped: b.push("QQ_ABI_TYPE(")
  match t.kind:
   K_BOOL | K_INT | K_FLOAT: _push_scalar_c(t, b)
   K_STR: b.push("qq_str")
   K_BYTES: b.push("qq_slice_u8")
-  K_SLICE:
-   b.push(if t.flag: "qq_cslice_" else: "qq_slice_")
-   _push_slice_tag(p, sm, if t.a == T_U8: T_U8 else: t.a, b)
-  K_STRUCT: b.push(p.s_names[t.a])
+  K_SLICE: { b.push(if t.flag: "qq_cslice_" else: "qq_slice_"); _push_slice_tag(p, sm, t.a, b) }
+  K_STRUCT: { if member: b.push("struct "); b.push(p.s_names[t.a]) }
   K_PTR:
    inn = sm.tys[t.a]
    if inn.kind == K_PTR:
-    _push_pub_ty(p, sm, t.a, b)
+    _push_pub_ty(p, sm, t.a, b, member)
     if t.flag: b.push(" const *") else: b.push_byte('*')
    else:
     if t.flag: b.push("const ")
-    _push_pub_ty(p, sm, t.a, b)
+    _push_pub_ty(p, sm, t.a, b, member)
     b.push(" *")
   _: b.push("void")
+ if scoped: b.push_byte(')')
 
 _push_int_ty(sm const *Sema, tid uint, b *str.Buf) uses alloc:
  if tid == NO || tid == T_VOID { b.push("void"); return }
@@ -274,10 +272,10 @@ _needs_ptr_cast(sm const *Sema, tid uint) bool:
  while sm.tys[cur].kind == K_PTR: cur = sm.tys[cur].a
  sm.tys[cur].kind in K_STR, K_BYTES, K_SLICE, K_STRUCT
 
-_push_decl(p const *AbiPlan, sm const *Sema, tid uint, nm str, b *str.Buf) uses alloc:
+_push_decl(p const *AbiPlan, sm const *Sema, tid uint, nm str, b *str.Buf, member bool=false) uses alloc:
  base = tid
  while sm.tys[base].kind == K_ARRAY: base = sm.tys[base].a
- _push_pub_ty(p, sm, base, b)
+ _push_pub_ty(p, sm, base, b, member)
  if sm.tys[base].kind != K_PTR: b.push_byte(' ')
  b.push(nm)
  cur = tid
@@ -285,7 +283,11 @@ _push_decl(p const *AbiPlan, sm const *Sema, tid uint, nm str, b *str.Buf) uses 
   b.push_byte('['); b.push_u64(sm.tys[cur].b); b.push_byte(']')
   cur = sm.tys[cur].a
 
-_emit_abi_types(p const *AbiPlan, sm const *Sema, b *str.Buf) uses alloc:
+_push_cxx_alias(b *str.Buf, prefix, name str) uses alloc:
+ b.push("#ifdef __cplusplus\nnamespace qq_slice_ { using "); b.push(prefix); b.push(name)
+ b.push(" = "); b.push(prefix); b.push(name); b.push("; }\n#endif\n\n")
+
+_emit_abi_types(p const *AbiPlan, sm const *Sema, b *str.Buf, header bool=false) uses alloc:
  use field_nm = str.buf_with_cap(32)
  if p.need_packed:
   b.push("#ifndef QQ_ABI_PACKED\n#if defined(__GNUC__) || defined(__clang__)\n#define QQ_ABI_PACKED __attribute__((packed))\n#else\n#define QQ_ABI_PACKED\n#endif\n#endif\n\n")
@@ -293,6 +295,7 @@ _emit_abi_types(p const *AbiPlan, sm const *Sema, b *str.Buf) uses alloc:
   b.push("#ifndef QQ_ABI_ALIGNAS\n#ifdef __cplusplus\n#define QQ_ABI_ALIGNAS(n) alignas(n)\n#elif defined(_MSC_VER) && !defined(__clang__)\n#define QQ_ABI_ALIGNAS(n) __declspec(align(n))\n#else\n#define QQ_ABI_ALIGNAS(n) _Alignas(n)\n#endif\n#endif\n\n")
  if p.need_str:
   b.push("#ifndef QQ_STR_DEFINED\n#define QQ_STR_DEFINED\ntypedef struct {\n    const uint8_t *ptr;\n    uint64_t len;\n} qq_str;\n#endif\n\n")
+  if header: _push_cxx_alias(b, "", "qq_str")
  if p.sids.len > 0:
   for i..p.sids.len:
    nm = p.s_names[p.sids[i]]
@@ -305,12 +308,13 @@ _emit_abi_types(p const *AbiPlan, sm const *Sema, b *str.Buf) uses alloc:
   gpf = if ic: "QQ_CSLICE_" else: "QQ_SLICE_"
   b.push("#ifndef "); b.push(gpf); b.push(ts); b.push("_DEFINED\n#define "); b.push(gpf); b.push(ts); b.push("_DEFINED\ntypedef struct {\n    ")
   if ic: b.push("const ")
-  _push_pub_ty(p, sm, el, b)
+  _push_pub_ty(p, sm, el, b, header)
   b.push(" *ptr;\n    uint64_t len;\n} ")
-  b.push(if ic: "qq_cslice_" else: "qq_slice_")
-  b.push(ts); b.push(";\n")
+  prefix = if ic: "qq_cslice_" else: "qq_slice_"
+  b.push(prefix); b.push(ts); b.push(";\n")
   if el == T_U8 && !ic: b.push("typedef qq_slice_u8 qq_bytes;\n")
   b.push("#endif\n\n")
+  if header: _push_cxx_alias(b, prefix, ts)
  for i..p.sids.len:
   sid = p.sids[i]; si = sm.structs[sid]
   if si.is_packed: b.push("#ifdef _MSC_VER\n#pragma pack(push, 1)\n#endif\n")
@@ -329,7 +333,7 @@ _emit_abi_types(p const *AbiPlan, sm const *Sema, b *str.Buf) uses alloc:
     b.push("    /* qq field "); b.push(f.name); b.push(" */\n")
    b.push("    ")
    if !any && !si.is_packed && sal > fal { b.push("QQ_ABI_ALIGNAS("); b.push_u64(sal); b.push(") ") }
-   _push_decl(p, sm, f.ty, field_nm.as_str(), b); b.push(";\n")
+   _push_decl(p, sm, f.ty, field_nm.as_str(), b, header); b.push(";\n")
    cur = f.off + fsz; any = true
   if align_u(cur, sal) < si.size:
    b.push("    uint8_t _qq_pad_end["); b.push_u64(si.size - cur); b.push("];\n")
@@ -359,7 +363,10 @@ emit_header(sm *Sema, p const *AbiPlan, is_dll bool) str uses alloc mem:
  if is_dll:
   b.push("#ifndef QQ_API\n#if defined(_WIN32) && !defined(QQ_STATIC)\n#define QQ_API __declspec(dllimport)\n#else\n#define QQ_API extern\n#endif\n#endif\n\n")
  b.push("#ifdef __cplusplus\nextern \"C\" {\n#endif\n\n")
- _emit_abi_types(p, sm, &b)
+ aliases = p.need_str || p.sl_elems.len != 0
+ if aliases: b.push("#ifdef __cplusplus\n#define QQ_ABI_TYPE(t) qq_slice_::t\n#else\n#define QQ_ABI_TYPE(t) t\n#endif\n\n")
+ _emit_abi_types(p, sm, &b, true)
+ if aliases: b.push("#undef QQ_ABI_TYPE\n\n")
  pfx = if is_dll: "QQ_API " else: "extern "
  for i..p.fids.len:
   _push_fn_sig(p, sm, p.fids[i], pfx, &b)

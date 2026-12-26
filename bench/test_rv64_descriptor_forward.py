@@ -5,11 +5,11 @@ import argparse
 import os
 from pathlib import Path
 import re
-import shutil
 import subprocess
 import tempfile
 
 from direct_host import direct_runner
+from validate_bins import _objdump_cmd
 
 ROOT = Path(__file__).resolve().parents[1]
 SOURCE = """
@@ -99,8 +99,8 @@ def main() -> int:
     parser.add_argument("--require-emu", action="store_true")
     args = parser.parse_args()
     runner = direct_runner("riscv64-linux", ROOT)
-    objdump = shutil.which("llvm-objdump")
-    if runner is None or objdump is None:
+    objdump = _objdump_cmd()
+    if runner is None or not Path(objdump).name.startswith("llvm-objdump"):
         tools = "an RV64 runner and llvm-objdump"
         if args.require_emu:
             parser.error(f"{tools} are required")

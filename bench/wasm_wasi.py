@@ -102,6 +102,80 @@ def execute(wasmtime, wasm, arguments=(), environment=(), input=b"", status=0,
     return result.stdout
 
 
+def check_line_write(qq, wasmtime, root, release):
+    short = "s" * 60 + "雪"
+    long = "l" * 61 + "雪"
+    wasm, _ = build(qq, root, "lines", f'''
+main() uses io:
+ puts("{short}")
+ puts("{long}")
+ puts("")
+ eputs("stderr α")
+ eputs("")
+''', release)
+    stdout = f"{short}\n{long}\n\n".encode()
+    stderr = "stderr α\n\n".encode()
+    execute(wasmtime, wasm, stdout=stdout, stderr=stderr)
+    node = shutil.which("node")
+    if not node:
+        return
+    source = r'''
+const assert = require('node:assert/strict')
+const {readFileSync} = require('node:fs')
+const mod = new WebAssembly.Module(readFileSync(process.argv[1]))
+const expected = process.argv.slice(2).map(s => Buffer.from(s, 'hex'))
+
+function simulate({limit = Infinity, error, stop = Infinity} = {}) {
+  let inst
+  let progress = 0
+  const chunks = [[], []]
+  const sizes = [[], []]
+  const wasi_snapshot_preview1 = {
+    fd_write(fd, iov, count, out) {
+      assert(fd === 1 || fd === 2)
+      assert.equal(count, 1)
+      const view = new DataView(inst.exports.memory.buffer)
+      const ptr = view.getUint32(iov, true)
+      const size = view.getUint32(iov + 4, true)
+      sizes[fd - 1].push(size)
+      if (error === 'errno' || progress === stop) return 29
+      if (error === 'stall') return 0
+      if (error === 'overshoot') {
+        view.setUint32(out, size + 1, true)
+        return 0
+      }
+      const n = Math.min(size, limit, stop - progress)
+      chunks[fd - 1].push(Buffer.from(new Uint8Array(view.buffer, ptr, n)))
+      view.setUint32(out, n, true)
+      progress += n
+      return 0
+    },
+    proc_exit(code) { assert.fail('unexpected exit ' + code) }
+  }
+  inst = new WebAssembly.Instance(mod, {wasi_snapshot_preview1})
+  const start = () => inst.exports.main()
+  if (error || stop !== Infinity) assert.throws(start, WebAssembly.RuntimeError)
+  else start()
+  return {bytes: chunks.map(parts => Buffer.concat(parts)), sizes}
+}
+
+const normal = simulate()
+assert.deepEqual(normal.bytes, expected)
+assert.deepEqual(normal.sizes, [[64, 64, 1, 1], [10, 1]], "WASI line write sizes")
+for (const limit of [1, 7, 63, 64]) {
+  assert.deepEqual(simulate({limit}).bytes, expected)
+}
+for (const error of ['errno', 'stall', 'overshoot']) {
+  assert.deepEqual(simulate({error}).bytes, [Buffer.alloc(0), Buffer.alloc(0)])
+}
+assert.deepEqual(simulate({limit: 7, stop: 8}).bytes, [
+  expected[0].subarray(0, 8), Buffer.alloc(0)
+])
+'''
+    result = run([node, "-e", source, str(wasm), stdout.hex(), stderr.hex()])
+    assert result.returncode == 0, result.stderr.decode()
+
+
 def check(qq, wasmtime, root, release):
     plain, command = build(qq, root, "empty", "main() {}\n", release)
     assert imports(plain.read_bytes()) == {"proc_exit"}
@@ -122,6 +196,7 @@ main() uses io:
 ''', release)
     assert imports(hello.read_bytes()) == {"fd_write", "proc_exit"}
     execute(wasmtime, hello, stdout="hello 雪\n\n0\n18446744073709551615\n-9223372036854775808\n9223372036854775807\n".encode(), stderr=b"stderr\n")
+    check_line_write(qq, wasmtime, root, release)
 
     args, _ = build(qq, root, "args", '''
 import std/os

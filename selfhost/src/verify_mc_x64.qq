@@ -16,6 +16,13 @@ _eq_cstr(p const *byte, o, cap uint, want str) bool:
 _bget(bs *Vec<uint>, i uint) bool: (bs[i >> 6] & (1 << (i & 63))) != 0
 _bset(bs *Vec<uint>, i uint): bs[i >> 6] |= 1 << (i & 63)
 
+_trap_target(jmp, text_sz uint, idx_of *Vec<word>, op_info *Vec<uint>, op_imm *Vec<i32>) uint:
+ if jmp >= text_sz: return text_sz
+ ix = (idx_of[jmp] as uint) - 1
+ info = op_info[ix]
+ if ((info >> 4) & 31) != XK_JMP: return text_sz
+ ((jmp + (info & 15)) as int + (op_imm[ix] as int)) as uint
+
 _check_fn(
  text_off, text_sz, f, entry_off uint, is_pe, track, retry bool, cs_mask uint,
  idx_of *Vec<word>, op_info *Vec<uint>, op_imm *Vec<i32>, op_meta *Vec<XMeta>,
@@ -24,6 +31,7 @@ _check_fn(
 ) (bool, str, uint) uses alloc mem:
  wl.clear(); saves.clear(); joins.clear()
  rem0 = if !is_pe && f == entry_off: 0 else: 8
+ trap_reg = if is_pe: 3 else: 6
  wl.push(XSt{pc=f rem=rem0})
  while wl.len > 0:
   st = wl[wl.len - 1]; wl.len--; pc = st.pc
@@ -33,11 +41,9 @@ _check_fn(
    nx = pc + ln
    if k == XK_UD2: break
    // Shared trap stub (`lea r, [rip+ro]; jmp <handler>` where handler resets RSP or is noreturn).
-   if k == XK_LEA_RIP && nx < text_sz:
-    ix2 = (idx_of[nx] as uint) - 1; info2 = op_info[ix2] as uint
-    if ((info2 >> 4) & 31) == XK_JMP:
-     ht = ((nx + (info2 & 15)) as int + (op_imm[ix2] as int)) as uint
-     if _bget(is_nr, ht): break
+   if k == XK_LEA_RIP:
+    ht = _trap_target(nx, text_sz, idx_of, op_info, op_imm)
+    if ht < text_sz && _bget(is_nr, ht): break
    meta=op_meta[ix]
    // A shared epilogue first restores RSP from RBP. Incoming local sizes are dead here.
    if st.bp_ok && (k in XK_LEA_SP, XK_SP_BP, XK_LEAVE): st.sp=st.bp
@@ -141,7 +147,13 @@ _check_fn(
     else:
      if (((st.rem as int)+st.sp)&15)!=0: return (false,"misaligned RSP at call site",text_off+pc)
      if is_pe && !shadow_ok(&st,saves): return (false,"missing 32-byte Win64 shadow space at call",text_off+pc)
-     if direct && _bget(is_nr,t): break
+     if direct:
+      if _bget(is_nr,t): break
+      target = op_info[(idx_of[t] as uint) - 1]
+      // Only the trap thunk can use this complete handler proof at a call.
+      if ((target >> 4) & 31) == XK_LEA_RIP && ((target >> 9) & 31) == trap_reg:
+       ht = _trap_target(t + (target & 15), text_sz, idx_of, op_info, op_imm)
+       if ht < text_sz && (op_info[(idx_of[ht] as uint) - 1] & X_TRAP_END) != 0: break
     volatile=0xffff&~cs_mask
     if track { eq_kill(&st,volatile); mem_kill_mask(&st,volatile); mem_invalidate_below(&st,st.sp) }
     st.eax_ok=false; st.divisors&=cs_mask; st.aliases&=cs_mask
@@ -269,7 +281,9 @@ _verify_x64_text(data str, text_off, text_sz, text_va, entry_off uint, is_pe boo
    if !_bget(&is_nr, ht) && is_noreturn_fn(ht, text_sz, &idx_of, &op_info, &op_imm, &is_fn, &vgen, ng as word, &nq):
     _bset(&is_nr, ht)
     if !_bget(&is_fn, ht) { _bset(&is_fn, ht); fn_list.push(ht) }
-   ng++
+    if is_noreturn_fn(ht, text_sz, &idx_of, &op_info, &op_imm, &is_fn, &vgen, (ng + 1) as word, &nq, true):
+     op_info[(idx_of[ht] as uint) - 1] |= X_TRAP_END
+   ng += 2
  for fi..fn_list.len:
   f = fn_list[fi]
   if is_pe && is_chkstk_fn(p, text_off, f, text_sz): _bset(&is_chk, f)

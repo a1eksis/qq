@@ -10,6 +10,7 @@ pkg struct XBr:
 pkg const X_TARGET = 1 << 59
 pkg const X_MULTI = 1 << 60
 pkg const X_DIVISOR = 1 << 61
+pkg const X_TRAP_END = 1 << 62
 
 _kind(info uint) uint: (info>>4)&31
 _reg(info uint) uint: (info>>9)&31
@@ -57,8 +58,9 @@ pkg mark_decimal_loops(brs *Vec<XBr>, idx_of *Vec<word>, ops *Vec<uint>, imm *Ve
 
 _flow_bit(bs *Vec<uint>, i uint) bool: (bs[i >> 6] & (1 << (i & 63))) != 0
 
-/// Classifies noreturn functions by following their decoded instruction graph.
-pkg is_noreturn_fn(f, text_sz uint, idx_of *Vec<word>, op_info *Vec<uint>, op_imm *Vec<i32>, is_fn *Vec<uint>, vgen *Vec<word>, gen word, q *Vec<uint>) bool uses alloc mem:
+/// In complete mode, follow separate entries too. Only a decoded terminal
+/// path with no reachable return or unknown exit proves a trap handler.
+pkg is_noreturn_fn(f, text_sz uint, idx_of *Vec<word>, op_info *Vec<uint>, op_imm *Vec<i32>, is_fn *Vec<uint>, vgen *Vec<word>, gen word, q *Vec<uint>, complete bool = false) bool uses alloc mem:
  q.clear(); q.push(f); has_ud2 = false
  while q.len > 0:
   pc = q[q.len - 1]; q.len--
@@ -71,12 +73,13 @@ pkg is_noreturn_fn(f, text_sz uint, idx_of *Vec<word>, op_info *Vec<uint>, op_im
    if k == XK_UD2 { has_ud2 = true; break }
    if k == XK_JMP:
     t = ((pc + ln) as int + (op_imm[ix] as int)) as uint
-    if t != f && _flow_bit(is_fn, t): break
+    if !complete && t != f && _flow_bit(is_fn, t): break
     pc = t; continue
    if k == XK_JCC: q.push(((pc + ln) as int + (op_imm[ix] as int)) as uint)
    elif k == XK_JMP_IND: return false
    pc += ln
-   if pc < text_sz && pc != f && _flow_bit(is_fn, pc): break
+   if !complete && pc < text_sz && pc != f && _flow_bit(is_fn, pc): break
+  if complete && pc >= text_sz: return false
  has_ud2
 
 // Only functions containing an indexed store need scalar and spill ranges.

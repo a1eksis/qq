@@ -32,6 +32,40 @@ def check_frames(stderr: str, path: str, inner_line: int, main_line: int):
     assert frames == [f"in {fn} ({path}:{n})" for fn, n in sites], stderr
 
 
+def test_x64_assert_guard(qq: str, td: Path):
+    target = "x86_64-linux"
+    runner = direct_runner(target, ROOT)
+    src, exe = td / "assert_guard.qq", td / "assert_guard"
+    src.write_text(
+        "fill(s str) uint:\n"
+        " row uint[65]\n"
+        " assert(s.len<=64)\n"
+        " for i..s.len+1: row[i]=i+1\n"
+        " row[s.len]\n"
+        "main() uint uses io:\n"
+        " if args_len()!=2: return 2\n"
+        " print_u(fill(arg(1)))\n"
+        " 0\n"
+    )
+    for opts in ([], ["--release"], ["--release", "-g"]):
+        r = run([qq, "build", "-t", target, "--verify-output", *opts, "-o", exe, src])
+        assert r.returncode == 0, r.stderr
+        if runner is None:
+            continue
+        for n in (0, 1, 64):
+            out = run([*runner, exe, "a" * n])
+            assert (out.returncode, out.stdout, out.stderr) == (0, f"{n + 1}\n", ""), out
+        trap = run([*runner, exe, "a" * 65])
+        assert (trap.returncode, trap.stdout) == (1, ""), trap
+        expected = (
+            "qq trap 0x01 (assert)\n"
+            "  in fill (assert_guard.qq:3)\n"
+            "  in main (assert_guard.qq:8)\n"
+            if "-g" in opts else "qq trap 0x01\n"
+        )
+        assert trap.stderr == expected, trap
+
+
 def test_trap_backtraces(qq: str, td: Path):
     # Repeated checks of the same kind and calls to the same function need distinct source locations.
     p = td / "oob.qq"
@@ -66,6 +100,7 @@ def test_trap_backtraces(qq: str, td: Path):
         assert "index 18446744073709551615 >= len 3\n" in trace.stderr, trace.stderr
         check_frames(trace.stderr, p.name, 4, 10)
     test_x64_traps(qq, p)
+    test_x64_assert_guard(qq, td)
 
     rec = td / "rec.qq"
     rec.write_text(

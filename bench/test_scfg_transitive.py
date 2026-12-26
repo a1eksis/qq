@@ -96,6 +96,21 @@ f(flag bool) uint:
 
 
 def replacements():
+    # An offset from the reader participates in the copy without lending its storage.
+    yield "displacement", "", """struct Reader: pos uint
+struct Out: len uint
+Reader.refill(): pos++
+copy(r *Reader,b []byte,n *uint):
+ i=*n+r.pos%2
+ if i==0 || i>=b.len: return
+ k=1+r.pos%i
+ trust { d=b.ptr+i; memcpy(d,d-k,1) }
+ *n=i+1
+run(r *Reader,b []byte,out *Out) uint:
+ copy(r,b,&out.len)
+ r.refill()
+ out.len
+"""
     # The old pointee is a parameter. Replacing the pointer slot is local.
     setup = """set(p ***uint,v **uint): *p=v
 f(x uint):

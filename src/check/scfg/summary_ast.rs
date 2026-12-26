@@ -242,6 +242,17 @@ impl Walk<'_> {
                     self.anchor_receiver(base, value, false)
                 } else { value }
             }
+            Expr::Binary { op: crate::ast::BinOp::Add | crate::ast::BinOp::Sub, lhs, rhs }
+                if matches!(c.types.get(c.ty_of(id)), Ty::Ptr { .. })
+                    && matches!(c.types.get(c.ty_of(lhs)), Ty::Ptr { .. }) && c.types.is_int(c.ty_of(rhs)) => {
+                // Counts read through parameters supply no storage. Keep possible uint addresses and unknown origins.
+                let (base, n) = (self.expr(lhs), self.expr(rhs));
+                let mut bits = n.0;
+                for (i, (_, ty, _)) in self.sig.params.iter().take(62).enumerate() {
+                    if *ty != c.types.u64_ { bits &= !(2 << i); }
+                }
+                if bits | n.1 == 0 && n.5 == NONE && n.6 == NONE && n.7 == NONE { base } else { join(base, n, &mut self.origins) }
+            }
             Expr::Binary { lhs, rhs, .. } | Expr::Coalesce { lhs, rhs } => join(self.expr(lhs), self.expr(rhs), &mut self.origins),
             Expr::ArrayLit(ref vals) => {
                 let elem = match self.c.types.get(self.c.ty_of(id)) { Ty::Array { inner, .. } | Ty::Slice { inner, .. } => Some(*inner), _ => None };

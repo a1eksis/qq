@@ -3,6 +3,7 @@
 """Check compact documentation routing for SDK symbols and literal sources."""
 
 import argparse
+from contextlib import chdir
 from pathlib import Path
 import tempfile
 
@@ -24,11 +25,12 @@ def check(qq, qqc, sdk, root):
     for compiler in (qq, seed):
         for symbols in ((queries[0],), queries):
             plain = run(compiler, sdk, 'doc', *symbols)
-            compact = run(compiler, sdk, 'doc', '--compact', *symbols)
-            assert plain.returncode == compact.returncode == 0, (compiler, plain, compact)
-            assert plain.stdout == compact.stdout and not compact.stderr and 'Signature:' in compact.stdout, compact
+            for pos in range(len(symbols) + 1):
+                compact = run(compiler, sdk, 'doc', *symbols[:pos], '--compact', *symbols[pos:])
+                assert plain.returncode == compact.returncode == 0, (compiler, plain, compact)
+                assert plain.stdout == compact.stdout and not compact.stderr and 'Signature:' in compact.stdout, compact
         plain = run(compiler, sdk, 'doc', queries[0], missing)
-        compact = run(compiler, sdk, 'doc', '--compact', queries[0], missing)
+        compact = run(compiler, sdk, 'doc', queries[0], missing, '--compact')
         assert plain.returncode == compact.returncode == 2 and not compact.stdout, compact
         assert plain.stderr == compact.stderr and missing in compact.stderr, compact
         for args in (('std/regex', queries[0]), (queries[0], 'std/regex')):
@@ -39,8 +41,10 @@ def check(qq, qqc, sdk, root):
             assert invalid.returncode == 2 and not invalid.stdout and 'expands module cards' in invalid.stderr, invalid
         full = run(compiler, sdk, 'doc', '--compact', '--all', 'std/regex')
         assert full.returncode == 0 and full.stdout.startswith('std/regex\n') and 'Regex.find_from(' in full.stdout, full
+        moved = run(compiler, sdk, 'doc', 'std/regex', '--all', '--compact')
+        assert (moved.returncode, moved.stdout, moved.stderr) == (0, full.stdout, ''), moved
         for name, marker in (('route.literal', 'literal_marker'), ('route.dotted.qq', 'dotted_marker')):
-            literal = run(compiler, local, 'doc', '--compact', 'std/' + name)
+            literal = run(compiler, local, 'doc', 'std/' + name, '--compact')
             assert literal.returncode == 0 and not literal.stderr and marker in literal.stdout, literal
         exact = run(compiler, local, 'doc', 'std/route.literal')
         assert exact.returncode == 0 and 'Signature: literal() uint' in exact.stdout, exact
@@ -48,6 +52,12 @@ def check(qq, qqc, sdk, root):
         assert full_literal.returncode == 0 and 'literal_marker' in full_literal.stdout, full_literal
         mixed = run(compiler, local, 'doc', '--compact', 'std/route.literal', 'std/route.another')
         assert mixed.returncode == 2 and not mixed.stdout and 'use separate commands' in mixed.stderr, mixed
+        with chdir(local):
+            output = run(compiler, local, 'doc', 'route.qq', '-o', '--compact')
+            assert output.returncode == 0 and 'literal()' in (local / '--compact').read_text(), output
+            (local / '--compact').unlink()
+            conflict = run(compiler, local, 'doc', 'route.qq', '-o', '--compact', '--compact')
+            assert conflict.returncode == 2 and not (local / '--compact').exists(), conflict
 
 
 if __name__ == '__main__':

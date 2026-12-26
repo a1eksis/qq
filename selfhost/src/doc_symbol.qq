@@ -143,13 +143,12 @@ _select(sm *tys.Sema, q Selector, mi uint) ?Selected uses io alloc:
  _report_missing(sm,q,mi)
  none
 
-_run_batch(sp *Pool,st,n uint) int uses io alloc mem:
+_run_batch(sp *Pool,args const []str) int uses io alloc mem:
  use files=vec.new<str>()
- use queries=vec.with_cap<Selector>(n-st)
- use roots=map.str_with_cap(n-st)
+ use queries=vec.with_cap<Selector>(args.len)
+ use roots=map.str_with_cap(args.len)
  wants_receivers=false
- for i in st..n:
-  a=os.argv(i)
+ for a in args:
   modpath,raw=str.split_once(a,".") else return 2
   symbol=_symbol_name(sp,raw)
   if symbol.len==0:
@@ -296,15 +295,23 @@ _render(sm *tys.Sema,mi,di uint,facts const *validate_facts.ValidationFacts,comm
  io.println(out.as_str())
 
 /// An absent result leaves file options and output destinations with the file parser.
-run(st,n uint,compact bool=false) ?int uses io alloc mem:
- for i in st..n: if str.starts_with(os.argv(i),"-"): return none
+run(st,n uint) ?int uses io alloc mem:
+ use args=vec.new<str>()
+ for i in st..n:
+  a=os.argv(i)
+  if str.starts_with(a,"-"): return none
+  args.push(a)
+ run_args(args[..])
+
+/// Look up exact SDK symbols among positional arguments.
+pkg run_args(args const []str,compact bool=false) ?int uses io alloc mem:
  use sp=pool_new()
  count=0
- single=n==st+1&&!compact
- for i in st..n:
-  if is_query_arg(&sp,os.argv(i),single): count++
+ single=args.len==1&&!compact
+ for a in args:
+  if is_query_arg(&sp,a,single): count++
  if count==0: return none
- if count!=n-st:
+ if count!=args.len:
   io.eprintln(if compact: "qq doc: use separate commands for SDK symbols and module cards" else: "qq doc: use separate commands for SDK symbols and source files")
   return 2
- _run_batch(&sp,st,n)
+ _run_batch(&sp,args)

@@ -78,15 +78,21 @@ _card(sm *Sema,mi uint,show_all bool,out *Buf) uses alloc mem:
  body.push_byte('\n')
  out.push(body.as_str())
 
-run(st,n uint) int uses io alloc mem:
- if st+1>=n||os.argv(st)!="--compact":
-  io.eprintln(USAGE)
-  return 2
- start=st+1
- if status=doc_symbol.run(start,n,compact=true): return status
+option(st,n uint) ?uint uses io:
+ i=st
+ while i<n:
+  a=os.argv(i)
+  if a=="--": break
+  if a=="--compact": return i
+  // The file documentation parser accepts any next argument as the output path.
+  i+=if a=="-o": 2 else: 1
+ none
+
+run(st,n,flag uint) int uses io alloc mem:
  show_all=false
  use fsp=pool_new();use files=vec.new<str>()
- for i in start..n:
+ for i in st..n:
+  if i==flag: continue
   a=os.argv(i)
   if a=="--all": show_all=true
   elif str.starts_with(a,"-"): return err_flag("doc",a)
@@ -99,6 +105,7 @@ run(st,n uint) int uses io alloc mem:
    if doc_symbol.is_query_arg(&fsp,file):
     io.eprintln("qq doc: --all expands module cards. Use qq doc std/<mod>.<symbol> for exact documentation.")
     return 2
+ elif status=doc_symbol.run_args(files[..],compact=true): return status
  if !resolve_cli_files(&fsp,&files): return 2
  ctx=ctx_new();defer close_ctx_srcs(&ctx)
  if !cli_sdk_hint.load_docs(&fsp,&ctx,&files): return 1

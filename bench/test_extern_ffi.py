@@ -61,16 +61,23 @@ UNRESOLVED = (
     ("nested_callback_error", "extern \"c_broken_callback\" f(cb fn(MissingType) uint) uint\n", ["E102"]),
     ("generic_arg_error", "struct Box<T>: id uint\nextern f(a Box<MissingType>, b ?uint) Box<MissingType>\nextern good(k uint) *byte\nextern bad() (uint,uint)\n", ["E102", "E102", "E116", "E116"]),
 )
+# Exercise AArch64 homogeneous floating aggregates in by-value calls and callbacks.
 ABI_ROUNDTRIP = """\
 struct Packet: id i64, weight f64, salt i64
 struct Triplet: a byte, b byte, c byte
 struct NestedPacket: head byte, payload Triplet, count i64
+struct Hfa3: x f64, y f64, z f64
+struct Hfa4: x f64, y f64, z f64, w f64
 extern "qqffi_packet" transform(p Packet) Packet uses io
 extern "qqffi_callback_packet" callback_packet(cb fn(Packet) Packet, p Packet) Packet uses io
 extern "qqffi_nested" transform_nested(p NestedPacket) NestedPacket uses io
 extern "qqffi_callback_nested" callback_nested(cb fn(NestedPacket) NestedPacket, p NestedPacket) NestedPacket uses io
+extern "qqffi_hfa3" transform_hfa(p Hfa3) Hfa3 uses io
+extern "qqffi_callback_hfa3" callback_hfa(cb fn(Hfa3) Hfa3, p Hfa3) Hfa3 uses io
+extern "qqffi_hfa4" transform_hfa4(p Hfa4) Hfa4 uses io
 callback(p Packet) Packet: Packet{id=p.id+100, weight=p.weight*2, salt=p.salt-3}
 nested_callback(p NestedPacket) NestedPacket: NestedPacket{head=p.head+1, payload=Triplet{a=p.payload.a+1, b=p.payload.b+2, c=p.payload.c+3}, count=p.count-4}
+hfa_callback(p Hfa3) Hfa3: Hfa3{x=p.x*2, y=p.y-0.25, z=p.z+0.5}
 main() i32 uses io mem:
  p = transform(Packet{id=4, weight=2.5, salt=8})
  if p.id != 13: return 1
@@ -92,6 +99,14 @@ main() i32 uses io mem:
  if s.payload.b != 29: return 14
  if s.payload.c != 42: return 15
  if s.count != 207: return 16
+ u = transform_hfa(Hfa3{x=2.0, y=3.5, z=-4.0})
+ if u.x != 3.25 || u.y != 3.0 || u.z != -3.25: return 17
+ v = callback_hfa(hfa_callback, Hfa3{x=1.5, y=2.25, z=-3.25})
+ if v.x != 19.0: return 18
+ if v.y != 18.0: return 19
+ if v.z != 29.25: return 20
+ w = transform_hfa4(Hfa4{x=1.0, y=-2.0, z=4.5, w=8.0})
+ if w.x != 2.0 || w.y != 0.0 || w.z != 7.5 || w.w != 11.0: return 21
  0
 """
 ABI_C = """\
@@ -100,10 +115,14 @@ ABI_C = """\
 struct Packet { int64_t id; double weight; int64_t salt; };
 struct Triplet { uint8_t a; uint8_t b; uint8_t c; };
 struct NestedPacket { uint8_t head; struct Triplet payload; int64_t count; };
+struct Hfa3 { double x; double y; double z; };
+struct Hfa4 { double x; double y; double z; double w; };
 _Static_assert(sizeof(struct Triplet) == 3, "three-byte nested payload");
 _Static_assert(offsetof(struct NestedPacket, payload) == 1, "nested payload offset");
 _Static_assert(offsetof(struct NestedPacket, count) == 8, "aligned integer offset");
 _Static_assert(sizeof(struct NestedPacket) == 16, "nested aggregate size");
+_Static_assert(sizeof(struct Hfa3) == 24, "three-double homogeneous aggregate size");
+_Static_assert(sizeof(struct Hfa4) == 32, "four-double homogeneous aggregate size");
 struct Packet qqffi_packet(struct Packet p) {
  p.id += 9;
  p.weight += 2.0;
@@ -131,6 +150,25 @@ struct NestedPacket qqffi_callback_nested(struct NestedPacket (*callback)(struct
  p.payload.c += 9;
  p.count += 11;
  return callback(p);
+}
+struct Hfa3 qqffi_hfa3(struct Hfa3 p) {
+ p.x += 1.25;
+ p.y -= 0.5;
+ p.z += 0.75;
+ return p;
+}
+struct Hfa3 qqffi_callback_hfa3(struct Hfa3 (*callback)(struct Hfa3), struct Hfa3 p) {
+ p.x += 8.0;
+ p.y += 16.0;
+ p.z += 32.0;
+ return callback(p);
+}
+struct Hfa4 qqffi_hfa4(struct Hfa4 p) {
+ p.x += 1.0;
+ p.y += 2.0;
+ p.z += 3.0;
+ p.w += 3.0;
+ return p;
 }
 """
 

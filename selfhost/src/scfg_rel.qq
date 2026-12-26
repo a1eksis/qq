@@ -97,11 +97,21 @@ Guard._compare(p *Proof, cmp, lhs, rhs uint, truth bool) bool:
  else: p.facts.assume(a,verify_rel.bo_rel(op,false),b)
  true
 
+_available(st const *ScfgState,a,b ScfgBound) bool:
+ if (!a.is_var && !b.is_var) || a.val==~0 || b.val==~0: return false
+ !(a.is_var && st.is_addressed(a.val)) && !(b.is_var && st.is_addressed(b.val))
+
+// Equal endpoints leave no element to borrow from a half-open range.
+_empty(p Proof,st const *ScfgState,s Region) bool:
+ if s.point || !_available(st,s.lo,s.hi): return false
+ x=p._slot(s.lo); y=p._slot(s.hi)
+ if x==NO || y==NO || p.facts.contradiction(): return false
+ p.facts.proves(x,y,false) && p.facts.proves(y,x,false)
+
 // Query slots are local to this direction and this alternative.
 _before(p Proof,st const *ScfgState,lhs,rhs Region) bool:
  a=lhs.hi; b=rhs.lo
- if (!a.is_var && !b.is_var) || a.val==~0 || b.val==~0: return false
- if (a.is_var && st.is_addressed(a.val)) || (b.is_var && st.is_addressed(b.val)): return false
+ if !_available(st,a,b): return false
  same=a.is_var==b.is_var && a.val==b.val
  if lhs.point && same: return false
  upper=if same: ScfgBound{val=lhs.root is_var=true} else: b
@@ -110,7 +120,9 @@ _before(p Proof,st const *ScfgState,lhs,rhs Region) bool:
  (!lhs.point || p.facts.proves(x,y,true)) && ((lhs.point && rhs.point) || p.facts.proves(x,y,false))
 
 _disjoint(p const *Proof,st const *ScfgState,a,b Region) bool:
- _before(*p,st,a,b) || (!(a.point && b.point) && _before(*p,st,b,a))
+ if _before(*p,st,a,b): return true
+ if a.point && b.point: return false
+ _before(*p,st,b,a) || _empty(*p,st,a) || _empty(*p,st,b)
 
 pkg prove(sm *Sema,cfg const *Scfg,st const *ScfgState,a,b Region) bool:
  if st.current_op==0 || st.current_op>cfg.ops.len: return false

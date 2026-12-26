@@ -137,12 +137,23 @@ impl Guard<'_> {
     }
 }
 
+fn available(st: &State, a: Bound, b: Bound) -> bool {
+    (a.variable || b.variable) && [a, b].iter().all(|k| k.val != u64::MAX && (!k.variable || !st.is_addressed(k.val)))
+}
+
+// A half-open range with equal endpoints contains no element, even
+// when the other argument lies on both sides of the boundary.
+fn empty(mut proof: Proof, st: &State, s: &Region) -> bool {
+    if s.point || !available(st, s.lo, s.hi) { return false; }
+    let (Some(x), Some(y)) = (proof.slot(s.lo), proof.slot(s.hi)) else { return false };
+    !proof.facts.contradiction() && proof.facts.proves(x, y, false) && proof.facts.proves(y, x, false)
+}
+
 // Each direction gets its own query slots. An unavailable endpoint or
 // exhausted key table in one direction cannot affect the other one.
 fn before(mut proof: Proof, st: &State, lhs: &Region, rhs: &Region) -> bool {
     let (a, b) = (lhs.hi, rhs.lo);
-    if (!a.variable && !b.variable) || (lhs.point && a == b)
-        || [a, b].iter().any(|k| k.val == u64::MAX || (k.variable && st.is_addressed(k.val))) { return false; }
+    if (lhs.point && a == b) || !available(st, a, b) { return false; }
     let upper = if a == b { Bound { val: lhs.root, variable: true } } else { b };
     let (Some(x), Some(y)) = (proof.slot(a), proof.slot(upper)) else { return false };
     if proof.facts.contradiction() { return false; }
@@ -155,7 +166,8 @@ fn before(mut proof: Proof, st: &State, lhs: &Region, rhs: &Region) -> bool {
 pub(super) fn prove(c: &Checked, cfg: &Scfg, st: &State, a: &Region, b: &Region) -> bool {
     if st.current_op == 0 { return false; }
     let root = a.root;
-    let disjoint = |p| before(p, st, a, b) || (!(a.point && b.point) && before(p, st, b, a));
+    let disjoint = |p| before(p, st, a, b)
+        || (!(a.point && b.point) && (before(p, st, b, a) || empty(p, st, a) || empty(p, st, b)));
     let end = st.current_op as usize - 1;
     let Some(call) = cfg.ops.get(end) else { return false };
     let mut block = call.block;

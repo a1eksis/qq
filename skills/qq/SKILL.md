@@ -14,7 +14,7 @@ Check `qq --version` and use the project SDK. Start at the requested file or `qq
 - Indent one space after `:` or use braces. Write `v=if ok: a else: b` for a value, `if ok { ... }` for a branch and `if true { ... }` for a scope. Unwrap with `x=opt else return 0`. Write `Pt{1,2}` for a record literal or `p Pt=.{1,2}` when the type is known. `while i<n:` and `for x in xs:` loop. For owned closures, write `move || { ... }` or indent after `move ||:`.
 - Chain branches with `elif`. Use `pub import parse: decode` to re-export a public name. At statement start, `use name = value` declares an ownership binding.
 - Local types follow the name as in `mask byte[4] = [...]`. Constants use `const X:uint = 1`. Declare a zeroed fixed array as `rbuf byte[16384]`. Array literals list elements explicitly.
-- Use `opt ?? fallback` for a value on `none`, or `opt ?? return v`, `opt ?? fail tag`, `opt ?? break` or `opt ?? continue` to exit. Use braces for nested blocks inside `{ ... }`, including in `!tag: { ... }` handlers.
+- Use `opt ?? fallback` for a value on `none`, or `opt ?? return v`, `opt ?? fail tag`, `opt ?? break` or `opt ?? continue` to exit. In braced bodies, including closures and `!tag: { ... }`, nest blocks as `if ok { ... }` or `while ok { ... }`.
 - Define an enum with `enum E: a b(uint)` and handle it with `match`. Alternatives in `a|b` need identical bindings. `?T` holds a value or `none`. Test absence with `opt==none` without moving the payload. Unwrap with `if x=opt:`, `opt ?? fallback` or `opt?`.
 - Declare errors with `type E=a|b` and return `R!E`. Use `fail tag`, `?` to propagate, or `!_: ...` to handle any tag. E112 marks an unhandled fallible call. `qq check` accepts typed payloads such as `read() uint!bad(uint): fail bad(3)` handled by `read() !bad(n): n`. Use bare tags for build, run and test.
 - An f-string such as `f"{x:08x}"` creates a `Buf` and needs `uses alloc` where effects are declared. A returned slice borrows from its input root. Use `qq ownership NAME --json FILE` and inspect `return_from`.
@@ -22,7 +22,7 @@ Check `qq --version` and use the project SDK. Start at the requested file or `qq
 ## Ownership and effects
 
 - `s str=buf` borrows a `Buf`. `s=buf` moves it. Finish using a view before changing its owner. A method can borrow the whole record until its last view use.
-- For E123 through a `*T` parameter, close or drop the old value before replacing it, or mutate in place. Use `Buf.take()` or `Vec.take()` to transfer storage. Through a pointer, clear before reusing with `.clear()` and `.push()`. Read vectors with `.as_const_slice()`.
+- For E123 through a `*T` parameter, close or drop the old value before replacing it, or mutate in place. Use `Buf.take()` or `Vec.take()` to transfer storage. To return owning fields from local records, write `return (row.name.take(), row.items.take())`. Through a pointer, clear before reusing with `.clear()` and `.push()`. Read vectors with `.as_const_slice()`.
 - E130 and E132 describe borrow conflicts. Run `qq ownership NAME --full --json FILE` for their binding details.
 - Public callers declare effects such as `uses io alloc`. Raw pointer arithmetic and loads need `mem` or `trust`. `trust` masks only `mem`.
 - Values crossing threads must be `Send`. Values in `par.shared` also need `Sync` (E134). Share a `Chan<T>` with `par.shared(sync.chan<T>(cap))`. Clone the handle per worker and use `.as_ref()` for channel operations. Use `par.shared_lock(v)` for `with_mut` or a named `.lock()` guard. Finish using `.as_mut()` before calling `.close()` on the guard.

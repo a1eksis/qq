@@ -180,28 +180,39 @@ _median<T,K>(s const []T,i,j,k uint,key Fn(const *T) K,cmp Fn(K,K) int) uint:
  elif (_cmp<T,K>(s,i,k,key,cmp)<0)==lt: k
  else: i
 
-_masks<T,K>(section const []T,l,r,ln,rn uint,key Fn(const *T) K,cmp Fn(K,K) int) (uint,uint):
+_block_masks<T>(pivot const *T,lt,rt const []T,cmp Fn(const *T,const *T) int) (uint,uint):
  left=0; right=0
- pk=if K.kind=="ptr": &section[0] else: key(&section[0])
- pivot=if K.is_float: float_key(pk) else: 0
- ordered=if K.is_float: pk==pk&&pk!=0 else: false
- lt=section[l..l+ln]
- for k..lt.len:
-  bad=false
-  if K.is_float:
-   x=key(&lt[k])
-   bad=if ordered&&x==x: x>=pk else: float_key(x)>=pivot
-  else: bad=if K.kind=="ptr": cmp(&lt[k],pk)>=0 elif K.is_int: key(&lt[k])>=pk else: cmp_str(key(&lt[k]),pk)>=0
-  left|=(bad as uint)<<k
- rt=section[r-rn..r]
- for k..rt.len:
-  bad=false
-  if K.is_float:
-   x=key(&rt[rt.len-1-k])
-   bad=if ordered&&x==x: x<=pk else: float_key(x)<=pivot
-  else: bad=if K.kind=="ptr": cmp(&rt[rt.len-1-k],pk)<=0 elif K.is_int: key(&rt[rt.len-1-k])<=pk else: cmp_str(key(&rt[rt.len-1-k]),pk)<=0
-  right|=(bad as uint)<<k
+ for k..lt.len: left|=((cmp(&lt[k],pivot)>=0) as uint)<<k
+ n=rt.len
+ while n!=0:
+  n--
+  right|=((cmp(&rt[n],pivot)<=0) as uint)<<(rt.len-1-n)
  (left,right)
+
+_masks<T,K>(section const []T,l,r,ln,rn uint,key Fn(const *T) K,cmp Fn(K,K) int) (uint,uint):
+ if K.kind=="ptr": _block_masks<T>(&section[0],section[l..l+ln],section[r-rn..r],cmp)
+ else:
+  left=0; right=0
+  pk=key(&section[0])
+  pivot=if K.is_float: float_key(pk) else: 0
+  ordered=if K.is_float: pk==pk&&pk!=0 else: false
+  lt=section[l..l+ln]
+  for k..lt.len:
+   bad=false
+   if K.is_float:
+    x=key(&lt[k])
+    bad=if ordered&&x==x: x>=pk else: float_key(x)>=pivot
+   else: bad=if K.is_int: key(&lt[k])>=pk else: cmp_str(key(&lt[k]),pk)>=0
+   left|=(bad as uint)<<k
+  rt=section[r-rn..r]
+  for k..rt.len:
+   bad=false
+   if K.is_float:
+    x=key(&rt[rt.len-1-k])
+    bad=if ordered&&x==x: x<=pk else: float_key(x)<=pivot
+   else: bad=if K.is_int: key(&rt[rt.len-1-k])<=pk else: cmp_str(key(&rt[rt.len-1-k]),pk)<=0
+   right|=(bad as uint)<<k
+  (left,right)
 
 _insertion_index<T,K>(s const []T,i uint,key Fn(const *T) K,cmp Fn(K,K) int) uint:
  pk=if K.kind=="ptr": 0 else: key(&s[i])

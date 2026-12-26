@@ -90,6 +90,30 @@ _find(m const *Mir,op uint) uint:
  assert(false)
  0
 
+test "an inclusive comparison inherits only a strict bound for its own view":
+ use m=_lower("f(s str,j,i uint) uint:\n if j>=s.len || i>j: return 0\n s[i] as uint\n")
+ use o=_opt(&m)
+ id=_find(&o,INDEX)
+ assert(o.code[id].proof==GUARD)
+ _check_pair(&m,&o,[_expect([0,2,2],99),_expect([0,3,3],0),_expect([1,1,0],120),_expect([2,0,0],0)])
+ cmp=_find(&o,ast.BO_GE)
+ o.code[cmp].op=ast.BO_GT
+ assert(mir_replay.verify(&o)==none)
+ use other=_lower("f(s,t str,j,i uint) uint:\n if j<s.len && i<=j: return t[i] as uint\n 0\n")
+ use guarded=_opt(&other)
+ assert(guarded.code[_find(&guarded,INDEX)].proof==CHECKED)
+ _check_pair(&other,&guarded,[_expect([0,3,2,1],0,BOUNDS),_expect([0,1,2,1],121)])
+
+test "strict bound witnesses preserve remainder traps and are revoked on back edges":
+ use m=_lower("f(s str,x,i uint) uint:\n j=x%s.len\n if j<i: return 0\n s[i] as uint\n")
+ use o=_opt(&m)
+ assert(o.code[_find(&o,INDEX)].proof==GUARD)
+ _check_pair(&m,&o,[_expect([0,5,2],99),_expect([0,6,1],0),_expect([2,5,0],0,DIV_ZERO)])
+ use loop=_lower("f(s str,j,i uint) uint:\n if j>=s.len: return 0\n a=0\n for k..2:\n  if i<=j: a+=s[i] as uint\n  j=s.len\n a\n")
+ use revoked=_opt(&loop)
+ assert(revoked.code[_find(&revoked,INDEX)].proof==CHECKED)
+ _check_pair(&loop,&revoked,[_expect([0,1,3],0,BOUNDS),_expect([0,1,1],196),_expect([2,0,0],0)])
+
 test "guard witnesses bind both operands and the actual branch direction":
  for src in [_SUM,_GCD,_IF]:
   use m=_lower(src)

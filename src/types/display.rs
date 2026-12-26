@@ -4,11 +4,29 @@ impl TypeArena {
     pub fn display(&self, id: TyId) -> String { self.display_with(id, &|_| None) }
 
     pub(crate) fn display_with(&self, id: TyId, label: &impl Fn(StructId) -> Option<String>) -> String {
-        let display = |ty| self.display_with(ty, label);
+        self.display_named(id, label, &|_| None)
+    }
+
+    pub(crate) fn display_qualified<'a>(&self, id: TyId, module: &impl Fn(usize) -> Option<&'a str>) -> String {
+        self.display_named(id, &|_| None, module)
+    }
+
+    fn display_named<'a>(&self, id: TyId, label: &impl Fn(StructId) -> Option<String>, module: &impl Fn(usize) -> Option<&'a str>) -> String {
+        let display = |ty| self.display_named(ty, label, module);
         let list = |ids: &[TyId]| ids.iter().map(|&t| display(t)).collect::<Vec<_>>().join(", ");
-        let nominal = |name: &str, origin: &Option<(usize, String, Vec<TyId>)>| match origin {
-            Some((_, n, args)) => format!("{n}<{}>", list(args)),
+        let name_of = |mi, name: &str| match module(mi) {
+            Some(prefix) => format!("{prefix}.{name}"),
             None => name.to_owned(),
+        };
+        let nominal = |mi, name: &str, origin: &Option<(usize, String, Vec<TyId>)>| match origin {
+            Some((mi, n, args)) => {
+                let args = list(args);
+                match module(*mi) {
+                    Some(prefix) => format!("{prefix}.{n}<{args}>"),
+                    None => format!("{n}<{args}>"),
+                }
+            }
+            None => name_of(mi, name),
         };
         match self.get(id) {
             Ty::Error => "<err>".into(),
@@ -42,13 +60,16 @@ impl TypeArena {
                 if let Some(text) = label(*sid) { return text; }
                 if s.name.starts_with("__tup$") {
                     format!("({})", s.fields.iter().map(|f| display(f.ty)).collect::<Vec<_>>().join(", "))
-                } else { nominal(&s.name, &s.generic_origin) }
+                } else { nominal(s.module, &s.name, &s.generic_origin) }
             }
             Ty::Enum(eid) => {
                 let e = &self.enums[eid.0 as usize];
-                nominal(&e.name, &e.generic_origin)
+                nominal(e.module, &e.name, &e.generic_origin)
             }
-            Ty::Iface(iid) => self.ifaces[iid.0 as usize].name.clone(),
+            Ty::Iface(iid) => {
+                let i = &self.ifaces[iid.0 as usize];
+                name_of(i.module, &i.name)
+            }
             Ty::FnPtr { params, ret } | Ty::Closure { params, ret, .. } => {
                 let (head, eff) = match self.get(id) {
                     Ty::Closure { effects, .. } => ("Fn", *effects),

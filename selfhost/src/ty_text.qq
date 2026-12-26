@@ -2,18 +2,19 @@
 import tys.*
 import erased: signature
 
-_spelling(ctx *ast.Ctx, mi uint, name str, labels ?*map.StrMap) str:
+_spelling(ctx *ast.Ctx, mi uint, name str, labels ?*map.StrMap, qualified bool) str:
+ if qualified && mi<ctx.mods.len: return pool.join3(&ctx.sp,ctx.mods[mi].name,".",name)
  if index = labels:
   if (index.get(name) ?? 0) != 0: return pool.join3(&ctx.sp, ctx.mods[mi].name, ".", name)
  name
 
-_inst_name(sm *Sema, name str, start,n uint, labels ?*map.StrMap, closure ?*bool) str:
+_inst_name(sm *Sema, name str, start,n uint, labels ?*map.StrMap, closure ?*bool, qualified bool) str:
  sb = str.buf_new()
  sb.push(name)
  sb.push_byte('<')
  for i..n:
   if i > 0: sb.push(", ")
-  sb.push(format(sm, sm.tids[start+i], labels, closure))
+  sb.push(format(sm, sm.tids[start+i], labels, closure, qualified))
  sb.push_byte('>')
  sm.ctx.sp.take(&sb)
 
@@ -31,7 +32,7 @@ _prefix(t Ty) str:
  if t.flag: "const *" else: "*"
 
 // Only checked result labels expand owned closures. Ordinary type names keep their identity.
-pkg format(use sm *Sema, id uint, labels ?*map.StrMap, closure ?*bool) str uses alloc mem:
+pkg format(use sm *Sema, id uint, labels ?*map.StrMap, closure ?*bool, qualified bool=false) str uses alloc mem:
  if id <= T_BYTES: return _scalar_text(id)
  t = tys[id]
  match t.kind:
@@ -47,54 +48,54 @@ pkg format(use sm *Sema, id uint, labels ?*map.StrMap, closure ?*bool) str uses 
    if tys[cur].kind == K_ARRAY:
     a = tys[cur]
     pre = sm.prefix_array(cur)
-    elem = format(sm, a.a, labels, closure)
+    elem = format(sm, a.a, labels, closure, qualified)
     if !pre: sb.push(elem)
     sb.push_byte('[')
     sb.push_u64(a.b)
     sb.push_byte(']')
     if pre: sb.push(elem)
-   else: sb.push(format(sm, cur, labels, closure))
+   else: sb.push(format(sm, cur, labels, closure, qualified))
    ctx.sp.take(&sb)
   K_STRUCT:
    si = structs[t.a]
    if sm.erased.types.len > 0:
     sig = signature(sm, id)
     if sig != ast.NO:
-     text = format(sm, sig, labels, closure)
+     text = format(sm, sig, labels, closure, qualified)
      return pool.join2(&ctx.sp, "Owned", text)
    if found = closure:
     if si.invoke_plus_one != 0:
      *found = true
      return owned.fmt_invoke(sm, si.invoke_plus_one-1)
    if si.is_mono:
-    name = _spelling(ctx, si.orig_mod, si.orig_name, labels)
-    return _inst_name(sm, name, si.orig_s, si.orig_n, labels, closure)
-   if !str.starts_with(si.name, "__tup$"): return _spelling(ctx, si.module, si.name, labels)
+    name = _spelling(ctx, si.orig_mod, si.orig_name, labels, qualified)
+    return _inst_name(sm, name, si.orig_s, si.orig_n, labels, closure, qualified)
+   if !str.starts_with(si.name, "__tup$"): return _spelling(ctx, si.module, si.name, labels, qualified)
    sb = str.buf_new()
    sb.push_byte('(')
    for i..si.f_n:
     if i > 0: sb.push(", ")
-    sb.push(format(sm, sfields[si.f_s+i].ty, labels, closure))
+    sb.push(format(sm, sfields[si.f_s+i].ty, labels, closure, qualified))
    sb.push_byte(')')
    ctx.sp.take(&sb)
   K_ENUM:
    en = enums[t.a]
    if en.is_mono:
-    name = _spelling(ctx, en.orig_mod, en.orig_name, labels)
-    return _inst_name(sm, name, en.orig_s, en.orig_n, labels, closure)
-   _spelling(ctx, en.module, en.name, labels)
-  K_IFACE: _spelling(ctx, ifaces[t.a].module, ifaces[t.a].name, labels)
+    name = _spelling(ctx, en.orig_mod, en.orig_name, labels, qualified)
+    return _inst_name(sm, name, en.orig_s, en.orig_n, labels, closure, qualified)
+   _spelling(ctx, en.module, en.name, labels, qualified)
+  K_IFACE: _spelling(ctx, ifaces[t.a].module, ifaces[t.a].name, labels, qualified)
   K_FNPTR | K_CLOSURE:
    sb = str.buf_new()
    sb.push(if t.kind == K_CLOSURE: "Fn(" else: "fn(")
    for i..t.b:
     if i > 0: sb.push(", ")
-    sb.push(format(sm, tids[t.a+i], labels, closure))
+    sb.push(format(sm, tids[t.a+i], labels, closure, qualified))
    sb.push_byte(')')
    rt = if t.kind == K_CLOSURE: clos_ret(t) else: t.c
    if rt != T_VOID:
     sb.push_byte(' ')
-    sb.push(format(sm, rt, labels, closure))
+    sb.push(format(sm, rt, labels, closure, qualified))
    if t.kind == K_CLOSURE && clos_eff(t) != 0:
     sb.push(" uses ")
     sb.push(safety_util.fmt_eff(&ctx.sp, clos_eff(t)))

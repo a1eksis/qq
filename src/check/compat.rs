@@ -153,7 +153,12 @@ impl Checker<'_> {
     }
 
     pub(super) fn type_mismatch(&self, eid: Option<ExprId>, from: TyId, to: TyId, arg: Option<(&str, usize)>) -> String {
-        let (want, got) = (self.diagnostic_type(to), self.diagnostic_type(from));
+        let (mut want, mut got) = (self.diagnostic_type(to), self.diagnostic_type(from));
+        if from != to && want == got && want != "owned closure" {
+            let module = |mi: usize| self.modules.get(mi).map(|m| m.name.as_str());
+            let (a, b) = (self.types.display_qualified(to, &module), self.types.display_qualified(from, &module));
+            if a != b { (want, got) = (a, b); }
+        }
         let mut msg = match arg {
             Some((name, i)) => format!("argument {} of '{name}' expects '{want}', got '{got}'", i + 1),
             None => format!("type mismatch: expected '{want}', got '{got}'"),

@@ -419,9 +419,8 @@ main() uint:
       assert.match(capturedCallback.text, /_apply_twice\(task, 2\)/)
       assert.doesNotMatch(capturedCallback.text, /qq \| /)
     }
-    const unpack = project('take<F>(f F,n uint) uint: f(n)\nmain() uint:\n a=0\n b=0\n take(move |x uint| { a,b=(x,x+1); a+b },0)\n a+b')
-    if (style === 1) assert.match(unpack, /nonlocal a, b\n/)
     }
+    require('./reading/tuple-local.test')(read, preview, style)
     const byte = expr => project(`byte(n) uint: n+1\nf() uint: ${expr} as uint`)
     assert.notEqual(byte('byte(32)'), byte("' '"))
     const field = expr => project(`struct Cell: value *uint\nf(p *Cell): _=${expr}`)

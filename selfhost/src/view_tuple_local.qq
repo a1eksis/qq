@@ -1,0 +1,91 @@
+/// Tuple inputs see captured names. The callback body after the unpack sees locals.
+import ast.*
+import view_expr.*
+
+pkg struct Scope: body,first,end,underscores uint
+
+_prefix(use v *View,n uint) uses alloc:
+ out.push("local")
+ for _..n: out.push_byte('_')
+
+pkg alias(use v *View,name str) uses alloc:
+ for i in tuple_scope.first..tuple_scope.end:
+  if names[i].name==name: _prefix(v,tuple_scope.underscores)
+
+struct _Reads: ctx const *Ctx,names Vec<str>
+
+_Reads.expr(id uint) bool uses alloc:
+ if id==NO: return true
+ e=ctx.exprs[id]
+ if e.kind in EK_IF,EK_MATCH,EK_LAMBDA,EK_CATCH,EK_TRY,EK_TRUST: return false
+ if e.kind==EK_IDENT: names.push(e.s)
+ view_lit.operands(self,e)
+
+// Keep generated spellings distinct from every source identifier, even later ones.
+_underscores(src str) uint:
+ n=1;rest=src
+ while pos=str.find(rest,"local_"):
+  rest=rest[pos+6..];i=0
+  while i<rest.len&&rest[i]=='_': i++
+  n max=i+2
+ n
+
+_local(use v *View,name str) bool:
+ for i in callback_base..names.len: if names[i].name==name: return true
+ false
+
+_target(use v *View,aliases const []str,prefix uint,name str) uses alloc:
+ if has_name(aliases,name): _prefix(v,prefix)
+ v.put(name)
+
+// Python treats a binding as local throughout its function. JavaScript forbids
+// reading a const before its initializer finishes. Rename only overlapping inputs.
+pkg render(use v *View,start,count,i uint,st Stmt) bool uses alloc:
+ with tree
+ needs_scope=false;mixed=false
+ for k..st.b:
+  name=strs[st.a+k]
+  if name=="_"||!v.known(name): continue
+  if !st.flag&&_local(v,name):
+   mixed=true
+   if lang==PY&&has_name(py_captures.as_slice(),name): needs_scope=true
+  else: needs_scope=true
+ if !needs_scope: return false
+ if start!=tuple_scope.body||i>0||count>2 {raw=true;return true}
+ reads=_Reads{ctx=tree}
+ if count==2:
+  tail=stmts[ids[start+1]]
+  if !(tail.kind in SK_EXPR,SK_RETURN)||!reads.expr(tail.a) {raw=true;return true}
+  reads.names.truncate(0)
+ if !reads.expr(st.c) {raw=true;return true}
+ aliases=Vec<str>{}
+ for k..st.b:
+  name=strs[st.a+k]
+  if name=="_": continue
+  if name=="self"||has_name(strs[st.a..st.a+k],name) {raw=true;return true}
+  if !st.flag&&_local(v,name): continue
+  if st.flag&&_local(v,name)||has_name(reads.names.as_slice(),name): aliases.push(name)
+ prefix=if aliases.len>0: _underscores(src) else: 0
+ if lang==JS:
+  if mixed:
+   first=true
+   for k..st.b:
+    name=strs[st.a+k]
+    if name=="_"||_local(v,name): continue
+    v.put(if first: "let " else: ", ");first=false;_target(v,aliases.as_slice(),prefix,name)
+   v.line(seen);js_start=out.len
+  else: v.put("const ")
+  v.put("[")
+ for k..st.b:
+  if k>0: v.put(", ")
+  name=strs[st.a+k]
+  if lang!=JS||name!="_": _target(v,aliases.as_slice(),prefix,name)
+ if lang==JS: v.put("]")
+ v.put(" = ");v.expr(st.c)
+ for k..st.b:
+  name=strs[st.a+k]
+  if name!="_"&&!_local(v,name)&&!has_name(aliases.as_slice(),name): names.push(Binding{name=name ty=NO})
+ first=names.len
+ for name in aliases: names.push(Binding{name=name ty=NO})
+ tuple_scope=Scope{start first names.len prefix}
+ true

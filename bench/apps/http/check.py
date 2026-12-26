@@ -3,8 +3,9 @@
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from hashlib import sha256
-from http.client import HTTPConnection
+from http.client import HTTPConnection, parse_headers
 import json
+from socket import create_connection
 import threading
 
 HEADERS = {"Content-Type": "application/json"}
@@ -49,6 +50,32 @@ def send(conn, body, status=200, method="POST", path="/usage", split=False):
     return data
 
 
+def check_pipeline(port):
+    """Send several requests before reading replies and reuse the same socket."""
+    a, r = 2, 3
+    batch = ((usage(a, r, 5), 200, totals(a, r, 5, 5)),
+             (usage(a, r, 0), 400, b"{}"),
+             (usage(a, r, 17), 200, totals(a, r, 22, 22)))
+    followup = (usage(a, r, 1), 200, totals(a, r, 23, 23))
+
+    def request(body):
+        head = (f"POST /usage HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n"
+                f"Content-Type: application/json\r\nContent-Length: {len(body)}\r\n\r\n")
+        return head.encode("ascii") + body
+
+    with create_connection(("127.0.0.1", port), timeout=10) as conn, conn.makefile("rb") as reader:
+        for group in (batch, (followup,)):
+            conn.sendall(b"".join(request(body) for body, _, _ in group))
+            for _, status, expected in group:
+                line = reader.readline(1024)
+                require(line.split(maxsplit=2)[:2] == [b"HTTP/1.1", str(status).encode("ascii")], line)
+                headers = parse_headers(reader)
+                require(headers.get("Content-Type") == "application/json", headers.items())
+                require(headers.get("Content-Length") == str(len(expected)), headers.items())
+                actual = reader.read(len(expected))
+                require(actual == expected, (actual, expected))
+
+
 def contract(port):
     """Compare both counters byte for byte and check atomicity across clients."""
     digest = sha256()
@@ -72,6 +99,8 @@ def contract(port):
         check(totals(1, 64, 31, 1_000_014), first)
     finally:
         conn.close()
+
+    check_pipeline(port)
 
     # Each request gets one distinct total per counter. The two increments can interleave.
     barrier = threading.Barrier(8, timeout=10)

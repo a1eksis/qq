@@ -448,7 +448,7 @@ impl Parser<'_> {
                 Pattern::Variant { name, dot: false, binds: self.parse_pat_binds() }
             }
             _ => {
-                self.diags.error("E011", self.cur().span, "expected match pattern");
+                self.diags.error("E011", self.cur().span, if self.at(&TokKind::None) { "bind the optional with 'if value = optional:' and handle 'none' with 'else:'" } else { "expected match pattern" });
                 self.bump();
                 Pattern::Wild
             }

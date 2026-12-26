@@ -798,6 +798,32 @@ f() uses alloc:
 """, selfhost_strict=True,
     ),
     Case(
+        "none_pattern_diagnostic", "cap", "check", "err:E011",
+        """pick(x ?uint) uint:
+ match x:
+  some(v): return v
+  none: return 0
+ 0
+""",
+        selfhost_strict=True,
+        must_contain=(
+            ":4:3: error[E011]: bind the optional with 'if value = optional:' and handle 'none' with 'else:'",
+        ),
+        must_not_contain_re=r"(?s)(?:error\[E011\].*?){2}",
+    ),
+    Case(
+        "none_pattern_repairs", "cap", "run", "pass",
+        """from_optional(x ?uint) uint:
+ if value=x: return value
+ else: return 9
+enum Choice: some(uint), missing
+from_enum(x Choice) uint: match x { some(v): v, missing: 9 }
+main():
+ assert(from_optional(5)==5 && from_optional(none)==9)
+ assert(from_enum(Choice.some(5))==5 && from_enum(Choice.missing)==9)
+""", profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True,
+    ),
+    Case(
         "w122_deep_arena_replacement", "temporal", "check", "err:E130",
         """struct Pool: buf *byte
 Pool.take() []byte uses alloc: trust arena { buf[0..2] }

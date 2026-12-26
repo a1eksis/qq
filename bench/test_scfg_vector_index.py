@@ -68,6 +68,18 @@ f(s str) uses alloc:
     yield "branch_copy", prefix + ' v.push(if s.len>0 { x=v.as_slice()[0]; x } else { "a" })\n', "pass"
     # The legacy checker still reports E132 for the named copy. Its table read has finished.
     yield "copied", prefix + " x=v.as_slice()[0]\n v.push(x[..1])\n", "legacy_alias"
+    incoming = """import std/vec
+emit(s str,out *vec.Vec<str>) uses alloc:
+"""
+    yield "pointer_input", incoming + " out.push(s)\n" * 3, "pass"
+    yield "pointer_copy", incoming + " p=out\n for i..2: p.push(s)\n", "pass"
+    yield "pointer_watch", """import std/vec
+append(s str,a,b *vec.Vec<str>,flag bool) uint uses alloc:
+ watch=&s
+ p=if flag: a else: b
+ for i..2: p.push(s)
+ (*watch).len
+""", "pass"
     yield "retained", prefix + """ x=v.as_slice()
  v.push(v.as_slice()[0])
  _=x.len

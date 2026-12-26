@@ -109,6 +109,23 @@ try_make(ok bool) Leaf!bad: Leaf{gate(ok)?}
     ):
         yield Case(name, "cap", "check", expected, prefix + body + "\n")
 
+    # Propagation drops the owner on the failure edge. Only success produces a view.
+    yield Case("fallible_scanner", "temporal", "check", "pass", """struct Owner: data uint[2]
+Owner.close(): data=[0,0]
+struct Scanner: src const []uint, pos uint
+struct Token: text const []uint
+scanner(src const []uint) Scanner: Scanner{=src}
+Scanner.next() Token!done:
+ if pos>=src.len: fail done
+ pos++
+ Token{src[pos..]}
+check() uint!done:
+ use b=Owner{[1,2]}
+ sc=scanner(b.data[:])
+ t=sc.next()?
+ t.text.len
+""")
+
     prefix = """struct Raw: n uint
 Raw.close() uses mem: n+=1
 struct Box: x Raw

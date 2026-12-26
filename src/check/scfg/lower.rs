@@ -140,7 +140,7 @@ impl<'a> Walker<'a> {
                 self.expr_op(id, jump(yes, no).data(SC_NO, a, SC_NO).flag(matches!(e, Expr::Try(_))));
                 if matches!(e, Expr::Try(_)) {
                     self.failed_operand(no, id, a);
-                    self.expr_op(id, op(SC_EXIT).sub(SC_RETURN).data(SC_NO, a, SC_NO).targets(SC_NO, 0).flag(true));
+                    self.expr_op(id, op(SC_EXIT).sub(SC_RETURN).targets(SC_NO, 0).flag(true));
                 }
                 self.block = yes;
                 self.branch_value(Tail { take: false, ..out }, inner, a);

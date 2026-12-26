@@ -1,0 +1,38 @@
+import std/bytes: write_u32_be
+import std/net
+import std/str
+
+pkg const MAX_PAYLOAD = 0x00ff_ffff
+pkg const STREAM_ID_MASK = 0x7fff_ffff
+const _SMALL_PAYLOAD = 8
+
+pkg header(dst []byte, n uint, ty, flags byte, sid word):
+    write_u32_be(dst, 0, (n << 8) | (ty as uint))
+    dst[4] = flags
+    write_u32_be(dst, 5, (sid as uint) & STREAM_ID_MASK)
+
+_append(out *str.Buf, ty, flags byte, sid word, payload str) uses alloc:
+    hdr byte[9]
+    header(hdr[..], payload.len, ty, flags, sid)
+    out.push(hdr[..] as str)
+    if payload.len > 0: out.push(payload)
+
+pkg encode(out *str.Buf, ty, flags byte, sid word, payload str)!badh2 uses alloc:
+    n = payload.len
+    if n > MAX_PAYLOAD: fail badh2
+    out.reserve(9 + n)
+    _append(out, ty, flags, sid, payload)
+
+pkg write(c *net.TcpStream, ty, flags byte, sid word, payload str, deadline_ns uint)!net|badh2 uses alloc io net:
+    n = payload.len
+    if n <= _SMALL_PAYLOAD:
+        // SETTINGS acknowledgments, WINDOW_UPDATE and PING fit in this buffer.
+        wire byte[9 + _SMALL_PAYLOAD]
+        header(wire[..], n, ty, flags, sid)
+        for i..n: wire[9 + i] = payload[i]
+        _ = c.write_str_deadline(wire[..9 + n] as str, deadline_ns)?
+        return
+    if n > MAX_PAYLOAD: fail badh2
+    wire = str.buf_with_cap(9 + n)
+    _append(&wire, ty, flags, sid, payload)
+    _ = c.write_str_deadline(wire.as_str(), deadline_ns)?

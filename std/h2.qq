@@ -2,15 +2,15 @@
 /// ordered pseudo-headers and custom headers, Akamai H2 fingerprint, and `h2c` client.
 /// Zero `trust`, zero `uses mem`.
 import std/bytes: push_u16_be, push_u32_be, read_u32_be, write_u32_be
-import std/h2_hdr
+import std/_h2_frame; import std/h2_hdr
 import std/hpack; import std/net; import std/str; import std/vec
 const FT_DATA = 0; const FT_HEADERS = 1; const FT_PRIORITY = 2; const FT_RST = 3; const FT_SETTINGS = 4
 const FT_PUSH_PROMISE = 5; const FT_PING = 6; const FT_GOAWAY = 7; const FT_WINUPD = 8; const FT_CONT = 9
 const FL_END_STREAM = 1; const FL_ACK = 1; const FL_END_HEADERS = 4; const FL_PADDED = 8; const FL_PRIORITY = 0x20
 const SET_HDR_TBL = 1; const SET_PUSH = 2; const SET_MAX_STREAMS = 3; const SET_INIT_WIN = 4
 const SET_MAX_FRAME = 5; const SET_MAX_HDR_LIST = 6; const SET_NO_RFC7540 = 9
-const _MAX_FRAME_CAP = 0x00ff_ffff
-const _MAX_WIN = 0x7fff_ffff
+const _MAX_FRAME_CAP = _h2_frame.MAX_PAYLOAD
+const _MAX_WIN = _h2_frame.STREAM_ID_MASK
 const _MAX_CONT = 32
 const _DEFAULT_MAX_HDR_LIST = 65536
 /// 24-byte RFC 9113 HTTP/2 client connection preface.
@@ -101,15 +101,9 @@ _emit_headers(out *str.Buf,cfg *H2Config,r *H2Req) uses alloc:
 struct Frame: ftype, flags byte, sid word, payload str.Buf
 /// Releases the frame's payload buffer.
 Frame.close() uses alloc: payload.close()
-_frame_header(dst []byte,n uint,ty,fl byte,sid word):
- write_u32_be(dst,0,(n<<8)|(ty as uint)); dst[4]=fl; write_u32_be(dst,5,(sid as uint)&_MAX_WIN)
+_frame_header(dst []byte,n uint,ty,fl byte,sid word): _h2_frame.header(dst,n,ty,fl,sid)
 /// Appends a serialized 9-byte HTTP/2 frame header + payload to `out`.
-encode_frame(out *str.Buf,ftype,flags byte,sid word,payload str)!badh2 uses alloc:
- pl=payload.len
- if pl>_MAX_FRAME_CAP: fail badh2
- hdr byte[9]; _frame_header(hdr[..],pl,ftype,flags,sid)
- out.reserve(9+pl); out.push(hdr[..] as str)
- if pl>0: out.push(payload)
+encode_frame(out *str.Buf,ftype,flags byte,sid word,payload str)!badh2 uses alloc: _h2_frame.encode(out,ftype,flags,sid,payload)?
 /// Zero-copy parses one HTTP/2 frame from `buf`, returning `(ftype, flags, sid, payload, next_off)`.
 parse_frame(buf str,max_frame uint) ?(byte,byte,word,str,uint):
  if buf.len<9: return none
@@ -121,7 +115,7 @@ parse_frame(buf str,max_frame uint) ?(byte,byte,word,str,uint):
 /// Writes one frame or fails with `badh2` if the length exceeds 24 bits.
 write_frame(c *net.TcpStream,ftype,flags byte,sid word,payload str)!net|badh2 uses alloc io net: write_frame_deadline(c,ftype,flags,sid,payload,net.deadline_after(net.DEFAULT_IO_TIMEOUT_MS)?)?
 /// Writes one frame before an absolute monotonic deadline shared with the caller.
-write_frame_deadline(c *net.TcpStream,ftype,flags byte,sid word,payload str,deadline_ns uint)!net|badh2 uses alloc io net { if payload.len>_MAX_FRAME_CAP: fail badh2; fb=str.buf_with_cap(9+payload.len); encode_frame(&fb,ftype,flags,sid,payload)?; _=c.write_str_deadline(fb.as_str(),deadline_ns)? }
+write_frame_deadline(c *net.TcpStream,ftype,flags byte,sid word,payload str,deadline_ns uint)!net|badh2 uses alloc io net: _h2_frame.write(c,ftype,flags,sid,payload,deadline_ns)?
 /// Reads one frame, rejecting payloads over `max_frame` before allocation.
 read_frame(c *net.TcpStream,max_frame uint) Frame!net|eof|badh2 uses alloc io net: read_frame_deadline(c,max_frame,net.deadline_after(net.DEFAULT_IO_TIMEOUT_MS)?)?
 /// Reads the header and all payload chunks under one absolute monotonic deadline.

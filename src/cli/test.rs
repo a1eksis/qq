@@ -8,22 +8,27 @@ use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-fn collect_project_tests(dir: &Path, roots: &mut Vec<PathBuf>, depth: usize) -> Result<(), String> {
-    if depth > 64 { return Err(format!("source directory nesting exceeds 64 levels: {}", dir.display())); }
+const MAX_TEST_ROOTS: usize = 4096;
+const MAX_TEST_DEPTH: usize = 64;
+
+fn collect_tests(
+    dir: &Path, roots: &mut Vec<PathBuf>, entry_path: Option<&Path>, depth: usize, left: &mut usize,
+) -> Result<(), String> {
+    if depth > MAX_TEST_DEPTH { return Err(format!("source directory nesting exceeds {MAX_TEST_DEPTH} levels: {}", dir.display())); }
     let entries = match fs::read_dir(dir) {
         Ok(entries) => entries,
-        Err(e) if depth == 0 && e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) if depth == 0 && entry_path.is_some() && e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         Err(e) => return Err(format!("cannot read {}: {e}", dir.display())),
     };
     for entry in entries {
         let entry = entry.map_err(|e| format!("cannot read an entry in {}: {e}", dir.display()))?;
         let kind = entry.file_type().map_err(|e| format!("cannot inspect {}: {e}", entry.path().display()))?;
         if kind.is_dir() {
-            collect_project_tests(&entry.path(), roots, depth + 1)?;
+            collect_tests(&entry.path(), roots, entry_path, depth + 1, left)?;
         } else if kind.is_file() && entry.file_name().as_encoded_bytes().ends_with(b".qq") {
             let path = entry.path();
-            if path == roots[0] { continue; }
-            if roots.len() >= 4096 { return Err("project contains more than 4096 test roots".into()); }
+            if entry_path == Some(path.as_path()) { continue; }
+            *left = left.checked_sub(1).ok_or_else(|| format!("more than {MAX_TEST_ROOTS} test roots"))?;
             roots.push(path);
         }
     }
@@ -32,9 +37,47 @@ fn collect_project_tests(dir: &Path, roots: &mut Vec<PathBuf>, depth: usize) -> 
 
 fn project_tests() -> Result<Vec<PathBuf>, String> {
     let manifest = super::loader::entry_manifest()?;
-    let mut roots = vec![manifest.entry];
-    collect_project_tests(&manifest.src_dir, &mut roots, 0)?;
+    let mut roots = vec![manifest.entry.clone()];
+    collect_tests(&manifest.src_dir, &mut roots, Some(&manifest.entry), 0, &mut (MAX_TEST_ROOTS - 1))?;
     roots.sort();
+    Ok(roots)
+}
+
+fn test_directory(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|meta| meta.is_dir())
+}
+
+fn test_path_key(path: &Path) -> impl Iterator<Item = u8> + '_ {
+    path.as_os_str().as_encoded_bytes().iter().map(|&b| if cfg!(windows) && b == b'\\' { b'/' } else { b })
+}
+
+fn expand_test_paths(files: Vec<PathBuf>) -> Result<Vec<PathBuf>, String> {
+    let Some(first) = files.iter().position(|path| test_directory(path)) else { return Ok(files) };
+    let mut roots = Vec::with_capacity(files.len());
+    let mut left = MAX_TEST_ROOTS;
+    for (i, path) in files.into_iter().enumerate() {
+        if i == first || (i > first && test_directory(&path)) {
+            let normalized: PathBuf = path.components().collect();
+            for parent in normalized.ancestors() {
+                if !fs::symlink_metadata(parent).is_ok_and(|meta| meta.is_symlink()) { continue; }
+                #[cfg(target_os = "macos")]
+                if matches!(parent.to_str(), Some("/tmp" | "/var" | "/etc"))
+                    && let Some(name) = parent.file_name()
+                    && fs::read_link(parent).is_ok_and(|target| {
+                        target == Path::new("private").join(name) || target == Path::new("/private").join(name)
+                    })
+                {
+                    continue;
+                }
+                return Err(format!("cannot enumerate symlinked test directory: {}", path.display()));
+            }
+            let start = roots.len();
+            collect_tests(&path, &mut roots, None, 0, &mut left)?;
+            roots[start..].sort_by(|a, b| test_path_key(a).cmp(test_path_key(b)));
+        } else {
+            roots.push(path);
+        }
+    }
     Ok(roots)
 }
 
@@ -196,12 +239,11 @@ pub(super) fn cmd_test(args: &[String], stdout: &mut super::Output) -> i32 {
         return 2;
     }
     let mut report = if json { Report::Json { started: false } } else if jsonl { Report::Lines } else { Report::Text };
-    if files.is_empty() {
-        files = match project_tests() {
-            Ok(roots) => roots,
-            Err(e) => { eprintln!("qq test: {e}"); return 2; }
-        };
-    }
+    let roots = if files.is_empty() { project_tests() } else { expand_test_paths(files) };
+    let files = match roots {
+        Ok(roots) => roots,
+        Err(e) => { eprintln!("qq test: {e}"); return 2; }
+    };
 
     let interp_only = !diff && target == Some(backend::Target::Interp);
     let force_native = !diff && target.is_some() && !interp_only;

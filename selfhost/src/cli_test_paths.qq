@@ -1,0 +1,74 @@
+/// Expand explicit test directories without selecting a package or workspace.
+import pool.*; import source_path; import std/sort
+
+const MAX_PATHS=4096
+const MAX_DEPTH=64
+
+pkg first_directory(paths const *Vec<str>) ?uint uses io:
+ for i..paths.len:
+  if fs.is_dir(paths[i]): return i
+ none
+
+_windows_link(p str) bool uses io:
+ scan=p
+ while scan.len>0 && scan!=".":
+  if fs.path_kind(scan)==fs.PK_LINK: return true
+  up=source_path.parent(scan,true)
+  if up==scan: break
+  scan=up
+ false
+
+_dir_too_deep(relative str) bool:
+ depth=0
+ for byte in relative:
+  if byte=='/': depth++
+ depth>=MAX_DEPTH
+
+_append(sp *Pool,roots *Vec<str>,left *uint,drive str,entry const *fs.WalkEntry) str uses alloc:
+ if entry.kind==fs.PK_DIR:
+  return if _dir_too_deep(entry.relative()): "source directory nesting exceeds 64 levels" else: ""
+ if entry.kind!=fs.PK_FILE || !str.ends_with(entry.path(),".qq"): return ""
+ if *left==0: return "more than 4096 discovered test files"
+ *left-=1
+ if drive.len==0: roots.push(sp.dup(entry.path()))
+ else:
+  rel=entry.relative()
+  b=str.buf_with_cap(drive.len+rel.len); b.push(drive); b.push(rel)
+  roots.push(sp.take(&b))
+ ""
+
+_win_path(sp *Pool,p str) str uses alloc:
+ if !str.contains(p,"\\"): return p
+ b=str.replace_all(p,"\\","/")
+ sp.take(&b)
+
+// Keep a drive root absolute and a bare drive relative after the walker's join.
+_walk_root(sp *Pool,p str,win bool) (str,str) uses alloc:
+ if !win || !source_path.has_drive(p): return (p,"")
+ if p.len==2: return (join2(sp,p,"."),p)
+ for c in p[2..]: if c!='/': return (p,"")
+ (join2(sp,p[..3],"."),p[..3])
+
+_collect(sp *Pool,path str,roots *Vec<str>,left *uint,win bool) str uses io alloc:
+ p=if win: _win_path(sp,path) else: path
+ if win && _windows_link(p): return "cannot enumerate symlinked test directory"
+ root,drive=_walk_root(sp,p,win)
+ issue=""
+ fs.walk_each(root,MAX_DEPTH+1,|entry| {issue=_append(sp,roots,left,drive,&entry); issue.len==0}) !_:
+  return "cannot enumerate test directory"
+ issue
+
+pkg expand_paths(sp *Pool,paths const *Vec<str>,roots *Vec<str>,first uint) bool uses io alloc mem:
+ win=source_path.on_windows()
+ left=MAX_PATHS
+ for i..paths.len:
+  path=paths[i]
+  if i==first || (i>first && fs.is_dir(path)):
+   start=roots.len
+   issue=_collect(sp,path,roots,&left,win)
+   if issue.len>0:
+    io.eprint("qq test: "); io.eprint(issue); io.eprint(": "); io.eprintln(path)
+    return false
+   sort.sort_by(roots[start..],sort.cmp_str)
+  else: roots.push(path)
+ true

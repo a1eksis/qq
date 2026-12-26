@@ -358,9 +358,15 @@ _cmd_test(st,n uint,cmd str) int:
  if fl.trace && !diff_trace.trace_target_ok(fl.target) { io.eprint("qq test --trace: unsupported target "); io.eprintln(fl.target); return 2 }
  ws=test_roots.Workspace{}; matched=false
  if fl.workspace && fl.files.len>0 { io.eprintln("qq test --workspace: do not pass explicit files"); return 2 }
+ first_dir=cli_test_paths.first_directory(&fl.files)
+ use selected=vec.new<str>()
  if fl.files.len==0:
   roots_ok=if fl.workspace: test_roots.project_workspace(&paths,&fl.files,&ws,fl.affected) else: test_roots.project(&paths,&fl.files,fl.affected.len>0)
   if !roots_ok: return 2
+ elif i=first_dir:
+  if fl.affected.len>0 { io.eprintln("qq test --affected: specify one root file"); return 2 }
+  if !cli_test_paths.expand_paths(&paths,&fl.files,&selected,i): return 2
+ test_files=if first_dir!=none: &selected else: &fl.files
  wasm = _is_wasm(fl.target) || _is_web(fl.target)
  use_interp = fl.target == "interp"
  runner = if wasm || use_interp: "" else: source_path.linux_cross_runner(&paths,fl.target,_mac_host(),_win_host())
@@ -371,9 +377,9 @@ _cmd_test(st,n uint,cmd str) int:
  total = 0; failed = 0; skips=0; jcnt = 0
  use jb = str.buf_with_cap(if fl.as_json: 256 else: 0)
  use roots = map.str_new()
- check_paths=source_path.may_repeat(&fl.files)
- for fi..fl.files.len:
-  fpath = fl.files[fi]
+ check_paths=source_path.may_repeat(test_files)
+ for fi..test_files.len:
+  fpath = test_files[fi]
   if check_paths && fs.is_file(fpath) && source_path.duplicate(&paths,&roots,fpath): continue
   ctx = ast.ctx_new(); defer close_ctx_srcs(&ctx)
   one = vec.with_cap<str>(1); one.push(fpath)

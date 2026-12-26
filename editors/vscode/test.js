@@ -137,6 +137,7 @@ _return_catch(out *str.Buf,start uint) bool!read:
       assert.match(expressionCatchForms, /func _assign_catch[\s\S]*value := result\d+ > 0/)
       assert.match(expressionCatchForms, /func _return_catch[\s\S]*return result\d+ > 0, nil/)
     }
+    require('./reading/propagation.test')(read, style)
     const trustedTry = project(`_refill() uint!read: 1
 _read_open() bool!read:
  n=trust { _refill()? }

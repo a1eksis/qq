@@ -1,0 +1,144 @@
+/// Expand a Go error return only when the call's result count is known.
+import ast.*
+import view_expr.*
+import view_names
+import view_go
+import view_discard
+import view_unpack
+import view_place
+
+// Unqualified sibling modules can have the same names as standard modules.
+_module(use v *View,callee Expr) str:
+ with tree
+ if callee.kind==EK_IDENT: return view_names.std_module(v,"",callee.s,true)
+ if callee.kind==EK_FIELD:
+  base=exprs[callee.a]
+  if base.kind==EK_IDENT: return view_names.std_module(v,base.s,callee.s,true)
+ ""
+
+_opens(name str) bool: name in "open","open_rw","open_append","create","create_excl"
+
+_file(use v *View,callee Expr) bool:
+ with tree
+ if callee.kind!=EK_FIELD: return false
+ base=exprs[callee.a]
+ if base.kind!=EK_IDENT: return false
+ b=v.binding(base.s) else return false
+ ty=b.ty
+ if ty<tys.len&&tys[ty].kind==TE_PTR: ty=tys[ty].a
+ if ty<tys.len:
+  t=tys[ty]
+  return t.kind==TE_QUAL&&t.s2=="File"&&view_names.std_module(v,t.s,t.s2,true)=="fs"
+ if !b.has_initial: return false
+ e=exprs[b.initial]
+ if e.kind in EK_TRY,EK_CATCH: e=exprs[e.a]
+ if e.kind!=EK_CALL: return false
+ factory=exprs[e.a]
+ _opens(factory.s)&&_module(v,factory)=="fs"
+
+_standard(use v *View,callee Expr) uint:
+ if !(callee.kind in EK_FIELD,EK_IDENT): return NO
+ mod=_module(v,callee);name=callee.s
+ if mod=="fs":
+  if _opens(name)||name in "read_all","read_buf","read_limit","stat","size","temp_file_path","temp_dir_new","list_dir": return 1
+  if name=="temp_file_new": return 2
+  if name in "read_into","write_all","append_all","write_atomic","remove","mkdir_all","remove_all","rename": return 0
+ if mod=="par"&&name=="go"||mod=="sync"&&name=="pool_new": return 1
+ if _file(v,callee):
+  if name in "read","read_into","write","size","seek","pread","pwrite","stat","read_buf","read_limit": return 1
+  if name in "read_exact","write_all","truncate","sync","sync_data","pread_exact","pwrite_all","close_checked": return 0
+ NO
+
+// A question mark can also follow an infallible call. An optional can exit with none.
+const PLAIN=NO-1
+pkg count(use v *View,e Expr) uint:
+ with tree
+ if !go_fallible||optional_result||in_test||e.kind!=EK_TRY||exprs[e.a].kind!=EK_CALL||view_scope.implicit(v): return NO
+ call=exprs[e.a];callee=exprs[call.a]
+ di=view_names.declaration(v,call)
+ if di==NO: return _standard(v,callee)
+ f=&fndecls[di]
+ if f.ret<tys.len&&tys[f.ret].kind==TE_OPT: return NO
+ if !f.fallible:
+  // Errors can be inferred from the body even without a written error set.
+  if f.body_n==0: return PLAIN
+  if f.body_n!=1||f.ret==NO: return NO
+  st=stmts[ids[f.body_s]]
+  if st.kind in SK_EXPR,SK_RETURN&&st.a!=NO&&(exprs[st.a].kind==EK_IDENT||view_lit.constant(tree,st.a)): return PLAIN
+  return NO
+ if f.ret==NO&&!view_trust.known_void(tree,f.body_s,f.body_n): return NO
+ view_discard.results(v,di)
+
+pkg guard(use v *View,scoped bool=false) uses alloc:
+ if scoped: v.put("; ")
+ else {v.line(seen);v.put("if ")}
+ v.put(go_err);v.put(" != nil");v.begin();v.line(seen);view_go.failure(v,go_err);v.end_block()
+
+// A short declaration always introduces at least one fresh result.
+_bind(use v *View,id uint) uses alloc:
+ v.put(", ");v.put(go_err);v.put(" := ");v.expr(id)
+ if !v.known(go_err): names.push(Binding{name=go_err ty=NO})
+ guard(v)
+
+_drop(use v *View,id,n uint) uses alloc:
+ v.put("if ")
+ for _..n: v.put("_, ")
+ v.put(go_err);v.put(" := ");v.expr(id)
+ guard(v,true)
+
+pkg statement(use v *View,e Expr) bool uses alloc:
+ n=count(v,e)
+ if n==NO: return false
+ if n==PLAIN: v.expr(e.a) else: _drop(v,e.a,n)
+ true
+
+// Save the result before replacing a live value or introducing a shadow.
+_saved(use v *View,e Expr) uint uses alloc:
+ slot=names.len
+ names.push(Binding{name=view_names.generated(v,"result",e.line) ty=NO})
+ v.put(names[slot].name);_bind(v,e.a)
+ v.line(seen)
+ slot
+
+pkg assign(use v *View,lhs uint,e Expr,fresh bool,trusted bool=false) bool uses alloc:
+ with tree
+ if exprs[lhs].kind!=EK_IDENT: return false
+ n=count(v,e)
+ if n==NO: return false
+ drop=exprs[lhs].s=="_"
+ if !drop&&n!=1&&n!=PLAIN: return false
+ if trusted: v.put("/* trust */ ")
+ if n==PLAIN:
+  if drop: view_discard.render(v,e.a)
+  else {view_place.bind_to(v,lhs,fresh);v.expr(e.a)}
+ elif drop: _drop(v,e.a,n)
+ elif fresh {v.expr(lhs);_bind(v,e.a)}
+ else:
+  slot=_saved(v,e)
+  view_place.bind_to(v,lhs,false);v.put(names[slot].name)
+ true
+
+pkg typed(use v *View,st Stmt,e Expr) bool uses alloc:
+ // The initializer still sees the outer binding, including an implicit field.
+ if names.len==0||!go_fallible: return false
+ local=names[names.len-1];names.truncate(names.len-1)
+ defer names.push(local)
+ if count(v,e)!=1: return false
+ slot=_saved(v,e)
+ v.put("var ");v.typed(st.s,st.a);v.put(" = ");v.put(names[slot].name)
+ true
+
+pkg unpack(use v *View,st Stmt,e Expr) bool uses alloc:
+ with tree
+ if count(v,e)!=st.b: return false
+ fresh=false
+ for i..st.b:
+  name=strs[st.a+i]
+  if name=="_": continue
+  if v.known(name)||v.field(name)||has_name(globals.as_slice(),name): return false
+  for j..i: if strs[st.a+j]==name: return false
+  fresh=true
+ if !fresh {_drop(v,e.a,st.b);return true}
+ view_unpack.targets(v,st.a,st.b);_bind(v,e.a)
+ _=view_unpack.bind_targets(v,st.a,st.b)
+ true

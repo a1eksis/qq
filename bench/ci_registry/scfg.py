@@ -17,6 +17,7 @@ def suites(c):
         ("test_scfg_invocation_loans", c.pair),
         ("test_scfg_library_open_world", c.pair),
         ("test_scfg_move", c.pair),
+        ("test_scfg_nll_last_use", c.pair),
         ("test_scfg_open_world", c.pair),
         ("test_scfg_p1_13", [*c.pair, "--strict"]),
         ("test_scfg_projection_loans", c.pair),

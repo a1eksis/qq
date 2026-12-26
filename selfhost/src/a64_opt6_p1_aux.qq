@@ -8,6 +8,26 @@ import a64_opt12.*
 import a64_opt6_p1_mem.*
 import ast.*
 
+/// Fold adjacent ROR and logical instructions when the logical result replaces the rotated value.
+pkg fuse_rotate_logical(wp *word, tp *uint, i, tot, rot uint) uint:
+ j = i + 1
+ if j >= tot: return 0
+ if (rot & 0xffe00000) != 0x93c00000 && (rot & 0xffe08000) != 0x13800000: return 0
+ rd = rot & 31; rn = (rot >> 5) & 31
+ if rd >= 29 || rn != ((rot >> 16) & 31): return 0
+ trust:
+  // The target bits also mark fixup sites and their reserved second words.
+  if (tp[i >> 6] & (1 << (i & 63))) != 0 || (tp[j >> 6] & (1 << (j & 63))) != 0: return 0
+  op = wp[j] as uint
+  if (op & 0x9fe0fc00) != (0x0a000000 | (rot & 0x80000000)) || ((op >> 29) & 3) == 3 || (op & 31) != rd: return 0
+  l = (op >> 5) & 31; r = (op >> 16) & 31
+  if l == r || (l != rd && r != rd): return 0
+  other = if l == rd: r else: l
+  combined = (op & 0xe0000000) | 0x0ac00000 | (rn << 16) | (rot & 0xfc00) | (other << 5) | rd
+  wp[i] = combined as word
+  wp[j] = 0
+  return combined
+
 pkg p1_handle_fp_pair(
  st *P1St, wp *word, tp *uint, sb *byte, sc *P1Scratch, ax *P1Aux,
  w, i, tot uint, ret_x1 bool
@@ -208,3 +228,35 @@ pkg p1_maint_state(
     q = if ax.xl_n < 4: ax.xl_n else: 3
     ax.xl_w[q] = w & 0xffffffe0; ax.xl_r[q] = rt as byte
     if ax.xl_n < 4: ax.xl_n++
+
+test "A64 folds rotate and logical on either source at both widths":
+ for sf in [0,0x80000000]:
+  k = if sf == 0: 31 else: 63
+  rot = (if sf == 0: 0x13800000 else: 0x93c00000) | (6<<16) | (k<<10) | (6<<5) | 5
+  for opc in [0x0a000000,0x2a000000,0x4a000000]:
+   for order..2:
+    l = if order == 0: 5 else: 3
+    r = if order == 0: 3 else: 5
+    op = sf | opc | (r<<16) | (l<<5) | 5
+    code word[2]=[rot as word,op as word]
+    marks uint[1]
+    expected = sf | opc | 0xc00000 | (6<<16) | (k<<10) | (3<<5) | 5
+    assert(fuse_rotate_logical(code.ptr,marks.ptr,0,2,rot)==expected)
+    assert(code[0]==expected as word && code[1]==0)
+
+test "A64 preserves a rotation with an interior entry or a live result":
+ rot = 0x93c83508
+ eor = 0xca010108
+ // A conditional branch can reach the XOR without executing the rotate.
+ code word[4]=[0xb4000040,rot as word,eor as word,0xd65f03c0]
+ marks uint[1]
+ _=a64_for.peep_mark(code.ptr,marks.ptr,code.len)
+ assert(fuse_rotate_logical(code.ptr,marks.ptr,1,4,rot)==0)
+ assert(code[1]==rot as word && code[2]==eor as word)
+ marks[0]=2 // The rotate is a protected instruction slot.
+ assert(fuse_rotate_logical(code.ptr,marks.ptr,1,4,rot)==0)
+ marks[0]=0
+ for bad in [0xca010107,0xca080108,0x4a010108,0xea010108,0xca410108]:
+  code[2]=bad as word
+  assert(fuse_rotate_logical(code.ptr,marks.ptr,1,4,rot)==0)
+  assert(code[1]==rot as word && code[2]==bad as word)

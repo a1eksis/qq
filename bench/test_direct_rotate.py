@@ -5,6 +5,7 @@ import argparse
 import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import tempfile
 
@@ -58,6 +59,37 @@ main() uses io alloc:
 '''
 
 
+A64_LOGIC_SOURCE = r'''rotate_logic64(x, y, mask uint) uint:
+ x = (x >> 13) | (x << 51)
+ x ^= y
+ x = (x >> 41) | (x << 23)
+ x |= mask
+ x = (x >> 17) | (x << 47)
+ x &= y
+ x + mask
+
+rotate_logic32(x, y, mask word) word:
+ x = (x >> 7) | (x << 25)
+ x ^= y
+ x = (x >> 19) | (x << 13)
+ x |= mask
+ x = (x >> 29) | (x << 3)
+ x &= y
+ x
+
+rotate_live(x, y uint) uint:
+ x = (x >> 43) | (x << 21)
+ r = x ^ y
+ r + x
+
+main() int uses io alloc:
+ xs uint[8] = [0,1,0x80000000,0x80000001,0xffffffff,0x8000000000000001,0xffffffffffffffff,0x0123456789abcdef]
+ for i..xs.len:
+  x=xs[i]; y=xs[(i+3)&7]; m=xs[(i+5)&7]
+  puts(f"{rotate_logic64(x,y,m)}:{rotate_logic32(x as word,y as word,m as word)}:{rotate_live(x,y)}")
+ 0
+'''
+
 def rotate(x, shift, bits):
     return ((x >> shift) | (x << (bits - shift))) & ((1 << bits) - 1)
 
@@ -83,6 +115,35 @@ def output(command, env):
     result = subprocess.run(command, cwd=ROOT, env=env, capture_output=True, text=True, timeout=60)
     assert result.returncode == 0, (command, result.stdout, result.stderr)
     return result.stdout
+
+
+def check_aarch64_logic(qq, root, env):
+    target = "aarch64-linux"
+    runner = direct_runner(target, ROOT)
+    assert runner is not None, "requires AArch64 Linux or qemu-aarch64"
+    rows = []
+    for i, x in enumerate(SEEDS):
+        y, mask = SEEDS[(i + 3) & 7], SEEDS[(i + 5) & 7]
+        a = rotate(x, 13, 64) ^ y
+        b = rotate(a, 41, 64) | mask
+        a = ((rotate(b, 17, 64) & y) + mask) & MASK64
+        w = rotate(x & MASK32, 7, 32) ^ (y & MASK32)
+        w = rotate(w, 19, 32) | (mask & MASK32)
+        w = rotate(w, 29, 32) & (y & MASK32)
+        live = rotate(x, 43, 64)
+        rows.append(f"{a}:{w}:{((live ^ y) + live) & MASK64}")
+    expected = "\n".join(rows) + "\n"
+    source, binary = root / "rotate_logic.qq", root / "rotate_logic_a64"
+    source.write_text(A64_LOGIC_SOURCE, encoding="utf-8")
+    output([qq, "build", "--release", "--verify-output", "-t", target, "-o", str(binary), str(source)], env)
+    found = output([*runner, str(binary)], env)
+    assert found == expected, (found, expected)
+    tool = shutil.which("aarch64-linux-gnu-objdump") or _objdump_cmd()
+    asm = output([tool, "-d", str(binary)], env)
+    for op, shift in (("eor", 13), ("orr", 41), ("and", 17)):
+        assert re.search(rf"\b{op}\s+x\d+,\s*x\d+,\s*x\d+,\s*ror\s+#(?:{shift}|{shift:#x})\b", asm), (
+            f"AArch64 missing {op} with rotate #{shift}"
+        )
 
 
 def main():
@@ -117,7 +178,8 @@ def main():
             assert asm.count("i32.rotr") >= 2 and "i64.rotr" in asm, "missing WASM rotates"
         found = output([qq, "run", "--release", "-t", "wasm32", str(source)], env)
         assert found == expected, (found, expected)
-    print("PASS verified direct rotate and preserved signed, width, and effect cases")
+        check_aarch64_logic(qq, Path(temp), env)
+    print("PASS verified direct rotate, AArch64 rotated logical operands, and preserved signed, width, and effect cases")
 
 
 if __name__ == "__main__":

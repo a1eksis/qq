@@ -8,6 +8,7 @@ const _DEL=2
 const _WAIT=3
 const _PAIR=4
 const _SIGNAL=5
+const _CLOCK=6
 const _BATCH=64
 const _IN=1
 const _OUT=2
@@ -175,6 +176,20 @@ Queue._poll(ms int) uint!net uses net:
    if _results[i]!=0 { _ready[_count]=i; _count++ }
  _count
 
+// The clock operation writes seconds and nanoseconds on success.
+_clock_ns() uint!net uses io net:
+ t uint[2]
+ status=trust { sys_reactor(_CLOCK,-1,t.ptr,0,0) }
+ if status== -1: return clock_ns() // Older compiler runtime.
+ status==0 else net
+ t[0]*1_000_000_000+t[1]
+
+_remaining_ms(start uint,timeout int) int!net uses io net:
+ now=_clock_ns()?
+ now>=start else net
+ took=(now-start)/1_000_000
+ if took>=timeout as uint:0 else:timeout-(took as int)
+
 pkg Queue.wait(timeout int,batch bool) uint!net uses net io:
  for i.._count: _results[_ready[i]]=0
  _count=0; _interrupted=false
@@ -183,14 +198,13 @@ pkg Queue.wait(timeout int,batch bool) uint!net uses net io:
  if _fallback: return _poll(timeout)?
  buf uint[_BATCH*2]
  ms=timeout
- start=if ms>0: clock_ns() else: 0
+ start=if ms>0: _clock_ns()? else: 0
  while true:
   n=trust { sys_reactor(_WAIT,_handle-1,buf.ptr,_BATCH,ms) }
   if n== -2:
    if ms>0:
-    took=(clock_ns()-start)/1_000_000
-    if took>=timeout as uint: break
-    ms=timeout-(took as int)
+    ms=_remaining_ms(start,timeout)?
+    if ms==0: break
    continue
   if n<0||n as uint>_BATCH:
    for i.._count: _results[_ready[i]]=0
@@ -203,9 +217,7 @@ pkg Queue.wait(timeout int,batch bool) uint!net uses net io:
    elif status==0:
     for i.._count: _results[_ready[i]]=0
     _repair(); _count=0
-    if ms>0:
-     took=(clock_ns()-start)/1_000_000
-     ms=if took>=timeout as uint:0 else:timeout-(took as int)
+    if ms>0: ms=_remaining_ms(start,timeout)?
     return _poll(ms)?
   if batch||n as uint<_BATCH||!progress: break
   ms=0

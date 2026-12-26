@@ -108,16 +108,25 @@ _wait(a *Asm,imps *Vec<str>,done,reject uint) uint uses alloc:
  a.b((done as int)-(a.pos() as int))
  p
 
+_clock(a *Asm,imps *Vec<str>,done uint) uint uses alloc:
+ p=a.pos()
+ missing=a.reserve()
+ a.movz(0,8,0); a.mov_reg(1,2); call_imp(a,imps,"_clock_gettime") // CLOCK_UPTIME_RAW
+ a.sxtw(0,0); a.cbz(0,(done as int)-(a.pos() as int))
+ a.patch_cbz_here(missing,2); a.movn(0,1,0); a.b((done as int)-(a.pos() as int))
+ p
+
 pkg emit(a *Asm,imps *Vec<str>) uint uses alloc:
  done=_return(a); reject=a.pos()
  a.movn(0,0,0); a.b((done as int)-(a.pos() as int))
  open=_open(a,imps,done,reject); pair=_pair(a,imps,done,reject)
- wait=_wait(a,imps,done,reject)
+ wait=_wait(a,imps,done,reject); clock=_clock(a,imps,done)
  p=a.pos()
  a.stp_pre(FP,LR,SP,-16); a.mov_sp(FP,SP); a.sub_imm(SP,SP,80)
  a.stp_off(19,20,SP,48); a.stp_off(21,22,SP,64)
  a.cbz(0,(open as int)-(a.pos() as int)); a.cmp_imm(0,4)
  a.b_cc(CC_EQ,(pair as int)-(a.pos() as int))
+ a.cmp_imm(0,6); a.b_cc(CC_EQ,(clock as int)-(a.pos() as int))
  a.lsr_imm(9,1,31); a.cbnz(9,(reject as int)-(a.pos() as int))
  a.cmp_imm(0,3); a.b_cc(CC_HI,(reject as int)-(a.pos() as int))
  a.b_cc(CC_EQ,(wait as int)-(a.pos() as int))

@@ -4,6 +4,7 @@
 import argparse
 import platform
 from pathlib import Path
+import shutil
 import signal
 import subprocess
 import tempfile
@@ -72,6 +73,58 @@ def stage0_native_empty_wait(compiler, directory):
     print("PASS Stage 0 native Linux empty-poller timeout")
 
 
+def native_clock_retry(compiler, directory, targets):
+    machine = platform.machine()
+    target = f"{machine}-linux"
+    if platform.system() != "Linux" or target not in targets:
+        return
+    wait_syscall = "epoll_wait" if machine == "x86_64" else "epoll_pwait"
+    strace = shutil.which("strace")
+    if strace is None:
+        print("SKIP direct reactor clock faults without strace")
+        return
+    directory.mkdir()
+    command, = programs(compiler, directory, ("reactor_clock_retry_linux",), (target,))
+    interrupt = ["-e", f"inject={wait_syscall}:error=EINTR:when=1"]
+    for expected, faults in (
+        (b"timeout\n", []),
+        (b"timeout\n", interrupt),
+        (b"net\n", ["-e", "inject=clock_gettime:error=EPERM:when=1"]),
+        (b"net\n", interrupt + ["-e", "inject=clock_gettime:error=EINVAL:when=2"]),
+    ):
+        result = subprocess.run(
+            [strace, "-qq", "-e", f"trace=clock_gettime,{wait_syscall}", *faults, *command],
+            cwd=ROOT, capture_output=True, check=True, timeout=5,
+        )
+        if result.stdout != expected:
+            raise AssertionError((faults, expected, result.stdout, result.stderr))
+    print(f"PASS {target} reactor clock faults")
+
+
+def c11_clock_retry(compiler, directory):
+    if platform.system() != "Linux":
+        return
+    directory.mkdir()
+    source, binary = directory / "clock.c", directory / "clock"
+    subprocess.run(
+        [compiler, "build", "--release", "-t", "c11", "-o", source,
+         ROOT / "tests/qq/reactor_clock_retry_linux.qq"],
+        cwd=ROOT, check=True, timeout=30,
+    )
+    subprocess.run(
+        ["cc", "-std=c11", "-O2", source, ROOT / "bench/fixtures/reactor_clock_retry.c",
+         "-Wl,--wrap=clock_gettime,--wrap=epoll_wait", "-pthread", "-lm", "-o", binary],
+        cwd=ROOT, check=True, timeout=30,
+    )
+    for case in ("plain", "initial", "retry", "stale", "zero", "backwards", "expired"):
+        expected = b"timeout\n" if case in ("plain", "zero", "expired") else b"net\n"
+        result = subprocess.run([binary], env={"QQ_REACTOR_CASE": case}, capture_output=True,
+                                cwd=ROOT, check=True, timeout=5)
+        if (result.stdout, result.stderr) != (expected, b""):
+            raise AssertionError((case, expected, result.stdout, result.stderr))
+    print(f"PASS {compiler.name} C11 reactor clock faults")
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--qq", type=Path, required=True)
@@ -83,7 +136,10 @@ def main():
         cases = SIGNALS + (TIMER_HEAP,) + DESCRIPTORS
         for command in programs(args.qq.resolve(), Path(temp), cases, args.targets, a64_cpu="cortex-a53"):
             exercise(command, Path(command[-1]).name)
+        native_clock_retry(args.qq.resolve(), Path(temp) / "clock-retry", args.targets)
+        c11_clock_retry(args.qq.resolve(), Path(temp) / "clock-retry-selfhost")
         if args.stage0_native_qqc:
+            c11_clock_retry(args.stage0_native_qqc.resolve(), Path(temp) / "clock-retry-stage0")
             stage0_native_signal_and_timer(str(args.stage0_native_qqc.resolve()),
                                            Path(temp) / "stage0-native")
             stage0_native_empty_wait(str(args.stage0_native_qqc.resolve()),

@@ -3,7 +3,7 @@ import x64_asm.*
 import x64_rt_linux: sys, norm_sys, lea_glob, U64_MAX
 import linux_abi: O_CLOEXEC, O_NONBLOCK, SIG_STATE_INSTALL, SIG_STATE_READ_FD
 
-_EPOLL_WAIT = 232; _EPOLL_CTL = 233; _EVENTFD2 = 290; _EPOLL_CREATE1 = 291
+_CLOCK_GETTIME = 228; _EPOLL_WAIT = 232; _EPOLL_CTL = 233; _EVENTFD2 = 290; _EPOLL_CREATE1 = 291
 
 // epoll_event is packed on x86-64. Read the u64 key at byte 4 and
 // compact 12-byte records into 8-byte results from the front.
@@ -49,22 +49,21 @@ _del(a *Asm) uses alloc:
 // R8=target descriptor or signed timeout in milliseconds.
 pkg emit(a *Asm, signal_off uint) uint uses alloc:
  p = a.pos()
- a.cmp_i(RDI, 1); set_check = a.jcc_rel32(CC_E)
- a.cmp_i(RDI, 2); del_check = a.jcc_rel32(CC_E)
- a.cmp_i(RDI, 3); wait_check = a.jcc_rel32(CC_E)
- dispatch = a.jmp_rel32()
- a.patch_here(wait_check)
+ a.cmp_i(RDI, 3); skip_wait = a.jcc_rel32(CC_NE)
  a.mov_ri64(R9, 0x7fffffff); a.cmp(RSI, R9); bad_queue = a.jcc_rel32(CC_A)
- dispatch_wait = a.jmp_rel32()
- a.patch_here(set_check); a.patch_here(del_check)
+ _wait(a)
+ a.patch_here(skip_wait); a.cmp_i(RDI, 6); skip_clock = a.jcc_rel32(CC_NE)
+ a.mov_ri64(RDI, 1); a.mov_rr(RSI, RDX); sys(a, _CLOCK_GETTIME) // CLOCK_MONOTONIC
+ a.test_(RAX, RAX); clock_ok = a.jcc_rel32(CC_E)
+ a.mov_ri64(RAX, U64_MAX - 1); a.patch_here(clock_ok); a.ret_()
+ a.patch_here(skip_clock); a.cmp_i(RDI, 1); set_check = a.jcc_rel32(CC_E)
+ a.cmp_i(RDI, 2); skip_del = a.jcc_rel32(CC_NE)
+ a.patch_here(set_check)
  a.mov_ri64(R9, 0x7fffffff); a.cmp(RSI, R9); bad_queue_ctl = a.jcc_rel32(CC_A)
  a.cmp(R8, R9); bad_fd = a.jcc_rel32(CC_A)
- a.patch_here(dispatch); a.patch_here(dispatch_wait)
- a.cmp_i(RDI, 3); skip_wait = a.jcc_rel32(CC_NE)
- _wait(a)
- a.patch_here(skip_wait); a.cmp_i(RDI, 1); skip_set = a.jcc_rel32(CC_NE)
+ a.cmp_i(RDI, 1); skip_set = a.jcc_rel32(CC_NE)
  _set(a)
- a.patch_here(skip_set); a.cmp_i(RDI, 2); skip_del = a.jcc_rel32(CC_NE)
+ a.patch_here(skip_set)
  _del(a)
  a.patch_here(skip_del); a.test_(RDI, RDI); skip_new = a.jcc_rel32(CC_NE)
  a.mov_ri64(RDI, O_CLOEXEC); sys(a, _EPOLL_CREATE1); norm_sys(a, false); a.ret_()

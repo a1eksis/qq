@@ -35,26 +35,41 @@ Search.scan(path str,block bytes)!io uses io alloc:
  file=fs.open(path) !_: fail io
  tail.clear()
  hits=0
+ long_line=false;matched=false
  while true:
   n=file.read_into(block) !_: fail io
   if n==0: break
   data=block[..n] as str
   if str.index_of_byte(data,0)!=none: return
   start=0
-  if tail.len!=0:
+  if tail.len!=0||long_line:
    first=str.index_of_byte(data,'\n')??data.len
-   if first==data.len:
-    tail.push(data)
-    continue
-   tail.push(data[..first+1])
-   hits+=query.count(tail.as_str())
+   if long_line||(first==data.len&&tail.len>=block.len&&query.fixed):
+    // A fixed string can cross the next read only through this suffix.
+    if !matched:
+     tail.push(data[..first])
+     matched=str.find(tail.as_str(),query.needle.as_str())!=none
+    if first==data.len:
+     long_line=true
+     if matched: tail.clear()
+     elif tail.len>=query.needle.len: tail.drain_prefix(tail.len-query.needle.len+1)
+     continue
+    hits+=matched as uint
+    long_line=false;matched=false
+   else:
+    if first==data.len:
+     tail.push(data)
+     continue
+    tail.push(data[..first+1])
+    hits+=query.count(tail.as_str())
    tail.clear()
    start=first+1
   if last=str.last_index_of_byte(data[start..],'\n'):
    hits+=query.count(data[start..start+last+1])
    start+=last+1
   tail.push(data[start..])
- hits+=query.count(tail.as_str())
+ if long_line: hits+=matched as uint
+ else: hits+=query.count(tail.as_str())
  if hits!=0:
   output.push(path)
   output.push_byte(0)

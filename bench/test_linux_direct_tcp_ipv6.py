@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Exercise raw outbound TCP on the three Linux direct targets."""
+"""Exercise raw TCP and std/net IPv6 half-close on the three Linux direct targets."""
 
 import argparse
 from pathlib import Path
@@ -7,6 +7,7 @@ import platform
 import select
 import shutil
 import socket
+import subprocess
 import sys
 import tempfile
 
@@ -44,10 +45,51 @@ MIXED = """ if mode=="first": return tcp_connect(h,p,true)
 """ + TIMED
 
 
-def build(qq, target, flags, path, dial):
+HALF_CLOSE_CLIENT = """import std/net
+import std/str
+
+main() int uses io net:
+ p=str.parse_u64(arg(1)) !badint: return 41
+ use c=net.connect_timeout("::1",p,3000,false) !net: return 42
+ tail byte[5]=[0x7a,0x7a,0x7a,0x7a,0x7a]
+ got_eof=false
+ c.read_exact_timeout(tail[1..4],3000) !eof { got_eof=true } !_ { return 43 }
+ if !got_eof||!c.open||c.nonblock: return 44
+ if tail[0]!=0x7a||tail[1]!='C'||tail[2]!='D'||tail[3]!=0x7a||tail[4]!=0x7a: return 45
+ sent=c.write_str_timeout("A",3000) !net: return 46
+ if sent!=1: return 47
+ 0
+"""
+
+
+def build(qq, target, flags, path, program):
     source = path.with_suffix(".qq")
-    source.write_text(CLIENT.format(dial=dial), encoding="utf-8")
+    source.write_text(program, encoding="utf-8")
     run([qq, "build", "-t", target, *flags, "--verify-output", "-o", path, source])
+
+
+def exchange_half_close(command, listener, payload=b"CD"):
+    args = [*command, str(listener.getsockname()[1])]
+    listener.settimeout(5)
+    with subprocess.Popen(args, cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as child:
+        reply, extra, error = None, None, None
+        try:
+            try:
+                peer, _ = listener.accept()
+                with peer:
+                    peer.settimeout(5)
+                    peer.sendall(payload)
+                    peer.shutdown(socket.SHUT_WR)
+                    reply, extra = peer.recv(1), peer.recv(1)
+            except OSError as exc:
+                error = exc
+            out, err = child.communicate(timeout=5)
+            result = (reply, extra, child.returncode, out, err)
+            if error is not None or result != (b"A", b"", 0, b"", b""):
+                raise AssertionError((args, "IPv6 half-close", result, error))
+        finally:
+            if child.poll() is None:
+                child.kill()
 
 
 def check(target, prefix, qq, flags, directory, have_ipv6):
@@ -61,7 +103,7 @@ def check(target, prefix, qq, flags, directory, have_ipv6):
     )
     for form, dial, modes in variants:
         path = directory / f"{target}-{form}"
-        build(qq, target, flags, path, dial)
+        build(qq, target, flags, path, CLIENT.format(dial=dial))
         command = [*prefix, path]
         for family, host in families:
             for mode in modes:
@@ -93,6 +135,12 @@ def check(target, prefix, qq, flags, directory, have_ipv6):
                     assert (result.returncode, result.stdout, result.stderr) == (42, b"", b""), result
                     assert not select.select([listener], [], [], 0)[0], (target, address, mode)
     print(f"PASS {target} raw TCP loopback, refusal and literal controls", flush=True)
+    if have_ipv6:
+        path = directory / f"{target}-half-close"
+        build(qq, target, flags, path, HALF_CLOSE_CLIENT)
+        with bind_loopback(socket.AF_INET6, listen=True) as listener:
+            exchange_half_close([*prefix, path], listener)
+        print(f"PASS {target} std/net IPv6 half-close preserves the write side", flush=True)
 
 
 def main():

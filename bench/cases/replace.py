@@ -456,6 +456,30 @@ f(c bool) uses state:
 f(c bool) uses state:
  x=Leaf{1}; put(&x,c)
 """, "err:E123", must_contain=("only conditionally closed",)),
+    _check('conditional_helper_field_wording', """struct Handle: n uint
+Handle.close(): _=n
+struct Pair: a,b Handle
+maybe(q *Handle,c bool):
+ if c: q.close()
+probe(p Pair,c bool):
+ maybe(&p.a,c)
+ p.a=Handle{2}
+ p.a.close()
+""", "err:E123", min_count=2, must_contain=(
+        ":7:2: error[E123]: helper may leave an owning field only conditionally closed",
+        ":6:1: error[E123]: cannot implicitly close 'p' with a closed field",
+    ), must_not_contain_re=r"(?s)(?:error\[E123\].*?){3}"),
+    Case('conditional_helper_whole_control', 'temporal', 'run', 'pass', _TRACE + """finish(p *Leaf,c bool) uses state:
+ if !c: p.n+=1
+ p.close()
+probe(c bool) uses state:
+ v=Leaf{3}
+ finish(&v,c)
+main() uses state:
+ probe(true)
+ probe(false)
+ assert(trace==34 && count==2)
+""", profiles=(("nat-dev", ("-t", "native")),), selfhost_strict=True),
     _check('replacement_restore_early', _OWN + """make(ok bool) Leaf!bad { ok else bad; Leaf{2} }
 put(p *Leaf,c bool)!bad uses state:
  p.close()

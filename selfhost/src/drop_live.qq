@@ -230,7 +230,8 @@ note_match_ignores(sc *SCtx, st *State, src, arm_idx, ap_s, ap_n, fi, ln, col ui
 check_ambig_close(sc *SCtx, cid, target, fi, ln, col uint, st *State) uses alloc mem io:
  if !sc.dl.active: return
  sm = sc.sm; t = peel_casts(sm.ctx, target)
- if sm.ctx.exprs[t].kind == EK_ADDROF: t = peel_casts(sm.ctx, sm.ctx.exprs[t].a)
+ address = sm.ctx.exprs[t].kind == EK_ADDROF
+ if address: t = peel_casts(sm.ctx, sm.ctx.exprs[t].a)
  vp = safety_borrow.extract_var_path(sc, t)
  if vp.ok && vp.path.len == 0:
   v = vp.vid
@@ -239,7 +240,13 @@ check_ambig_close(sc *SCtx, cid, target, fi, ln, col uint, st *State) uses alloc
    for i..st.borrows.len { if st.borrows[i].src == v { o = st.borrows[i].own; if o < sc.dl.nloc && sc.dl.elig[o] != 0 && (st.flags[o] & FL_RD) == 0 && o < st.live.len && (st.live[o] & LV_LIVE) != 0 { nm = lname(sc, o); emit_e123(sc, cid, fi, ln, col, trust { pool.join3(&sm.ctx.sp, "helper may leave '", nm, "' only conditionally closed") }); return } } }
    return
  ow = safety_borrow.expr_owners(sc, target, st)
- for i..ow.b.len { o = ow.b[i]; if o < sc.dl.nloc && sc.dl.elig[o] != 0 && (st.flags[o] & FL_RD) == 0 && o < st.live.len && (st.live[o] & LV_LIVE) != 0 { nm = lname(sc, o); emit_e123(sc, cid, fi, ln, col, trust { pool.join3(&sm.ctx.sp, "helper may leave '", nm, "' only conditionally closed") }); break } }
+ for o in ow.b:
+  if o < sc.dl.nloc && sc.dl.elig[o] != 0 && (st.flags[o] & FL_RD) == 0 && o < st.live.len && (st.live[o] & LV_LIVE) != 0:
+   if address && vp.ok && !vp.dynamic && vp.vid == o && vp.path.len > 0 && drop_field.close_member(sc,o,vp.path) != NO:
+    emit_e123(sc, cid, fi, ln, col, drop_field.CONDITIONAL_FIELD)
+   else:
+    nm = lname(sc, o); emit_e123(sc, cid, fi, ln, col, trust { pool.join3(&sm.ctx.sp, "helper may leave '", nm, "' only conditionally closed") })
+   break
 
 run_imp_cleanup(sc *SCtx, it Cleanup, st *State) uses alloc mem io:
  v = it.bind_vid

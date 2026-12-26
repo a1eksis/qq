@@ -436,7 +436,7 @@ test \"basic\":
 #[test]
 fn human_diagnostics_escape_terminal_controls_and_keep_plain_text() {
     let mut sm = SourceMap::new();
-    let src = "before\x1b[2J\u{202e}after\n";
+    let src = "\x7f\u{0085}before\x1b[2J\u{202e}after\n";
     let primary = sm.add("main\x1b]0;forged\x07\u{202e}.qq", None, src.into());
     let related = sm.add("related\n\u{2066}.qq", None, "binding\n".into());
     let mut diags = DiagBag::default();
@@ -460,6 +460,12 @@ fn human_diagnostics_escape_terminal_controls_and_keep_plain_text() {
     for ch in ['\x1b', '\x07', '\x7f', '\u{0085}', '\u{009b}', '\u{061c}', '\u{200e}', '\u{200f}', '\u{202a}', '\u{202e}', '\u{2066}'] {
         assert!(!rendered.contains(ch), "unescaped terminal control {ch:?} in {rendered:?}");
     }
+
+    assert!(diags.render_json(&sm).contains("\"fix\":"));
+    diags.items[0].fix.as_mut().unwrap().old = "stale".into();
+    let stale = (diags.render_human(&sm), diags.render_json(&sm));
+    diags.items[0].fix = None;
+    assert_eq!(stale, (diags.render_human(&sm), diags.render_json(&sm)));
 
     // Decoded escape sequences in an import path must also be neutralized.
     let imp_src = "import \"missing\\x1b[2J\\x1b]0;owned\\x07\"\n";

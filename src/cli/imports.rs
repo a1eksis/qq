@@ -10,6 +10,7 @@ pub(super) struct Search<'a> {
     pub sdk: Option<PathBuf>,
     manifest: Option<&'a Manifest>,
     dirs: Vec<PathBuf>,
+    live_imports: Vec<(&'a str, String)>,
     pub packages: Packages,
     pub canons: HashMap<PathBuf, PathBuf>,
     names: HashMap<PathBuf, HashSet<String>>,
@@ -43,15 +44,31 @@ impl<'a> Search<'a> {
             roots, canons,
             sdk: std.and_then(|s| s.canonicalize().ok()),
             manifest, dirs, packages: Packages::default(),
-            names: HashMap::new(),
+            names: HashMap::new(), live_imports: Vec::new(),
             labels: Labels::default(),
         }
     }
 
     fn pinned(&mut self, parent: Option<&str>, imp: &str, explicit: bool) -> Result<Option<Source>, String> {
         let Some(mf) = self.manifest else { return Ok(None) };
-        self.packages.resolve(mf, parent, imp, explicit)
+        let imports = if parent.is_none() { self.live_imports.as_slice() } else { &[] };
+        self.packages.resolve(mf, parent, imp, explicit, imports)
             .map_err(|e| format!("qqc: package integrity error for '{imp}': {e}"))
+    }
+
+    // Record the directly declared live packages named by this module.
+    pub fn live_imports<'b>(&mut self, paths: impl Iterator<Item = &'b str>) {
+        self.live_imports.clear();
+        let Some(mf) = self.manifest else { return };
+        if mf.deps.is_empty() { return; }
+        self.live_imports.extend(paths.filter_map(|path| {
+            let (name, rest) = path.split_once('/').unwrap_or((path, ""));
+            if path.starts_with("std/") || (!rest.is_empty() && (path.ends_with('/') || path.ends_with("/."))) {
+                return None;
+            }
+            let (name, spec) = mf.deps.get_key_value(name)?;
+            (spec.starts_with("path:") && super::pkg_tree::relative(path).is_ok()).then(|| (name.as_str(), rest.to_owned()))
+        }));
     }
 
     pub fn explicit(&mut self, imp: &str, cur: &Path, owner: Option<&str>, in_sdk: bool) -> Result<Option<Source>, String> {

@@ -310,6 +310,164 @@ def member_edits(qq, qqc, base):
     assert snapshot() == original
 
 
+def shared_import_order(sync, compilers, base, depth):
+    workspace = base / "workspace"
+    app = workspace / "app"
+    leaf = base / "leaf"
+    parents = ("alpha", "zeta") if depth == 1 else ("alpha", "eta", "zeta")
+    (app / "src").mkdir(parents=True)
+    (leaf / "src").mkdir(parents=True)
+    (workspace / "qq.toml").write_text('[workspace]\nmembers = ["app"]\n')
+    (app / "qq.toml").write_text(
+        'name = "app"\n[deps]\nalpha = { path = "../../alpha" }\n[dev-deps]\n' +
+        "".join(f'{name} = {{ path = "../../{name}" }}\n' for name in parents[1:])
+    )
+
+    def package(name, dependency=""):
+        folder = base / name
+        (folder / "src").mkdir(parents=True)
+        text = f'name = "{name}"\n'
+        if dependency:
+            text += f'[deps]\n{dependency} = {{ path = "../{dependency}" }}\n'
+        (folder / "qq.toml").write_text(text)
+        (folder / "src/lib.qq").write_text("value() int: 5\n")
+
+    for name in parents:
+        intermediate = "leaf"
+        if depth == 2:
+            intermediate = f"{name}_middle"
+            package(intermediate, "leaf")
+        package(name, intermediate)
+    zeta = base / "zeta"
+    manifest = (zeta / "qq.toml").read_text()
+    (leaf / "qq.toml").write_text('name = "leaf"\n')
+    (leaf / "src/lib.qq").write_text("value() int: 7\n")
+    (app / "src/zeta.qq").write_text("value() int: 100\n")
+    target = app / "src/order_test.qq"
+    config = dict(os.environ, QQ_STD=str(ROOT / "std"), QQ_HOME=str(base / "home"),
+                  QQ_CACHE=str(base / "cache"), QQ_NO_CACHE="1")
+
+    def run(tool, *args):
+        return subprocess.run([tool, *args], cwd=app, env=config,
+                              capture_output=True, text=True, timeout=30)
+
+    synced = run(sync, "sync", "--json")
+    assert synced.returncode == 0 and json.loads(synced.stdout)["n"] == depth * len(parents) + 1, synced
+    lock = workspace / "qq.lock"
+    saved = lock.read_bytes()
+
+    def check_imports(imports, expr, error=""):
+        target.write_text("".join(f"import {name}\n" for name in imports) +
+                          f'test "shared leaf": assert({expr})\n')
+        for tool in compilers:
+            result = run(tool, "test", "-t", "interp", "--json", "src/order_test.qq")
+            assert result.returncode == int(bool(error)), (depth, imports, result)
+            if error:
+                assert error in result.stderr, (depth, imports, result)
+            else:
+                assert json.loads(result.stdout)["passed"] == 1, (depth, imports, result)
+        assert lock.read_bytes() == saved and not (app / "qq.lock").exists()
+
+    orders = (("zeta", "leaf"), ("leaf", "zeta"))
+    for imports in orders:
+        check_imports(imports, "leaf.value() + zeta.value() == 12")
+    (base / "alpha").rename(base / "offline")
+    for imports in orders:
+        check_imports(imports, "leaf.value() + zeta.value() == 12")
+    check_imports(("zeta",), "leaf.value() + zeta.value() == 12")
+    check_imports((), "leaf.value() == 7", "drift:alpha")
+    check_imports(("leaf",), "leaf.value() == 7", "drift:alpha")
+    for imports in (('"./zeta"', "leaf"), ("leaf", '"./zeta"')):
+        check_imports(imports, "leaf.value() + zeta.value() == 107", "drift:alpha")
+    release = app / "src/main.qq"
+    release.write_text("import leaf\nimport zeta\nmain() int: leaf.value() + zeta.value()\n")
+    for tool in compilers:
+        result = run(tool, "run", "-t", "interp", "src/main.qq")
+        assert result.returncode == 1 and "drift:alpha" in result.stderr, result
+    (app / "src/zeta").mkdir()
+    (app / "src/zeta/sub.qq").write_text("value() int: 100\n")
+    check_imports(("leaf", '"zeta/sub" as sub'), "leaf.value() + sub.value() == 107", "drift:alpha")
+    (zeta / "src/sub.qq").write_text("value() int: 5\n")
+    for imports in (("leaf", '"zeta/sub" as sub'), ('"zeta/sub" as sub', "leaf")):
+        check_imports(imports, "leaf.value() + sub.value() == 12")
+    (zeta / "qq.toml").write_text('src = "occupied"\n' + manifest)
+    (zeta / "occupied").write_text("file, not a directory\n")
+    check_imports(("leaf", "zeta"), "leaf.value() == 7", "drift:alpha")
+    check_imports(("zeta", "leaf"), "leaf.value() == 7", "not_dir:")
+    (zeta / "qq.toml").write_text(manifest)
+    if depth == 2:
+        (base / "eta_middle/qq.toml").write_text('name = "eta_middle"\n')
+        for imports in (("leaf", "eta", "zeta"), ("leaf", "zeta", "eta")):
+            check_imports(imports, "leaf.value() + eta.value() + zeta.value() == 17")
+        check_imports(("leaf", "eta"), "leaf.value() == 7", "drift:alpha")
+        if os.name != "nt":
+            middle = base / "zeta_middle"
+            (middle / "src").rename(middle / "saved")
+            (middle / "src").symlink_to(middle / "absent", target_is_directory=True)
+            check_imports(("leaf", "zeta"), "leaf.value() == 7", "drift:alpha")
+    print(f"PASS shared live imports at path depth {depth}")
+
+
+def shared_import_policy(qq, qqc, base):
+    workspace = base / "workspace"
+    app = workspace / "app"
+    alpha, zeta, leaf = (base / name for name in ("alpha", "zeta", "leaf"))
+    for project in (app, alpha, zeta, leaf):
+        (project / "src").mkdir(parents=True)
+    (workspace / "qq.toml").write_text('[workspace]\nmembers = ["app"]\n')
+    manifest = app / "qq.toml"
+    deps = ('name = "app"\n[deps]\nalpha = { path = "../../alpha" }\n'
+            'zeta = { path = "../../zeta" }\n')
+    owner_grant = '[allow-unsafe]\nzeta = ["mem"]\n'
+    leaf_grant = '[allow-unsafe]\nleaf = ["mem"]\n'
+    manifest.write_text(deps + owner_grant)
+    for parent in (alpha, zeta):
+        (parent / "qq.toml").write_text(f'name = "{parent.name}"\n[deps]\nleaf = {{ path = "../leaf" }}\n')
+        (parent / "src/lib.qq").write_text("value() int: 5\n")
+    (leaf / "qq.toml").write_text('name = "leaf"\n')
+    (leaf / "src/lib.qq").write_text("pub import std/mem: cmp\nvalue() int: 7\n")
+    (zeta / "src/leaf.qq").write_text("cmp(a,b *byte,n uint) int: 0\n")
+    dormant = zeta / "src/unused.qq"
+    pinned = "import leaf: cmp\n_read(a,b *byte) int: cmp(a,b,1)\n"
+    dormant.write_text(pinned)
+    target = app / "src/main.qq"
+    target.write_text("import zeta\nmain() int: zeta.value()\n")
+    config = dict(os.environ, QQ_STD=str(ROOT / "std"), QQ_HOME=str(base / "home"),
+                  QQ_CACHE=str(base / "cache"), QQ_NO_CACHE="1")
+
+    def run(tool, *args):
+        return subprocess.run([tool, *args, "--json"], cwd=app, env=config,
+                              capture_output=True, text=True, timeout=30)
+
+    synced = run(qq, "sync")
+    assert synced.returncode == 0 and json.loads(synced.stdout)["n"] == 3, synced
+    lock = workspace / "qq.lock"
+    saved = lock.read_bytes()
+    alpha.rename(base / "alpha-offline")
+    (base / "cache").rename(base / "cache-offline")
+    local = pinned.replace("import leaf", 'import "./leaf"')
+    for grant, source, denied in ((owner_grant, pinned, False), ("", pinned, True),
+                                  (leaf_grant, pinned, True), ("", local, False)):
+        manifest.write_text(deps + grant)
+        dormant.write_text(source)
+        # The dormant check opens the pinned leaf itself in the first layout.
+        for imports in (("zeta",), ("zeta", "leaf"), ("leaf", "zeta")):
+            target.write_text("".join(f"import {name}\n" for name in imports) +
+                              "main() int: zeta.value()\n")
+            for tool in qq, qqc:
+                result = run(tool, "check", "src/main.qq")
+                assert result.returncode == int(denied), (imports, result)
+                report = json.loads(result.stdout)
+                if denied:
+                    diag = report["errors"][0]
+                    assert diag["code"] == "E105", (imports, result)
+                    assert all(s in diag["msg"] for s in ("zeta", "'mem'", "_read")), result
+                else:
+                    assert report["ok"], (imports, result)
+            assert lock.read_bytes() == saved and not (base / "cache").exists()
+    print("PASS package policy follows the loaded live routes")
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--qq", type=Path, default=ROOT / "bin/qq")
@@ -319,6 +477,11 @@ if __name__ == "__main__":
         check(args.qq.resolve(), args.qqc.resolve(), Path(folder))
     with tempfile.TemporaryDirectory(prefix="qq-member-edits-") as folder:
         member_edits(args.qq.resolve(), args.qqc.resolve(), Path(folder))
+    for depth in (1, 2):
+        with tempfile.TemporaryDirectory(prefix="qq-shared-live-import-order-") as folder:
+            shared_import_order(args.qq.resolve(), (args.qq.resolve(), args.qqc.resolve()), Path(folder), depth)
+    with tempfile.TemporaryDirectory(prefix="qq-live-policy-route-") as folder:
+        shared_import_policy(args.qq.resolve(), args.qqc.resolve(), Path(folder))
     with tempfile.TemporaryDirectory(prefix="qq-cache-links-") as folder:
         cache_symlinks(args.qq.resolve(), Path(folder))
     with tempfile.TemporaryDirectory(prefix="qq-cache-drive-relative-") as folder:

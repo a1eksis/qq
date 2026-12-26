@@ -85,7 +85,7 @@ fn check_manifest(root: &Path, pins: &BTreeMap<String, Pin>, parent: &Pin, deps:
 
 // The lock describes reachability without requiring any checkout to exist.
 // First discovery in breadth-first name order selects one shortest path.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(super) struct LivePaths {
     parents: BTreeMap<String, Option<String>>,
 }
@@ -144,6 +144,68 @@ impl LivePaths {
             self.check(&mf.lock_root, pins, ancestor, &child_deps(&doc)?)?;
         }
         self.select(mf, pin)
+    }
+
+    pub(super) fn import_origin(&mut self, mf: &Manifest, pins: &BTreeMap<String, Pin>, pin: &Pin, imports: &[(&str, String)]) -> Result<Origin, String> {
+        match self.origin(mf, pins, pin) {
+            Err(_) if !imports.is_empty() && self.parents.get(&pin.name).is_some_and(Option::is_some)
+                && self.has_alternate(mf, pins, &pin.name, imports) => {
+                *self.parents.get_mut(&pin.name).unwrap() = None;
+                self.select(mf, pin)
+            }
+            result => result,
+        }
+    }
+
+    // Restrict reads to local ancestors of the failed pin. Walk each candidate
+    // once and let a complete, verified chain authorize the requested pin.
+    fn has_alternate(&self, mf: &Manifest, pins: &BTreeMap<String, Pin>, target: &str, imports: &[(&str, String)]) -> bool {
+        let mut parents: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+        for name in self.parents.keys() {
+            for child in pins[name].deps.iter().filter(|n| self.parents.contains_key(*n)) {
+                parents.entry(child).or_default().push(name);
+            }
+        }
+        let mut need = BTreeSet::from([target]);
+        let mut pending = vec![target];
+        while let Some(name) = pending.pop() {
+            if let Some(v) = parents.get(name) {
+                pending.extend(v.iter().copied().filter(|parent| need.insert(parent)));
+            }
+        }
+        let mut seeds = BTreeMap::<&str, Vec<&str>>::new();
+        for (name, rest) in imports.iter().filter(|(name, _)| need.contains(name)) {
+            seeds.entry(name).or_default().push(rest);
+        }
+        let mut verified = BTreeSet::new();
+        for (name, selectors) in seeds {
+            let pin = &pins[name];
+            let tree = self.select(mf, pin).and_then(|origin| origin.load());
+            if let Ok(tree) = tree
+                && selectors.into_iter().any(|r| tree.imported_path(name, r).is_ok_and(|p| p.is_some()))
+                && check_manifest(&mf.lock_root, pins, pin, &tree.deps, true).is_ok()
+            {
+                verified.insert(name);
+                need.remove(name);
+                pending.push(name);
+            }
+        }
+        while let Some(name) = pending.pop() {
+            let pin = &pins[name];
+            if !verified.contains(name) && self.check_live_layout(mf, pins, pin).is_err() { continue; }
+            for child in &pin.deps {
+                if child == target { return true; }
+                if need.remove(child.as_str()) { pending.push(child); }
+            }
+        }
+        false
+    }
+
+    fn check_live_layout(&self, mf: &Manifest, pins: &BTreeMap<String, Pin>, pin: &Pin) -> Result<(), String> {
+        let (dir, doc) = self.select(mf, pin)?.link_manifest()?;
+        check_manifest(&mf.lock_root, pins, pin, &child_deps(&doc)?, true)?;
+        super::pkg_tree::local_src_root(&dir, &doc)?;
+        Ok(())
     }
 
     pub(super) fn check(&mut self, lock: &Path, pins: &BTreeMap<String, Pin>, pin: &Pin, deps: &Dependencies) -> Result<(), String> {

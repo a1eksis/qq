@@ -414,9 +414,8 @@ fn source_matches(project: &Path, lock: &Path, name: &str, wanted: &str, source:
 
 impl Packages {
     // Checking an unused import must not mount a new package in the program.
-    pub fn policy_view(&self, mf: &Manifest) -> Self {
-        let live = self.pins.as_ref().map(|pins| edges::LivePaths::new(&mf.deps, pins)).unwrap_or_default();
-        Self { pins: self.pins.clone(), live, ..Self::default() }
+    pub fn policy_view(&self) -> Self {
+        Self { pins: self.pins.clone(), live: self.live.clone(), ..Self::default() }
     }
 
     pub fn tree(&self, name: &str) -> &Tree {
@@ -436,7 +435,7 @@ impl Packages {
     }
 
     // Explicit imports prefer a lock pin, implicit peers prefer the local source tree.
-    pub fn resolve(&mut self, mf: &Manifest, parent: Option<&str>, imp: &str, explicit: bool) -> Result<Option<Source>, String> {
+    pub fn resolve(&mut self, mf: &Manifest, parent: Option<&str>, imp: &str, explicit: bool, imports: &[(&str, String)]) -> Result<Option<Source>, String> {
         let (lock, deps) = (&mf.lock_root, &mf.deps);
         if self.missing || imp.starts_with("./") || imp.starts_with("std/") { return Ok(None); }
         let (name, rest) = imp.split_once('/').unwrap_or((imp, ""));
@@ -457,7 +456,7 @@ impl Packages {
         };
         if parent.is_none() && !self.scope.visible(mf, pins, name)? { return Ok(None); }
         if !self.mounted.contains_key(name) {
-            let origin = self.live.origin(mf, pins, pin)?;
+            let origin = self.live.import_origin(mf, pins, pin, imports)?;
             if !self.trees.contains_key(&origin) {
                 self.trees.insert(origin.clone(), origin.load()?);
             }
@@ -465,22 +464,11 @@ impl Packages {
             self.live.check(lock, pins, pin, &self.trees[&origin].deps)?;
             self.mounted.insert(name.to_string(), origin);
         }
-        let tree = self.tree(name);
-        if !rest.is_empty() {
-            let path = tree.root.join(qq_file(rest)?);
-            return Ok(tree.sources.contains_key(&path).then(|| Source::locked(path, name, false)));
-        }
-        for base in ["lib", name, "main"] {
-            let path = tree.root.join(format!("{base}.qq"));
-            if tree.sources.contains_key(&path) {
-                return Ok(Some(Source::locked(path, name, true)));
-            }
-        }
-        Ok(None)
+        Ok(self.tree(name).imported_path(name, rest)?.map(|path| Source::locked(path, name, rest.is_empty())))
     }
 }
 
-fn qq_file(path: &str) -> Result<PathBuf, String> {
+pub(super) fn qq_file(path: &str) -> Result<PathBuf, String> {
     let rel = pkg_tree::relative(path)?;
     let mut p = PathBuf::from(rel.as_ref());
     if p.as_os_str().is_empty() { return Err("empty package path".into()); }

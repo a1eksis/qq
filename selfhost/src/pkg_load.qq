@@ -1,6 +1,39 @@
 /// Scope package imports to active declarations while preserving orphaned snapshots.
 
-import pkg_lock; import pkg_manifest; import pool.*
+import pkg_cache; import pkg_lock; import pkg_manifest; import pool.*
+
+// Resolution slots use the same index as the lock table.
+pkg read_lock(ps *load.PkgState) bool uses io alloc mem:
+ if ps.loaded: return true
+ found=false
+ if !pkg_lock.read_lockfile(&ps.pp,ps.lock_root,&ps.pkgs,&found,&ps.err): return false
+ pkg_resolve.path_routes(&ps.pkgs,&ps.deps,&ps.resolved)
+ ps.loaded=true
+ true
+
+// Record the directly declared live packages named by this module.
+pkg live_imports(ps *load.PkgState,imports const []ast.Import) uses alloc mem:
+ if ps.deps.len==0: return
+ for imp in imports:
+  path=imp.path; name=path; rest=""
+  if str.starts_with(path,"std/"): continue
+  if slash=str.index_of_byte(path,'/'):
+   name=path[..slash]
+   rest=path[slash+1..]
+   if rest.len>0 && !pkg_cache.has_rel_seg(rest): continue
+  d=pkg_lock.find_pkg(&ps.deps,name)
+  if d==ast.NO || ps.deps[d].kind!=pkg_manifest.SPEC_PATH || !pkg_cache.is_safe_rel_path(path): continue
+  ps.live_imports.push(load.LiveImport{name=ps.pp.dup(name) rest=ps.pp.dup(rest)})
+
+_resolve_dir(ps *load.PkgState,name str,i uint) ?str uses io alloc mem:
+ pkg_resolve.resolve_dep_dir(&ps.pp,ps.lock_root,ps.root,name,&ps.pkgs,i,&ps.deps,&ps.resolved,&ps.err)
+
+pkg resolve_dir(ps *load.PkgState,name str,i uint) ?str uses io alloc mem:
+ if dir=_resolve_dir(ps,name,i): return dir
+ if i==ast.NO || ps.live_imports.len==0 || ps.resolved[i].via in ast.NO,i: return none
+ if !pkg_route.alternate(ps,i): return none
+ ps.resolved[i].via=i; ps.err=""
+ _resolve_dir(ps,name,i)
 
 _push(mask *Vec<bool>,pending *Vec<uint>,i uint) uses alloc:
  if i==ast.NO || mask[i]: return

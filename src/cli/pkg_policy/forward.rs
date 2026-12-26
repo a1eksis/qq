@@ -41,12 +41,15 @@ impl<'a> Index<'a> {
             Some(File { package: owner.clone(), path: src.path })
         };
         if implicit && let Some(local) = peer(self) { return Some(local); }
-        let head = path.split('/').next()?;
+        let (head, rest) = path.split_once('/').unwrap_or((path, ""));
         if head == owner || self.packages(owner).tree(owner).deps.contains_key(head) {
-            let graph = self.extra.get_or_insert_with(|| self.loaded.policy_view(self.manifest));
-            if let Some(src) = graph.resolve(self.manifest, Some(owner), path, true).ok()? {
-                return Some(File { package: src.owner?, path: src.path });
-            }
+            let imported = if self.loaded.mounted.contains_key(head) {
+                self.loaded.tree(head).imported_path(head, rest).ok()?
+            } else {
+                let graph = self.extra.get_or_insert_with(|| self.loaded.policy_view());
+                graph.resolve(self.manifest, Some(owner), path, true, &[]).ok()?.map(|src| src.path)
+            };
+            if let Some(path) = imported { return Some(File { package: head.into(), path }); }
         }
         if implicit { None } else { peer(self) }
     }

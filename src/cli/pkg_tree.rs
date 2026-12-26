@@ -15,6 +15,17 @@ pub(super) struct Tree {
     pub sources: BTreeMap<PathBuf, String>,
 }
 
+impl Tree {
+    pub fn imported_path(&self, name: &str, rest: &str) -> Result<Option<PathBuf>, String> {
+        if !rest.is_empty() {
+            let path = self.root.join(super::pkg_lock::qq_file(rest)?);
+            return Ok(self.sources.contains_key(&path).then_some(path));
+        }
+        Ok(["lib", name, "main"].into_iter().map(|stem| self.root.join(format!("{stem}.qq")))
+            .find(|path| self.sources.contains_key(path)))
+    }
+}
+
 fn cache_dir() -> PathBuf {
     let var = |k| env::var_os(k).filter(|v| !v.is_empty()).map(PathBuf::from);
     var("QQ_CACHE").unwrap_or_else(|| {
@@ -96,7 +107,19 @@ fn src_root(dir: &Path, manifest: &str) -> Result<PathBuf, String> {
         if path.is_dir() { return Ok(path); }
     }
     let src = dir.join("src");
-    Ok(if src.is_dir() { src } else { dir.to_path_buf() })
+    match fs::symlink_metadata(&src) {
+        Ok(meta) if meta.is_dir() => Ok(src),
+        Ok(meta) if meta.is_file() => Ok(dir.to_path_buf()),
+        Ok(_) => Err(format!("not_dir:{}", src.display())),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(dir.to_path_buf()),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
+pub(super) fn local_src_root(dir: &Path, manifest: &str) -> Result<PathBuf, String> {
+    let root = src_root(dir, manifest)?;
+    if !directory(&root)? { return Err(format!("missing:{}", root.display())); }
+    Ok(root)
 }
 
 fn hash_file(
@@ -228,8 +251,7 @@ impl Origin {
             return Ok(Tree { root, sources, deps: child_deps(&manifest)? });
         };
         let doc = super::pkg_lock::metadata(&dir.join("qq.toml"))?.unwrap_or_default();
-        let root = src_root(dir, &doc)?;
-        if !directory(&root)? { return Err(format!("missing:{}", root.display())); }
+        let root = local_src_root(dir, &doc)?;
         let mut files = BTreeMap::new();
         collect(&root, "", 0, &mut files)?;
         let mut sources = BTreeMap::new();

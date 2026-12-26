@@ -270,6 +270,8 @@ fn load_inputs_for(files: &[PathBuf], trusted_std: Option<&Path>, timings: Optio
             .unwrap_or_else(|| Path::new("."));
 
         // 1. Explicit `import path [as alias]` declarations.
+        let imports = if owner.is_none() && !in_sdk { m.imports.as_slice() } else { &[] };
+        search.live_imports(imports.iter().map(|imp| imp.path.as_str()));
         for (ii, imp) in m.imports.iter_mut().enumerate() {
             match search.explicit(&imp.path, cur_dir, owner.as_deref(), in_sdk) {
                 // An already parsed module binds directly and keeps its original scope.

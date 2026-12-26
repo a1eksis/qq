@@ -5,6 +5,7 @@ struct Manifest: found bool, err,root, entry, src_dir, std_dir, text str
 _ST_NONE = 0; _ST_OK = 1; _ST_ERR = 2
 struct DirCache { idx map.StrMap, maps Vec<map.StrMap>, canons Vec<str>, canon_idx map.StrMap, canon_vals Vec<str>, dp Pool }
 struct PkgInfo: src_dir,src_canon str, via uint
+struct LiveImport: name,rest str
 struct PkgState:
  root,lock_root,err str
  probed,has_lock,loaded,siblings_read bool
@@ -12,6 +13,7 @@ struct PkgState:
  deps,dev Vec<pkg_manifest.Dep>
  active,inactive Vec<bool>
  siblings Vec<str>
+ live_imports Vec<LiveImport>
  resolved Vec<PkgInfo>
  policy pkg_policy.Policy
  pp Pool
@@ -199,18 +201,12 @@ _pkg_allows_dep(ps *PkgState, owner_idx uint, dep str) bool:
  false
 
 _pkg_get(ps *PkgState, name str, check_unlocked,root_lookup bool, dc ?*DirCache=none) uint uses io alloc mem:
- if !pkg_manifest.is_valid_pkg_name(name) || !_pkg_has_lock(ps) || ps.err.len>0: return NO
- // Read each table once per load. Resolution slots use the same index as the lock.
- if !ps.loaded:
-  found=false
-  if !pkg_lock.read_lockfile(&ps.pp,ps.lock_root,&ps.pkgs,&found,&ps.err): return NO
-  pkg_resolve.path_routes(&ps.pkgs,&ps.deps,&ps.resolved)
-  ps.loaded=true
+ if !pkg_manifest.is_valid_pkg_name(name) || !_pkg_has_lock(ps) || ps.err.len>0 || !pkg_load.read_lock(ps): return NO
  li=pkg_lock.find_pkg(&ps.pkgs,name)
  if root_lookup && li!=NO && !pkg_load.visible(ps,li): return NO
  if li==NO && !check_unlocked: return NO
  if li!=NO && ps.resolved[li].src_dir.len>0: return li
- sd=pkg_resolve.resolve_dep_dir(&ps.pp,ps.lock_root,ps.root,name,&ps.pkgs,li,&ps.deps,&ps.resolved,&ps.err) else return NO
+ sd=pkg_load.resolve_dir(ps,name,li) else return NO
  sc=_canon(&ps.pp,sd,dc)
  if sc.len==0 { ps.err=join2(&ps.pp,"canonicalize:",sd); return NO }
  ps.resolved[li].src_dir=sd; ps.resolved[li].src_canon=sc
@@ -455,6 +451,8 @@ _load(ctx *Ctx,files *Vec<str>,edits const []Edit,plan *query_cache.Plan,docs co
    mid = prs.parse_module_with(ctx, mnm_c, mid, &toks, &psc)
    ctx.mods[mid].is_std=trusted; ctx.mods[mid].sdk_fallback=fallback
   m = ctx.mods[mid]
+  sc.ps.live_imports.clear()
+  if !cur.in_std && cur.pkg_idx==NO && m.imp_n>0: pkg_load.live_imports(sc.ps,ctx.imports[m.imp_s..m.imp_s+m.imp_n])
   for ii..m.imp_n:
    ir = _resolve_imp(&lsp, cfg, sdir, sdir_c, &sc, cur, cdir, ctx.imports[m.imp_s + ii].path)
    if ir.st == _ST_ERR { ok = false; break }

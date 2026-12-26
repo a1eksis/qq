@@ -3,12 +3,20 @@ use super::ir::{SC_CALL, SC_CHECK_SEND, SC_NO, Scfg, ScfgSpan};
 use super::solve::{DIAG_CELL_VIEW, Diag, SolveRes, diag_code, diag_msg, place_key};
 use super::summary::{build_summaries, direct_call_id};
 use super::{Facts, lower_fn, lower_global};
-use crate::ast::{Expr, ExprId};
+use crate::ast::{Decl, Expr, ExprId};
 use crate::check::{Checked, FnSig, fx::FxSet, safety::thread::{cell_generic_elem, is_cell_mod}};
-use crate::span::{DiagBag, FileId, SourceMap, Span};
+use crate::span::{DiagBag, FileId, SourceMap, Span, json_esc};
 use crate::types::Ty;
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct GlobalCoverage {
+    file: String,
+    parsed: bool,
+    declared: u32,
+    checked: u32,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct CutoverReport {
     pub legacy_safety_runs: u32,
     pub frontend_ok: bool,
@@ -23,6 +31,7 @@ pub(crate) struct CutoverReport {
     pub globals_failed: u32,
     pub globals_unconverged: u32,
     pub findings_truncated: bool,
+    global_coverage: Vec<GlobalCoverage>,
 }
 
 impl CutoverReport {
@@ -37,8 +46,9 @@ impl CutoverReport {
     }
 
     pub(crate) fn json(&self) -> String {
-        format!(
-            "{{\"version\":1,\"checker\":\"scfg\",\"legacy_safety_runs\":{},\"frontend_ok\":{},\"complete\":{},\"summaries_converged\":{},\"fns_eligible\":{},\"fns_checked\":{},\"fns_failed\":{},\"fns_unconverged\":{},\"globals_eligible\":{},\"globals_checked\":{},\"globals_failed\":{},\"globals_unconverged\":{},\"findings_truncated\":{}}}",
+        use std::fmt::Write;
+        let mut out = format!(
+            "{{\"version\":1,\"checker\":\"scfg\",\"legacy_safety_runs\":{},\"frontend_ok\":{},\"complete\":{},\"summaries_converged\":{},\"fns_eligible\":{},\"fns_checked\":{},\"fns_failed\":{},\"fns_unconverged\":{},\"globals_eligible\":{},\"globals_checked\":{},\"globals_failed\":{},\"globals_unconverged\":{},\"findings_truncated\":{},\"global_coverage\":[",
             self.legacy_safety_runs,
             self.frontend_ok,
             self.complete,
@@ -52,7 +62,32 @@ impl CutoverReport {
             self.globals_failed,
             self.globals_unconverged,
             self.findings_truncated,
-        )
+        );
+        for (i, row) in self.global_coverage.iter().filter(|row| row.parsed).enumerate() {
+            if i != 0 { out.push(','); }
+            let _ = write!(out, "{{\"file\":\"{}\",\"declared\":{},\"checked\":{}}}",
+                json_esc(&row.file), row.declared, row.checked);
+        }
+        out.push_str("]}");
+        out
+    }
+
+    fn count_global_declarations(&mut self, c: &Checked, sm: &SourceMap) {
+        self.global_coverage = sm.files.iter().map(|file| GlobalCoverage {
+            file: file.path.as_ref().map_or_else(|| file.name.clone(), |path| path.to_string_lossy().into_owned()),
+            ..GlobalCoverage::default()
+        }).collect();
+        for m in &c.program.modules {
+            self.global_coverage[m.file.0 as usize].parsed = true;
+            for decl in &m.decls {
+                if let Decl::Global { span, .. } = decl {
+                    let row = &mut self.global_coverage[span.file.0 as usize];
+                    row.parsed = true;
+                    row.declared += 1;
+                    self.globals_eligible += 1;
+                }
+            }
+        }
     }
 }
 
@@ -151,9 +186,9 @@ pub(crate) fn run(c: &Checked, sm: &SourceMap, diags: &mut DiagBag) -> CutoverRe
     for d in super::summary::erased_findings(c, sm, &sums) {
         promote_diag(sm, diags, &d, Span::default(), None);
     }
+    rep.count_global_declarations(c, sm);
     // Global initializers can seed the captured inputs of a function body.
     for (gi, global) in c.globals.iter().enumerate() {
-        rep.globals_eligible += 1;
         let cfg = lower_global(c, sm, &facts, gi);
         if cfg.failed {
             rep.globals_failed += 1;
@@ -162,6 +197,7 @@ pub(crate) fn run(c: &Checked, sm: &SourceMap, diags: &mut DiagBag) -> CutoverRe
         }
         let solved = super::solve::solve_with_inputs(c, &cfg, &sums, &facts, &mut inputs);
         rep.globals_checked += 1;
+        rep.global_coverage[global.span.file.0 as usize].checked += 1;
         if !solved.converged {
             rep.globals_unconverged += 1;
             diags.error("E122", global.span, format!("Safety CFG solver did not converge for global '{}'", global.name));
@@ -190,7 +226,12 @@ pub(crate) fn run(c: &Checked, sm: &SourceMap, diags: &mut DiagBag) -> CutoverRe
         cells.promote(c, sm, diags, &cfg, &solved, sig.span);
     }
     cells.finish(sm, diags);
-    rep.complete = rep.legacy_safety_runs == 0
+    let coverage_matches = rep.global_coverage.iter().all(|row| row.declared == row.checked);
+    if !coverage_matches && rep.globals_failed == 0 {
+        diags.error("E122", Span::default(), "Safety CFG global coverage does not match parsed declarations");
+    }
+    rep.complete = coverage_matches
+        && rep.legacy_safety_runs == 0
         && rep.fns_eligible == rep.fns_checked
         && rep.fns_failed == 0
         && rep.fns_unconverged == 0

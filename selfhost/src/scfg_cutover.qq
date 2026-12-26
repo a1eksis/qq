@@ -3,12 +3,15 @@ import scfg_inputs; import ast.*; import tys.*; import scfg_ir.*; import scfg_lo
 import safety_flags; import safety_util; import drop_plan; import pool; import std/vec; import std/str
 import scfg_global; import validate; import validate_facts; import validate_frame; import scfg_smoke; import scfg_sum_util
 
+struct GlobalCoverage: file str, parsed bool, declared, checked uint
+
 struct CutoverReport:
  legacy_safety_runs uint
  frontend_ok, complete, summaries_converged bool
  fns_eligible, fns_checked, fns_failed, fns_unconverged uint
  globals_eligible, globals_checked, globals_failed, globals_unconverged uint
  findings_truncated bool
+ global_coverage Vec<GlobalCoverage>
 
 frontend_failed(legacy_runs uint) CutoverReport:
  CutoverReport{
@@ -32,7 +35,26 @@ format_json(rep const *CutoverReport, sb *Buf) uses alloc:
  sb.push(",\"globals_failed\":"); sb.push_u64(rep.globals_failed)
  sb.push(",\"globals_unconverged\":"); sb.push_u64(rep.globals_unconverged)
  sb.push(",\"findings_truncated\":"); sb.push(if rep.findings_truncated: "true" else: "false")
- sb.push_byte('}')
+ sb.push(",\"global_coverage\":["); first=true
+ for row in rep.global_coverage:
+  if !row.parsed: continue
+  if !first: sb.push_byte(',')
+  first=false
+  sb.push("{\"file\":"); sigs.push_jstr(sb,row.file)
+  sb.push(",\"declared\":"); sb.push_u64(row.declared)
+  sb.push(",\"checked\":"); sb.push_u64(row.checked); sb.push_byte('}')
+ sb.push("]}")
+
+_count_global_declarations(rep *CutoverReport, ctx const *Ctx) uses alloc mem:
+ for f in ctx.files: rep.global_coverage.push(GlobalCoverage{file=f.path})
+ for m in ctx.mods:
+  rep.global_coverage[m.file].parsed=true
+  for i in m.decl_s..m.decl_s+m.decl_n:
+   d=&ctx.decls[i]
+   if d.kind!=DK_GLOBAL: continue
+   rep.global_coverage[d.file].parsed=true
+   rep.global_coverage[d.file].declared++
+   rep.globals_eligible++
 
 _init_ty_flags(sm *Sema) uses alloc mem:
  _=safety_util.init_ty_flags(sm)
@@ -135,6 +157,7 @@ run(sm *Sema) CutoverReport uses alloc mem io:
   frontend_ok=true
   complete=false
   summaries_converged=sum.converged
+  global_coverage=vec.with_cap<GlobalCoverage>(sm.ctx.files.len)
  }
  if !sum.converged:
   err_code(sm.ctx, "E122", 0, 1, 1, "Safety CFG summaries did not converge")
@@ -143,11 +166,11 @@ run(sm *Sema) CutoverReport uses alloc mem io:
   use findings=vec.new<ScfgDiag>()
   erased_findings(sm,&sum,&findings,NO)
   for d in findings: _promote_diag(sm,d,SourceLoc{},diag_msg(d.kind))
+ _count_global_declarations(&rep,sm.ctx)
  // Global initializers can seed the captured inputs of a function body.
  use sources=scfg_global.GlobalLines{}
  for gi..sm.globals.len:
   g=sm.globals[gi]
-  rep.globals_eligible++
   use cfg=sources.lower_global(sm,gi)
   if cfg.failed:
    rep.globals_failed++
@@ -156,6 +179,7 @@ run(sm *Sema) CutoverReport uses alloc mem io:
    continue
   use sr=solve_with_inputs(sm,&cfg,&sum,&inputs)
   rep.globals_checked++
+  rep.global_coverage[g.file].checked++
   if !sr.converged:
    rep.globals_unconverged++
    msg=pool.join3(&sm.ctx.sp, "Safety CFG solver did not converge for global '", g.name, "'")
@@ -183,16 +207,21 @@ run(sm *Sema) CutoverReport uses alloc mem io:
  // Keep the template diagnostic when no checked caller reported this instance.
  for row in pending:
   if !safety_util.has_u(&reported,row.diag.fn_id): _promote_diag(sm,row.diag,row.fallback,diag_msg(row.diag.kind))
- rep.complete=rep.legacy_safety_runs==0 && !rep.findings_truncated
+ coverage_matches=true
+ for row in rep.global_coverage:
+  if row.declared!=row.checked { coverage_matches=false; break }
+ if !coverage_matches && rep.globals_failed==0:
+  err_code(sm.ctx,"E122",0,1,1,"Safety CFG global coverage does not match parsed declarations")
+ rep.complete=coverage_matches && rep.legacy_safety_runs==0 && !rep.findings_truncated
  rep.complete=rep.complete && rep.fns_eligible==rep.fns_checked && rep.fns_failed==0 && rep.fns_unconverged==0
  rep.complete=rep.complete && rep.globals_eligible==rep.globals_checked && rep.globals_failed==0 && rep.globals_unconverged==0
  rep
 
 run_emit(sm *Sema, as_json bool, sb *Buf) uses alloc mem io:
- rep=run(sm)
+ use rep=run(sm)
  if as_json: format_json(&rep, sb)
 
 emit_frontend_failed(as_json bool, sb *Buf) uses alloc:
  if as_json:
-  rep=frontend_failed(0)
+  use rep=frontend_failed(0)
   format_json(&rep, sb)

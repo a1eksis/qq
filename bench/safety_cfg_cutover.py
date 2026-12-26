@@ -26,16 +26,13 @@ import time
 if __package__:
     from .cases import Case, build_cases
     from .safety_matrix import _NO_WL_CODES
+    from .scfg_cutover_report import SCFG_CODES, GateError, check_report, global_coverage
 else:
     from cases import Case, build_cases
     from safety_matrix import _NO_WL_CODES
+    from scfg_cutover_report import SCFG_CODES, GateError, check_report, global_coverage
 
 ROOT = Path(__file__).resolve().parents[1]
-SCFG_CODES = frozenset({"E122", "E123", "E130", "E132", "E134"})
-FRONTEND_DIAGNOSTICS = frozenset({
-    ("E122", "OwnedFn invocation cannot store a reference to its environment in a global"),
-    ("E122", "OwnedFn cleanup cannot store a reference to its environment in a global"),
-})
 GROUPS = ("matrix", "selfhost", "std", "tests")
 
 
@@ -104,81 +101,6 @@ def has_function_body(source):
             if closed:
                 break
     return False
-
-
-class GateError(ValueError):
-    pass
-
-
-def _counter(marker, key):
-    value = marker.get(key)
-    if type(value) is not int or value < 0:
-        raise GateError(f"invalid cutover counter {key}")
-    return value
-
-
-def check_report(data, returncode, require_solver_work=False):
-    """Reject missing mode evidence, legacy execution and incomplete solver work.
-
-    The compiler dispatcher must increment legacy_safety_runs when the legacy
-    checker executes. The gate cannot independently attest compiler instrumentation.
-    """
-    if not isinstance(data, dict) or type(data.get("ok")) is not bool:
-        raise GateError("invalid outer check report")
-    marker = data.get("safety_cfg_cutover")
-    if not isinstance(marker, dict):
-        raise GateError("missing safety_cfg_cutover evidence or unsupported mode")
-    if returncode not in (0, 1) or data["ok"] != (returncode == 0):
-        raise GateError(f"check exit status disagrees with report ({returncode})")
-    if type(marker.get("version")) is not int or marker["version"] != 1:
-        raise GateError("unsupported cutover report version")
-    if marker.get("checker") != "scfg":
-        raise GateError("unexpected cutover checker")
-    for key in ("frontend_ok", "complete", "summaries_converged", "findings_truncated"):
-        if type(marker.get(key)) is not bool:
-            raise GateError(f"invalid cutover flag {key}")
-    if _counter(marker, "legacy_safety_runs"):
-        raise GateError("legacy safety checker executed")
-    if not marker["summaries_converged"]:
-        raise GateError("SCFG summaries did not converge")
-    if not marker["complete"] or marker["findings_truncated"]:
-        raise GateError("cutover analysis is incomplete or findings were truncated")
-    for group in ("fns", "globals"):
-        eligible, checked, failed, unconverged = (
-            _counter(marker, f"{group}_{field}") for field in ("eligible", "checked", "failed", "unconverged"))
-        if failed or unconverged:
-            raise GateError(f"SCFG lowering or solver failed for {group}")
-        if checked != eligible:
-            raise GateError(f"SCFG coverage mismatch for {group}")
-        if not marker["frontend_ok"] and checked:
-            raise GateError("frontend rejection reports solver work")
-    diagnostics = []
-    for key, level in (("errors", "error"), ("warnings", "warning")):
-        rows = data.get(key, [])
-        if not isinstance(rows, list):
-            raise GateError(f"invalid diagnostic group {key}")
-        for row in rows:
-            if not isinstance(row, dict) or row.get("level", level) != level:
-                raise GateError("invalid diagnostic level")
-            if not isinstance(row.get("code"), str) or not re.fullmatch(r"E\d{3}", row["code"]):
-                raise GateError("invalid diagnostic code")
-            if not isinstance(row.get("msg"), str) or not isinstance(row.get("file"), str):
-                raise GateError("invalid diagnostic message or file")
-            if any(type(row.get(k)) is not int or row[k] < 0 for k in ("line", "col")):
-                raise GateError("invalid diagnostic position")
-            if level == "warning" and row["code"] in SCFG_CODES:
-                raise GateError("SCFG safety finding was downgraded to a warning")
-            diagnostics.append(dict(row, level=level))
-    errors = data.get("errors", [])
-    if data["ok"] == bool(errors):
-        raise GateError("check success disagrees with error diagnostics")
-    if marker["frontend_ok"]:
-        if require_solver_work and not (marker["fns_checked"] or marker["globals_checked"]):
-            raise GateError("source has no SCFG solver work")
-    else:
-        if not errors or any(row["code"] in SCFG_CODES and (row["code"], row["msg"]) not in FRONTEND_DIAGNOSTICS for row in errors):
-            raise GateError("frontend rejection lacks an independent frontend diagnostic")
-    return diagnostics
 
 
 def check_expectation(case, diagnostics, returncode):
@@ -362,7 +284,7 @@ def run_entry(entry, binaries, root, folder, timeout):
         variants.append(tuple(flag for flag in flags if flag != "--warn-leaks"))
     result = {"group": entry.group, "case": case.name, "ok": True, "compilers": {}}
     for variant, flags in enumerate(variants):
-        signatures = {}
+        signatures, coverage, frontend = {}, {}, {}
         for label, binary in binaries.items():
             key = label if not variant else label + "_no_warn_leaks"
             item = result["compilers"][key] = {"ok": False}
@@ -371,9 +293,12 @@ def run_entry(entry, binaries, root, folder, timeout):
                 # Two compilers can both miss the expectation in different ways.
                 signatures[label] = signature(rows, fixture_dir)
                 item["diagnostics"] = dict(Counter(row["code"] for row in rows))
-                item["frontend_ok"] = marker["frontend_ok"]
+                item["frontend_ok"] = frontend[label] = marker["frontend_ok"]
                 item["fns_checked"] = marker["fns_checked"]
                 item["globals_checked"] = marker["globals_checked"]
+                coverage[label] = global_coverage(marker, source, directory)
+                if marker["frontend_ok"]:
+                    item["root_globals_checked"] = coverage[label][source.resolve()]
                 if require_solver_work and marker["frontend_ok"] and not marker["fns_checked"]:
                     raise GateError("body-bearing source has no checked functions")
                 check_fixture(case, rows, status, is_local, item)
@@ -388,6 +313,18 @@ def run_entry(entry, binaries, root, folder, timeout):
                 "stage0_only": list((signatures["stage0"] - signatures["selfhost"]).elements()),
                 "selfhost_only": list((signatures["selfhost"] - signatures["stage0"]).elements()),
             })
+        if len(set(frontend.values())) > 1:
+            result["ok"] = False
+            result.setdefault("frontend_errors", []).append({"variant": variant, **frontend})
+        if len(coverage) == 2:
+            stage0, selfhost = coverage["stage0"], coverage["selfhost"]
+            for file in sorted(stage0.keys() & selfhost.keys()):
+                if stage0[file] != selfhost[file]:
+                    result["ok"] = False
+                    result.setdefault("coverage_errors", []).append({
+                        "variant": variant, "file": os.path.relpath(file, root),
+                        "stage0": stage0[file], "selfhost": selfhost[file],
+                    })
     return result
 
 
@@ -432,6 +369,8 @@ def main(argv=None):
                 check_expectation(probe_case, rows, status)
                 if not marker["frontend_ok"] or not marker["fns_checked"] or not marker["globals_checked"]:
                     raise GateError(f"{label} capability probe must check both the function and global")
+                if global_coverage(marker, probe, folder)[probe] != 1:
+                    raise GateError(f"{label} capability probe did not check its source global")
             results = []
             with ThreadPoolExecutor(max_workers=args.jobs) as executor:
                 pending = {executor.submit(run_entry, entry, binaries, root, folder, args.timeout): entry

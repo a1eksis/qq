@@ -27,8 +27,21 @@ def report(*, ok=True, frontend_ok=True, **counts):
     return dict(ok=ok, safety_cfg_cutover=marker)
 
 
+def coverage_report(source, count=0, frontend_ok=True):
+    rows = [dict(file=str(source), declared=count, checked=count)] if frontend_ok else []
+    return report(frontend_ok=frontend_ok, globals_eligible=count, globals_checked=count,
+                  global_coverage=rows)["safety_cfg_cutover"]
+
+
 def diagnostic(code="E133", *, msg="non-null pointer", level="error"):
     return dict(level=level, code=code, file="main.qq", line=2, col=2, msg=msg)
+
+
+def fake_compilers(root):
+    binaries = [root / "qqc", root / "qq"]
+    for binary in binaries:
+        binary.touch(mode=0o700)
+    return binaries
 
 
 class CutoverEvidenceTests(unittest.TestCase):
@@ -60,6 +73,70 @@ class CutoverEvidenceTests(unittest.TestCase):
     def test_global_initializers_count_as_solver_work(self):
         data = report(fns_eligible=0, fns_checked=0, globals_eligible=1, globals_checked=1)
         self.assertEqual(gate.check_report(data, 0, require_solver_work=True), [])
+
+    def test_fixture_global_coverage_is_local(self):
+        cases = (
+            ("one", "mut G=1\n", [("root", 1, 1)], 1, None),
+            ("two", "mut A=1; mut B=2\n", [("root", 2, 2)], 2, None),
+            ("declarations", 'TEXT = r"word\nmut Fake=1\n"\n', [("root", 0, 0)], 0, None),
+            ("old_marker", "mut G=1\n", None, 0, "per-file global coverage"),
+            ("missing_root", "mut G=1\n", [("import.qq", 1, 1)], 1, "coverage for source"),
+            ("wrong_file", "mut G=1\n", [("root", 1, 0), ("import.qq", 0, 1)], 1, "coverage mismatch"),
+            ("missing_file", "", [("root", 0, 0), ("missing.qq", 0, 0)], 0, "invalid source file"),
+            ("invalid_path", "", [("root", 0, 0), ("invalid\0.qq", 0, 0)], 0, "invalid source file"),
+            ("bad_total", "mut G=1\n", [("root", 1, 1)], 2, "coverage totals"),
+            ("duplicate", "mut G=1\n", [("root", 1, 1), ("root", 0, 0)], 1, "coverage mismatch"),
+        )
+        binaries = {"stage0": Path("/compiler/qqc"), "selfhost": Path("/compiler/qq")}
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            (root / "import.qq").touch()
+            for name, code, rows, count, error in cases:
+                with self.subTest(name=name):
+                    case = Case(name, "temporal", "check", "pass", code)
+
+                    def invoke(_binary, _case, source, *_args):
+                        marker = coverage_report(source, count)
+                        if rows is None:
+                            del marker["global_coverage"]
+                        else:
+                            marker["global_coverage"] = [
+                                dict(file=str(source) if file == "root" else file, declared=d, checked=c)
+                                for file, d, c in rows]
+                        return [], marker, 0
+
+                    with patch.object(gate, "invoke", side_effect=invoke):
+                        result = gate.run_entry(gate.Entry("matrix", case), binaries, root, root, 1)
+                    self.assertEqual(result["ok"], error is None)
+                    for item in result["compilers"].values():
+                        if error:
+                            self.assertIn(error, item["error"])
+                        else:
+                            self.assertEqual(item["root_globals_checked"], count)
+
+    def test_source_coverage_disagreements_fail_parity(self):
+        binaries = {"stage0": Path("qqc"), "selfhost": Path("qq")}
+        case = Case("global", "temporal", "check", "pass", "mut G=1\n")
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            imported = root / "import.qq"
+            imported.touch()
+            for name in ("root", "import", "frontend"):
+                def invoke(binary, _case, source, *_args):
+                    first = binary == Path("qqc")
+                    marker = coverage_report(source, int(first and name == "root"), first or name != "frontend")
+                    if name == "import":
+                        marker["global_coverage"].append(dict(file=str(imported), declared=int(first), checked=int(first)))
+                        marker.update(globals_eligible=int(first), globals_checked=int(first))
+                    rows = [dict(diagnostic("E114"), file=str(source))] if name == "frontend" else []
+                    return rows, marker, int(bool(rows))
+
+                with self.subTest(name=name), patch.object(gate, "invoke", side_effect=invoke):
+                    entry = gate.Entry("matrix", replace(case, name=name, expected="err:E114" if name == "frontend" else "pass"))
+                    result = gate.run_entry(entry, binaries, root, root, 1)
+                    self.assertFalse(result["ok"])
+                    key = "frontend_errors" if name == "frontend" else "coverage_errors"
+                    self.assertEqual(len(result[key]), 1)
 
     def test_body_bearing_sources_require_solver_work(self):
         self.assertTrue(gate.has_function_body("f(x uint) uint: x\n"))
@@ -199,8 +276,8 @@ class FixtureExpectationTests(unittest.TestCase):
                     check_flags=("--safety-cfg-shadow", "--freestanding", "--warn-leaks"))
 
         def run(command, **_kwargs):
-            data = report(ok=False)
-            data["errors"] = [dict(diagnostic("E130"), file=command[-1])]
+            data = dict(ok=False, safety_cfg_cutover=coverage_report(command[-1]),
+                        errors=[dict(diagnostic("E130"), file=command[-1])])
             return subprocess.CompletedProcess(command, 1, json.dumps(data), "")
 
         with tempfile.TemporaryDirectory() as temporary:
@@ -217,11 +294,11 @@ class FixtureExpectationTests(unittest.TestCase):
         binaries = {"stage0": Path("/compiler/qqc"), "selfhost": Path("/compiler/qq")}
         seen = []
 
-        def invoke(binary, *_args):
+        def invoke(binary, _case, source, *_args):
             seen.append(binary)
             if binary == binaries["selfhost"]:
                 raise gate.GateError("unexpected Selfhost rejection")
-            return [], report()["safety_cfg_cutover"], 0
+            return [], coverage_report(source), 0
 
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
@@ -239,7 +316,7 @@ class FixtureExpectationTests(unittest.TestCase):
 
         def invoke(binary, _case, source, *_args):
             row = dict(diagnostic("E130", msg=str(binary)), file=str(source))
-            return [row], report()["safety_cfg_cutover"], 1
+            return [row], coverage_report(source), 1
 
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
@@ -251,14 +328,15 @@ class FixtureExpectationTests(unittest.TestCase):
     def test_failed_expectation_keeps_diagnostic_parity_evidence(self):
         case = Case("capture", "temporal", "check", "err:E130", "f(): _=0\n")
         binaries = {"stage0": Path("/compiler/qqc"), "selfhost": Path("/compiler/qq")}
-        outputs = []
-        for line in (2, 3):
-            data = report(ok=False)
-            data["errors"] = [dict(diagnostic("E132"), line=line)]
-            outputs.append(subprocess.CompletedProcess([], 1, json.dumps(data), ""))
+        lines = iter((2, 3))
+
+        def run(command, **_kwargs):
+            data = dict(ok=False, safety_cfg_cutover=coverage_report(command[-1]),
+                        errors=[dict(diagnostic("E132"), line=next(lines))])
+            return subprocess.CompletedProcess(command, 1, json.dumps(data), "")
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
-            with patch.object(gate.subprocess, "run", side_effect=outputs):
+            with patch.object(gate.subprocess, "run", side_effect=run):
                 result = gate.run_entry(gate.Entry("matrix", case), binaries, root, root, 1)
         self.assertFalse(result["ok"])
         for item in result["compilers"].values():
@@ -278,7 +356,7 @@ class FixtureExpectationTests(unittest.TestCase):
                         dict(diagnostic("E130"), file=str(companion.relative_to(cwd)))]
                 if keep is not None:
                     rows[keep:] = [dict(diagnostic("E130"), file="std/lib.qq")] * 2
-                return rows, report()["safety_cfg_cutover"], 1
+                return rows, coverage_report(source), 1
 
             with tempfile.TemporaryDirectory() as temporary:
                 root = Path(temporary)
@@ -307,7 +385,7 @@ class FixtureExpectationTests(unittest.TestCase):
                 entry = gate.Entry(group, Case(path, group, "check", "pass", ""), root / path)
                 entry.path.parent.mkdir(parents=True)
                 entry.path.write_text("f(): _=0\n", encoding="utf-8")
-                marker = report()["safety_cfg_cutover"]
+                marker = coverage_report(entry.path)
                 rows = [imported, dict(diagnostic("E132"), file=str(root / local))]
                 with patch.object(gate, "invoke", side_effect=[([imported], marker, 1), (rows, marker, 1)]):
                     result = gate.run_entry(entry, binaries, root, root, 1)
@@ -328,8 +406,10 @@ class FixtureExpectationTests(unittest.TestCase):
         def run(fixture, rows):
             with tempfile.TemporaryDirectory() as temporary:
                 root = Path(temporary)
-                answer = (rows, report()["safety_cfg_cutover"], 1)
-                with patch.object(gate, "invoke", return_value=answer):
+                def invoke(_binary, _case, source, *_args):
+                    return rows, coverage_report(source), 1
+
+                with patch.object(gate, "invoke", side_effect=invoke):
                     result = gate.run_entry(gate.Entry("matrix", fixture), binaries, root, root, 1)
                 for item in result["compilers"].values():
                     self.assertEqual(item["local_ok"], result["ok"])
@@ -357,12 +437,7 @@ class FixtureExpectationTests(unittest.TestCase):
     def test_capability_probe_requires_function_and_global_work(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
-            fake = root / "compiler"
-            fake.write_text("", encoding="utf-8")
-            fake.chmod(0o700)
-            other = root / "selfhost"
-            other.write_text("", encoding="utf-8")
-            other.chmod(0o700)
+            fake, other = fake_compilers(root)
             entry = gate.Entry("matrix", Case("capture", "temporal", "check", "pass", ""))
             for fns, globals_ in ((0, 1), (1, 0)):
                 partial = report(fns_eligible=fns, fns_checked=fns, globals_eligible=globals_,
@@ -379,23 +454,21 @@ class FixtureExpectationTests(unittest.TestCase):
     def test_partial_selection_never_claims_readiness(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
-            fake = root / "compiler"
-            fake.write_text("", encoding="utf-8")
-            fake.chmod(0o700)
-            other = root / "selfhost"
-            other.write_text("", encoding="utf-8")
-            other.chmod(0o700)
-            selected = gate.Entry("matrix", Case("capture", "temporal", "check", "pass", "f(): _=0\n"))
-            omitted = gate.Entry("matrix", Case("other", "temporal", "check", "pass", "f(): _=0\n"))
-            marker = report(globals_eligible=1, globals_checked=1)["safety_cfg_cutover"]
+            fake, other = fake_compilers(root)
+            source_text = "mut G=1\nf() uses state: _=G\n"
+            selected = gate.Entry("matrix", Case("capture", "temporal", "check", "pass", source_text))
+            omitted = gate.Entry("matrix", replace(selected.case, name="other"))
+
+            def invoke(_binary, _case, source, *_args):
+                return [], coverage_report(source, 1), 0
+
             for filters, count in ((["-k", "capture"], 1), (["-k", "capture", "-k", "other"], 2)):
                 with self.subTest(filters=filters), patch.object(gate, "entries", return_value=[selected, omitted]), \
-                        patch.object(gate, "invoke", return_value=([], marker, 0)), \
+                        patch.object(gate, "invoke", side_effect=invoke), \
                         patch("sys.stdout", new_callable=io.StringIO) as output:
                     code = gate.main(["--qq", str(fake), "--selfhost", str(other), "--root", str(root), *filters])
                     data = json.loads(output.getvalue())
                     self.assertEqual(code, 0)
-                    self.assertTrue(data["ok"])
                     self.assertEqual(data["selected"], count)
                     self.assertFalse(data["complete"])
                     self.assertEqual(data["results"][0]["compilers"]["stage0"]["globals_checked"], 1)
@@ -405,15 +478,12 @@ class FixtureExpectationTests(unittest.TestCase):
     def test_binary_replacement_invalidates_the_run(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
-            binaries = [root / "compiler", root / "selfhost"]
-            for binary in binaries:
-                binary.write_text("original", encoding="utf-8")
-                binary.chmod(0o700)
+            binaries = fake_compilers(root)
             entry = gate.Entry("matrix", Case("capture", "temporal", "check", "pass", "f(): _=0\n"))
 
-            def invoke(*_args):
+            def invoke(_binary, _case, source, *_args):
                 binaries[0].write_text("replaced", encoding="utf-8")
-                return [], report(globals_eligible=1, globals_checked=1)["safety_cfg_cutover"], 0
+                return [], coverage_report(source, 1), 0
 
             with patch.object(gate, "entries", return_value=[entry]), \
                     patch.object(gate, "invoke", side_effect=invoke), \

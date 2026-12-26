@@ -12,9 +12,9 @@ import subprocess
 import tempfile
 
 if __package__:
-    from .safety_cfg_cutover import ROOT, GateError, check_report, signature
+    from .safety_cfg_cutover import ROOT, GateError, check_report, global_coverage, signature
 else:
-    from safety_cfg_cutover import ROOT, GateError, check_report, signature
+    from safety_cfg_cutover import ROOT, GateError, check_report, global_coverage, signature
 
 
 @dataclass(frozen=True)
@@ -26,6 +26,7 @@ class Probe:
     errors: tuple[tuple[str, int, int | None, int | None], ...] = ()
     functions: int = 0
     imported: str = ""
+    imported_globals: int = 0
     frontend_ok: bool = True
 
 
@@ -37,7 +38,8 @@ def cases():
 """, 1, (("E122", 1, 3, 1),))
     pointer = "mut G ?const *Box=if true {b=Box{7}; &b} else {none}\n"
     yield Probe("imported_pointer", "import storage\nmut N uint\n", 2, (("E122", 2, 2, 2),),
-                imported="struct Box: v uint\n" + pointer)
+                imported="struct Box: v uint\n" + pointer, imported_globals=1)
+    yield Probe("import_only", "import storage\n", 1, imported="mut N uint\n", imported_globals=1)
     yield Probe("global_storage", "A byte[2]=[1,2]\nmut G const []byte=A\nmut N uint\n", 2)
 
     for target in ("a", "b"):
@@ -124,6 +126,13 @@ def check(binary, entry, case):
     for group, count in (("fns", case.functions), ("globals", case.globals)):
         if report[f"{group}_eligible"] != count:
             raise GateError(f"expected {count} eligible {group}, got {report}")
+
+    files = global_coverage(report, entry, entry.parent)
+    expected_files = {entry.resolve(): case.globals - case.imported_globals} if case.frontend_ok else {}
+    if case.imported:
+        expected_files[entry.with_name("storage.qq").resolve()] = case.imported_globals
+    if files != expected_files:
+        raise GateError(f"expected global coverage {expected_files}, got {files}")
 
     source = "storage.qq" if case.imported else entry.name
     for row in rows:

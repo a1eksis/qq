@@ -10,7 +10,11 @@ _charge(w *Walk,n uint=1) bool:
  w.expanded+=n
  true
 
-_type(t uint) byte: if t==T_U64: NUM elif t==T_BOOL: BIT elif t==T_STR: TEXT else: 0
+_type(sm const *Sema,t uint) byte:
+ if t==T_U64: return NUM
+ if t==T_BOOL: return BIT
+ if t==T_STR || (sm.is_const_slice(t) && sm.elem_ty(t)==T_U8): return TEXT
+ 0
 
 _bin(w *Walk,op,x,y uint) uint uses alloc:
  if !binary(op) || x==ABSENT || y==ABSENT: return ABSENT
@@ -104,7 +108,7 @@ _match(sm const *Sema,w *Walk,scrut,s,n uint) uint uses alloc:
  w.m.param(ty)
 
 _supported(f FnInfo) bool:
- (_type(f.ret) in NUM,BIT) && !f.fallible && f.recv==NO && f.cap_n==0 && f.req_n==0 && f.ens_n==0 && f.par_n<=f.nlocals
+ (f.ret in T_U64,T_BOOL) && !f.fallible && f.recv==NO && f.cap_n==0 && f.req_n==0 && f.ens_n==0 && f.par_n<=f.nlocals
 
 // Bind arguments in source order to the declared slots. Earlier values
 // and caller bindings travel through branches in later expressions.
@@ -126,9 +130,10 @@ _call(sm const *Sema,w *Walk,ex Expr,info ExprInfo) uint uses alloc:
   p=sm.arg_slot(info.ord_s,info.ord_n,i)
   if p>=f.par_n || w.locals[start+p]!=ABSENT: return ABSENT
   param=sm.fparams[f.par_s+p]
-  if param.has_def || _type(param.ty)==0: return ABSENT
+  t=_type(sm,param.ty)
+  if param.has_def || t==0: return ABSENT
   value=_expr(sm,w,sm.ctx.cargs[ex.d+i].val)
-  if value==ABSENT || w.m.code[value].ty!=_type(param.ty): return ABSENT
+  if value==ABSENT || w.m.code[value].ty!=t: return ABSENT
   w.locals[start+p]=value
  for _ in f.par_n..f.nlocals: w.locals.push(ABSENT)
  saved=w.base; returns=w.returns
@@ -155,7 +160,7 @@ _value(sm const *Sema,w *Walk,st Stmt) uint uses alloc:
 
 _expr(sm const *Sema,w *Walk,id uint) uint uses alloc:
  if id==NO || id>=sm.einfo.len: return ABSENT
- ex=sm.ctx.exprs[id]; info=sm.einfo[id]; ty=_type(info.ty)
+ ex=sm.ctx.exprs[id]; info=sm.einfo[id]; ty=_type(sm,info.ty)
  if info.fallible || ty==0: return ABSENT
  if ex.kind==EK_INT && ty==NUM: return w.m.lit(ex.ival)
  if ex.kind==EK_IDENT && info.rk==RK_CONST && info.ty==T_U64 && info.r2==0: return w.m.lit(info.r1)
@@ -407,8 +412,8 @@ _loop(sm const *Sema,w *Walk,st Stmt,si StmtInfo) bool uses alloc:
  if counted { w.locals.truncate(top); w.locals[iv]=ABSENT }
  true
 
-_set(w *Walk,slot,id,ty uint) bool:
- if slot>=w.locals.len-w.base || id==ABSENT || w.m.code[id].ty!=_type(ty): return false
+_set(w *Walk,slot,id uint,ty byte) bool:
+ if slot>=w.locals.len-w.base || id==ABSENT || w.m.code[id].ty!=ty: return false
  w.locals[w.base+slot]=id
  true
 
@@ -419,13 +424,14 @@ _assign(sm const *Sema,w *Walk,id uint,st Stmt,si StmtInfo) bool uses alloc:
   return mir_owner.assign(sm,w.owner,w.m,&w.locals,id)
  if st.kind==SK_USE: return false
  if st.kind==SK_DECL:
-  ty=_type(si.var_ty)
-  if ty==0: return false
+  ty=_type(sm,si.var_ty)
+  // TEXT values identify caller views. No literal represents an empty view.
+  if ty==0 || (ty==TEXT && st.b==NO): return false
   rhs=if st.b==NO: w.m.lit(0,ty) else: _expr(sm,w,st.b)
-  return _set(w,si.var_id,rhs,si.var_ty)
+  return _set(w,si.var_id,rhs,ty)
  if st.kind==SK_ASSIGN && si.is_new:
   rhs=_expr(sm,w,st.c)
-  return _set(w,si.var_id,rhs,si.var_ty)
+  return _set(w,si.var_id,rhs,_type(sm,si.var_ty))
  e=sm.einfo[st.a]
  op=if st.kind==SK_INCDEC: (if st.flag: AO_ADD else: AO_SUB) else: st.b
  rhs=if st.kind==SK_INCDEC: w.m.lit(1) else: _expr(sm,w,st.c)
@@ -438,7 +444,7 @@ _assign(sm const *Sema,w *Walk,id uint,st Stmt,si StmtInfo) bool uses alloc:
   return rhs!=ABSENT && mir_owner.access(w.m,w.locals[lid],rhs)!=ABSENT
  if e.rk!=RK_LOCAL || e.r1>=w.locals.len-w.base: return false
  if op!=AO_SET: rhs=_bin(w,ao_to_bo(op),w.locals[w.base+e.r1],rhs)
- _set(w,e.r1,rhs,e.ty)
+ _set(w,e.r1,rhs,_type(sm,e.ty))
 
 _stmts(sm const *Sema,w *Walk,c *Cycle,s,n uint,tail bool) bool uses alloc:
  for i..n:
@@ -464,7 +470,7 @@ _stmts(sm const *Sema,w *Walk,c *Cycle,s,n uint,tail bool) bool uses alloc:
 
 lower(sm const *Sema,fid uint,owner mir_owner.Shape) ?Mir uses alloc:
  if sm.ctx.errs!=0 || fid>=sm.fns.len: return none
- f=sm.fns[fid]; ty=_type(f.ret)
+ f=sm.fns[fid]; ty=_type(sm,f.ret)
  if !_supported(f): return none
  m=Mir{result=ty}
  _=m.start()
@@ -472,7 +478,7 @@ lower(sm const *Sema,fid uint,owner mir_owner.Shape) ?Mir uses alloc:
  for i..f.par_n:
   param=sm.fparams[f.par_s+i]
   if param.has_def: return none
-  t=if owner.ty!=0 && param.ty==owner.ty: OWN else: _type(param.ty)
+  t=if owner.ty!=0 && param.ty==owner.ty: OWN else: _type(sm,param.ty)
   if t==0: return none
   value=w.m.param(t); w.locals[i]=value
  outer=Cycle{stop=ABSENT skip=ABSENT}

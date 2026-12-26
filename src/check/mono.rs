@@ -432,7 +432,7 @@ impl Checker<'_> {
         let ns = match st {
             Stmt::Assign { target, op, value } => Stmt::Assign { target: self.clone_expr(a, target, mi, s), op, value: self.clone_expr(a, value, mi, s) },
             Stmt::IncDec { target, inc } => Stmt::IncDec { target: self.clone_expr(a, target, mi, s), inc },
-            Stmt::DeclVar { name, ty, value } => Stmt::DeclVar { name, ty: self.subst_te(&ty, mi, s), value: value.map(|v| self.clone_expr(a, v, mi, s)) },
+            Stmt::DeclVar { name, ty, value } => Stmt::DeclVar { name, ty: ty.map(|t| self.subst_te(&t, mi, s)), value: value.map(|v| self.clone_expr(a, v, mi, s)) },
             Stmt::Expr(e) => Stmt::Expr(self.clone_expr(a, e, mi, s)),
             Stmt::Return(v) => Stmt::Return(v.map(|e| self.clone_expr(a, e, mi, s))),
             Stmt::Guard { cond, action } => Stmt::Guard { cond: self.clone_expr(a, cond, mi, s), action: match action { GuardAction::Return(v) => GuardAction::Return(v.map(|e| self.clone_expr(a, e, mi, s))), o => o } },

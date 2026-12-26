@@ -25,6 +25,31 @@ impl Parser<'_> {
         }
     }
 
+    fn expr_terminates(&self, eid: ExprId) -> bool {
+        match self.arena.get_expr(eid).0 {
+            Expr::Call { callee, args, .. } => match self.arena.get_expr(*callee).0 {
+                Expr::Ident(s) if s == "trap" || s == "exit" => true,
+                Expr::Ident(s) if s == "assert" => args.len() == 1 && args[0].name.is_none() && matches!(self.arena.get_expr(args[0].value).0, Expr::Bool(false)),
+                _ => false,
+            },
+            Expr::IfExpr { then_body, elifs, else_body, .. } => !else_body.is_empty() && self.block_terminates(then_body) && self.block_terminates(else_body) && elifs.iter().all(|(_, _, b)| self.block_terminates(b)),
+            Expr::MatchExpr { arms, .. } => !arms.is_empty() && arms.iter().all(|a| self.block_terminates(&a.body)),
+            Expr::Trust { body, .. } => self.block_terminates(body),
+            _ => false,
+        }
+    }
+
+    pub(super) fn block_terminates(&self, stmts: &[StmtId]) -> bool {
+        stmts.iter().rev().any(|&sid| match self.arena.get_stmt(sid).0 {
+            Stmt::Return(_) | Stmt::Fail(_) | Stmt::Break | Stmt::Continue => true,
+            Stmt::Expr(e) => self.expr_terminates(*e),
+            Stmt::Trust { body, .. } => self.block_terminates(body),
+            Stmt::If { then_body, elifs, else_body, .. } => !else_body.is_empty() && self.block_terminates(then_body) && self.block_terminates(else_body) && elifs.iter().all(|(_, _, b)| self.block_terminates(b)),
+            Stmt::Match { arms, .. } => !arms.is_empty() && arms.iter().all(|a| self.block_terminates(&a.body)),
+            _ => false,
+        })
+    }
+
     fn unpack_comma(&mut self, before: usize) -> bool {
         let Some((Stmt::Unpack { names, value, .. }, span)) = self.arena.stmts.last() else { return false };
         let ends = |i| matches!(self.peek(i).kind, TokKind::Newline | TokKind::Semi | TokKind::Dedent | TokKind::RBrace | TokKind::Eof);
@@ -192,6 +217,90 @@ impl Parser<'_> {
         None
     }
 
+    fn starts_local_binding(&self, off: usize) -> bool {
+        if !matches!(self.peek(off).kind, TokKind::Ident(_)) { return false; }
+        matches!(self.peek(off + 1).kind, TokKind::Eq | TokKind::ColonEq | TokKind::Colon)
+            || (self.peek(off + 1).ws_before && self.starts_type_at(self.pos + off + 1))
+    }
+
+    /// Accept an optional binding or recover a misplaced local prefix with a delete fix.
+    pub(super) fn strip_local_prefix(&mut self, start: &mut Span) -> Option<StmtId> {
+        let (is_let, has_mut, next_off) = match &self.cur().kind {
+            TokKind::Mut if self.starts_local_binding(1) => (false, true, 1usize),
+            TokKind::Ident(s) if s == "let" => {
+                if self.peek(1).kind == TokKind::Mut && self.starts_local_binding(2) {
+                    (true, true, 2)
+                } else if self.starts_local_binding(1) {
+                    (true, false, 1)
+                } else {
+                    return None;
+                }
+            }
+            _ => return None,
+        };
+        let sp = self.cur().span;
+        let next = self.peek(next_off).span;
+        let has_colon = self.peek(next_off + 1).kind == TokKind::Colon;
+        let prev_end = self.peek(next_off - 1).span.end;
+        let mut plain = None;
+        if is_let && !has_mut && self.peek(2).kind == TokKind::Eq
+            && !matches!(self.peek(3).kind, TokKind::Newline | TokKind::Semi | TokKind::Dedent | TokKind::RBrace | TokKind::Eof)
+        {
+            match self.try_let_else(sp) { Ok(sid) => return Some(sid), Err(rhs) => plain = Some(rhs) }
+        }
+        let msg = if is_let {
+            "ordinary locals do not use 'let' or 'mut'. Write 'x = ...'"
+        } else {
+            "locals in qq are mutable by default: write 'x = ...'"
+        };
+        let mut old = String::new();
+        if is_let { old.push_str("let"); }
+        if is_let && has_mut {
+            let gap = self.peek(1).span.start.saturating_sub(sp.end) as usize;
+            for _ in 0..gap { old.push(' '); }
+            old.push_str("mut");
+        } else if !is_let {
+            old.push_str("mut");
+        }
+        let tail = next.start.saturating_sub(prev_end) as usize;
+        for _ in 0..tail { old.push(' '); }
+        // Only attach an automatic fix when tokens sit on one line with plain ASCII spaces.
+        if next.start > sp.start && old.len() == (next.start - sp.start) as usize && !has_colon && !self.in_inline_if() {
+            self.diags.error_fix("E010", sp, msg, Fix { line: 0, at: sp.start as usize, old, new: String::new() });
+        } else {
+            self.diags.error("E010", sp, msg);
+        }
+        if let Some((cond, init)) = plain {
+            let value = self.finish_bound_else(cond, init, false);
+            return Some(self.stmt(Stmt::Expr(value), sp));
+        }
+        self.bump();
+        if is_let && has_mut { self.bump(); }
+        if has_colon {
+            self.recover_line();
+            let z = self.expr(Expr::Int(0), *start);
+            return Some(self.stmt(Stmt::Expr(z), *start));
+        }
+        *start = self.cur().span;
+        None
+    }
+
+    // A nested if consumes its own else. Keep the parsed initializer for prefix recovery.
+    pub(super) fn try_let_else(&mut self, start: Span) -> Result<StmtId, (ExprId, Span)> {
+        self.bump();
+        let name = self.expect_ident("variable name").0;
+        self.bump();
+        let cond = self.parse_expr();
+        let init = self.arena.get_expr(cond).1;
+        if !self.at(&TokKind::Else) || !matches!(self.peek(1).kind, TokKind::Colon | TokKind::LBrace) {
+            return Err((cond, init));
+        }
+        let value = self.finish_bound_else(cond, init, true);
+        // Keep an owning wildcard live for cleanup without introducing a readable name.
+        let name = if name == "_" { "$discard".into() } else { name };
+        Ok(self.stmt(Stmt::DeclVar { name, ty: None, value: Some(value) }, start))
+    }
+
     /// Parses typed local declarations (`buf byte[4] = [1, 2, 3, 4]`, `x *T = ...`,
     /// `x []u8`, `x ?[]u8`, `x mod.S = ...`, `x Vec<u64>`).
     pub(super) fn try_parse_typed_decl(&mut self, start: Span, scoped: bool) -> Option<StmtId> {
@@ -206,10 +315,10 @@ impl Parser<'_> {
         if self.diags.items.len() != mark.diags_len { self.restore(mark); return None; }
         if self.eat(&TokKind::Eq) {
             let value = Some(self.parse_assigned_value());
-            return Some(self.stmt(Stmt::DeclVar { name, ty, value }, start));
+            return Some(self.stmt(Stmt::DeclVar { name, ty: Some(ty), value }, start));
         }
         if !scoped && !star_spaced_rhs && self.at_stmt_end() {
-            return Some(self.stmt(Stmt::DeclVar { name, ty, value: None }, start));
+            return Some(self.stmt(Stmt::DeclVar { name, ty: Some(ty), value: None }, start));
         }
         self.restore(mark);
         None

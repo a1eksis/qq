@@ -1,4 +1,3 @@
-use crate::ast::{Expr, Stmt, StmtId};
 use crate::lexer::TokKind;
 use crate::span::{Fix, Span};
 
@@ -84,66 +83,6 @@ impl Parser<'_> {
             Fix { line: 0, at: sp.start as usize, old: "|".into(), new: " ".into() },
         );
         true
-    }
-
-    fn starts_local_binding(&self, off: usize) -> bool {
-        if !matches!(self.peek(off).kind, TokKind::Ident(_)) { return false; }
-        matches!(self.peek(off + 1).kind, TokKind::Eq | TokKind::ColonEq | TokKind::Colon)
-            || (self.peek(off + 1).ws_before && self.starts_type_at(self.pos + off + 1))
-    }
-
-    /// Checks for a misplaced `let [mut]` or local `mut` prefix and attaches a delete fix when valid.
-    /// Returns `Some(stmt)` if an `x: T` line was recovered, or `None` after stripping the prefix.
-    pub(super) fn strip_local_prefix(&mut self, start: &mut Span) -> Option<StmtId> {
-        let (is_let, has_mut, next_off) = match &self.cur().kind {
-            TokKind::Mut if self.starts_local_binding(1) => (false, true, 1usize),
-            TokKind::Ident(s) if s == "let" => {
-                if self.peek(1).kind == TokKind::Mut && self.starts_local_binding(2) {
-                    (true, true, 2)
-                } else if self.starts_local_binding(1) {
-                    (true, false, 1)
-                } else {
-                    return None;
-                }
-            }
-            _ => return None,
-        };
-        let sp = self.cur().span;
-        let next = self.peek(next_off).span;
-        let has_colon = self.peek(next_off + 1).kind == TokKind::Colon;
-        let msg = if is_let {
-            "locals in qq do not use 'let' or 'mut': write 'x = ...'"
-        } else {
-            "locals in qq are mutable by default: write 'x = ...'"
-        };
-        let mut old = String::new();
-        if is_let { old.push_str("let"); }
-        if is_let && has_mut {
-            let gap = self.peek(1).span.start.saturating_sub(sp.end) as usize;
-            for _ in 0..gap { old.push(' '); }
-            old.push_str("mut");
-        } else if !is_let {
-            old.push_str("mut");
-        }
-        let prev_end = self.peek(next_off - 1).span.end;
-        let tail = next.start.saturating_sub(prev_end) as usize;
-        for _ in 0..tail { old.push(' '); }
-        // Only attach an automatic fix when tokens sit on one line with plain ASCII spaces.
-        if next.start > sp.start && old.len() == (next.start - sp.start) as usize && !has_colon {
-            self.diags.error_fix("E010", sp, msg, Fix { line: 0, at: sp.start as usize, old, new: String::new() });
-        } else {
-            self.diags.error("E010", sp, msg);
-        }
-        self.bump();
-        if is_let && has_mut { self.bump(); }
-        if has_colon {
-            // Skip `x: T = ...` so the parser does not emit secondary cascade errors on `:`.
-            self.recover_line();
-            let z = self.expr(Expr::Int(0), *start);
-            return Some(self.stmt(Stmt::Expr(z), *start));
-        }
-        *start = self.cur().span;
-        None
     }
 
     pub(super) fn check_stmt_trailing_habit(&mut self) {

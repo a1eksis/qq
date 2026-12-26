@@ -126,31 +126,6 @@ impl Parser<'_> {
         else { matches!(self.peek(i).kind, TokKind::Dedent | TokKind::Eof) }
     }
 
-    fn expr_terminates(&self, eid: ExprId) -> bool {
-        match self.arena.get_expr(eid).0 {
-            Expr::Call { callee, args, .. } => match self.arena.get_expr(*callee).0 {
-                Expr::Ident(s) if s == "trap" || s == "exit" => true,
-                Expr::Ident(s) if s == "assert" => args.len() == 1 && args[0].name.is_none() && matches!(self.arena.get_expr(args[0].value).0, Expr::Bool(false)),
-                _ => false,
-            },
-            Expr::IfExpr { then_body, elifs, else_body, .. } => !else_body.is_empty() && self.block_terminates(then_body) && self.block_terminates(else_body) && elifs.iter().all(|(_, _, b)| self.block_terminates(b)),
-            Expr::MatchExpr { arms, .. } => !arms.is_empty() && arms.iter().all(|a| self.block_terminates(&a.body)),
-            Expr::Trust { body, .. } => self.block_terminates(body),
-            _ => false,
-        }
-    }
-
-    fn block_terminates(&self, stmts: &[StmtId]) -> bool {
-        stmts.iter().rev().any(|&sid| match self.arena.get_stmt(sid).0 {
-            Stmt::Return(_) | Stmt::Fail(_) | Stmt::Break | Stmt::Continue => true,
-            Stmt::Expr(e) => self.expr_terminates(*e),
-            Stmt::Trust { body, .. } => self.block_terminates(body),
-            Stmt::If { then_body, elifs, else_body, .. } => !else_body.is_empty() && self.block_terminates(then_body) && self.block_terminates(else_body) && elifs.iter().all(|(_, _, b)| self.block_terminates(b)),
-            Stmt::Match { arms, .. } => !arms.is_empty() && arms.iter().all(|a| self.block_terminates(&a.body)),
-            _ => false,
-        })
-    }
-
     fn wrap_opt_else(&mut self, cond: ExprId, else_body: Vec<StmtId>, start: Span) -> ExprId {
         let v = self.expr(Expr::Ident("$v".into()), start);
         let then_body = vec![self.stmt(Stmt::Expr(v), start)];
@@ -160,10 +135,19 @@ impl Parser<'_> {
     pub(super) fn parse_bound_value(&mut self) -> ExprId {
         let start = self.cur().span;
         let cond = self.parse_expr();
+        self.finish_bound_else(cond, start, false)
+    }
+
+    pub(super) fn finish_bound_else(&mut self, cond: ExprId, start: Span, binding: bool) -> ExprId {
         let indented = self.at(&TokKind::Else) && !self.in_inline_if() && self.peek(1).kind == TokKind::Colon
             && self.peek(2).kind == TokKind::Newline && self.peek(3).kind == TokKind::Indent;
-        if indented { self.bump(); } else if !self.eat_guard_else() { self.check_stmt_trailing_habit(); return cond; }
-        let else_body = if indented || self.at(&TokKind::LBrace) {
+        if binding || indented {
+            self.bump();
+        } else if !self.eat_guard_else() {
+            self.check_stmt_trailing_habit();
+            return cond;
+        }
+        let else_body = if binding || indented || self.at(&TokKind::LBrace) {
             let esp = self.cur().span; let body = self.parse_block();
             if body.is_empty() { self.diags.error("E018", esp, "guard 'else' block cannot be empty"); }
             body

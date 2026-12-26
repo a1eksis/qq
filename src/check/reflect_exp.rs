@@ -279,7 +279,7 @@ impl Checker<'_> {
                     out.push(wrap_scope(arena, eb, span));
                     return true;
                 }
-                let ty2 = self.rf_expand_te(&ty, ec);
+                let ty2 = ty.map(|t| self.rf_expand_te(&t, ec));
                 let v2 = value.map(|e| self.rf_expand_expr(arena, e, ec, lim));
                 ec.scope.push(name.clone());
                 out.push(arena.stmt(Stmt::DeclVar { name, ty: ty2, value: v2 }, span));

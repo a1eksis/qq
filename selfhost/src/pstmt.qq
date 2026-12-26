@@ -151,17 +151,6 @@ _guard_else(p *Parser) bool:
  if !p.at(TK_ELSE): return false
  k = p.peek_kind(1)
  k != TK_COLON && !(p.in_inline_if && (k==TK_LBRACE || _else_if_at(p,p.pos))) && p.eat(TK_ELSE)
-_if_terms(p *Parser, id uint) bool:
- d = p.ctx.ifs[id]
- if d.eb_n == 0 || !_blk_terms(p, d.th_s, d.th_n) || !_blk_terms(p, d.eb_s, d.eb_n): return false
- for i..d.el_n { el = p.ctx.elifs[d.el_s + i]; if !_blk_terms(p, el.b_s, el.b_n): return false }
- true
-
-_match_terms(p *Parser, s, n uint) bool:
- if n == 0: return false
- for i..n { ar = p.ctx.arms[s + i]; if !_blk_terms(p, ar.b_s, ar.b_n): return false }
- true
-
 _trust_has_cont(p *Parser) bool:
  t = p.peek(1); arena = t.kind == TK_IDENT && t.text == "arena"
  i=phead.after_brace(p,if arena: 2 else: 1) else return false
@@ -184,30 +173,6 @@ _try_else_trap(p *Parser) uint:
  st = mk_s(SK_EXPR, p.file, t0.line, t0.col); st.a = add_e(p.ctx, ex)
  add_s(p.ctx, st)
 
-_expr_terms(p *Parser, eid uint) bool:
- ex = p.ctx.exprs[eid]; k = ex.kind
- if k == EK_CALL:
-  ce = p.ctx.exprs[ex.a]
-  if ce.kind != EK_IDENT: return false
-  if ce.s == "trap" || ce.s == "exit": return true
-  if ce.s == "assert" && ex.ival == 1 { a0 = p.ctx.cargs[ex.d]; ae = p.ctx.exprs[a0.val]; return !a0.has_name && ae.kind == EK_BOOL && !ae.flag }
-  return false
- if k == EK_IF: return _if_terms(p, ex.a)
- if k == EK_MATCH: return _match_terms(p, ex.b, ex.c)
- if k == EK_TRUST: return _blk_terms(p, ex.a, ex.b)
- false
-
-_blk_terms(p *Parser, s, n uint) bool:
- i = n
- while i > 0:
-  i--; st = p.ctx.stmts[p.ctx.ids[s + i]]; k = st.kind
-  if k in SK_RETURN, SK_FAIL, SK_BREAK, SK_CONT: return true
-  if k == SK_EXPR && _expr_terms(p, st.a): return true
-  if k == SK_TRUST && _blk_terms(p, st.a, st.b): return true
-  if k == SK_IF && _if_terms(p, st.a): return true
-  if k == SK_MATCH && _match_terms(p, st.b, st.c): return true
- false
-
 _wrap_opt_else(p *Parser, cond uint, eb Span) uint uses alloc:
  ln = p.ctx.exprs[cond].line; col = p.ctx.exprs[cond].col
  v = mk_e(EK_IDENT, p.file, ln, col); v.s = "$v"
@@ -217,10 +182,10 @@ _wrap_opt_else(p *Parser, cond uint, eb Span) uint uses alloc:
  p.ctx.ifs.push(IfData{bind="$v" has_bind=true cond th_s=th.s th_n=1 eb_s=eb.s eb_n=eb.n})
  add_e(p.ctx, ex)
 
-finish_bound_else(p *Parser, cond uint) uint uses alloc mem io:
+finish_bound_else(p *Parser, cond uint, binding bool=false) uint uses alloc mem io:
  indented = !p.in_inline_if && p.peek_kind(1)==TK_COLON && p.peek_kind(2)==TK_NL && p.peek_kind(3)==TK_INDENT
- if indented { p.pos++ } elif !_guard_else(p): return cond
- if indented || p.at(TK_LBRACE):
+ if binding || indented { p.pos++ } elif !_guard_else(p): return cond
+ if binding || indented || p.at(TK_LBRACE):
   et = p.cur(); eb = parse_block(p)
   if eb.n == 0: err_code(p.ctx, "E018", p.file, et.line, et.col, "guard 'else' block cannot be empty")
   return _wrap_opt_else(p, cond, eb)
@@ -230,6 +195,15 @@ finish_bound_else(p *Parser, cond uint) uint uses alloc mem io:
   if k in TK_RETURN,TK_BREAK,TK_CONTINUE: exit = parse_stmt(p)
   else: exit = phead.failure(p)
  eb = p.one_id(exit); _wrap_opt_else(p, cond, eb)
+
+// A nested if takes its own else. Keep the initializer for prefix recovery.
+pkg try_let_else(p *Parser, ln, col uint) (uint,uint) uses alloc mem io:
+ p.bump(); name=p.bump_str(); p.bump()
+ cond=pexpr.parse_expr(p)
+ if !p.at(TK_ELSE) || !(p.peek_kind(1) in TK_COLON,TK_LBRACE): return (NO,cond)
+ value=finish_bound_else(p,cond,true)
+ // Keep an owning wildcard live for cleanup without introducing a readable name.
+ (_mk_ss(p,SK_DECL,ln,col,NO,value,if name=="_": "$discard" else: name),NO)
 
 parse_bound_value(p *Parser) uint uses alloc mem io:
  cond = pexpr.parse_expr(p)
@@ -254,9 +228,10 @@ _assigned_value(p *Parser) uint uses alloc mem io:
 
 _parse_expr_stmt(p *Parser, ln, col uint, scoped bool=false) uint:
  if !scoped:
-  lp = diag_hints.strip_local_binding_prefix(p)
-  if lp == 2 { z = p.bad_e(); return _mk_s(p, SK_EXPR, ln, col, z, 0, 0) }
-  if lp == 1 { ln = p.cur_line(); col = p.cur_col() }
+  before = p.pos
+  sid = diag_hints.strip_local_binding_prefix(p)
+  if sid != NO: return sid
+  if p.pos != before { ln = p.cur_line(); col = p.cur_col() }
  if !p.pending_eq && p.pos + 1 < p.toks.len && p.toks.ptr[p.pos].kind == TK_IDENT:
   t1 = &p.toks.ptr[p.pos + 1]
   if t1.kind == TK_COMMA { up = _try_unpack(p, ln, col); if up != NO: return up }
@@ -288,7 +263,7 @@ _parse_expr_stmt(p *Parser, ln, col uint, scoped bool=false) uint:
    if p.at_val_tail():
     if bd.n == 0: err_code(p.ctx, "E018", p.file, et.line, et.col, "guard 'else' block cannot be empty")
     we = _wrap_opt_else(p, lhs, bd); return _mk_s(p, SK_EXPR, ln, col, we, 0, 0)
-   if !_blk_terms(p, bd.s, bd.n): err_code(p.ctx, "E018", p.file, et.line, et.col, "guard 'else' block must exit via return, fail, break, or continue")
+   if !pcond.block_terms(p, bd.s, bd.n): err_code(p.ctx, "E018", p.file, et.line, et.col, "guard 'else' block must exit via return, fail, break, or continue")
    id = p.ctx.ifs.len; p.ctx.ifs.push(IfData{cond=lhs eb_s=bd.s eb_n=bd.n})
    return _mk_s(p, SK_IF, ln, col, id, 0, 0)
   tr = _try_else_trap(p)

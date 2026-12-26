@@ -12,6 +12,41 @@ at_cond_as_bind(p *Parser) bool:
  t2 = p.peek(2)
  t2.kind == TK_COLON || t2.kind == TK_LBRACE || (t2.kind == TK_IDENT && t2.text == "inv")
 
+_if_terms(p *Parser, id uint) bool:
+ d = p.ctx.ifs[id]
+ if d.eb_n == 0 || !block_terms(p, d.th_s, d.th_n) || !block_terms(p, d.eb_s, d.eb_n): return false
+ for i..d.el_n { el = p.ctx.elifs[d.el_s + i]; if !block_terms(p, el.b_s, el.b_n): return false }
+ true
+
+_match_terms(p *Parser, s, n uint) bool:
+ if n == 0: return false
+ for i..n { ar = p.ctx.arms[s + i]; if !block_terms(p, ar.b_s, ar.b_n): return false }
+ true
+
+_expr_terms(p *Parser, eid uint) bool:
+ ex = p.ctx.exprs[eid]; k = ex.kind
+ if k == EK_CALL:
+  ce = p.ctx.exprs[ex.a]
+  if ce.kind != EK_IDENT: return false
+  if ce.s == "trap" || ce.s == "exit": return true
+  if ce.s == "assert" && ex.ival == 1 { a0 = p.ctx.cargs[ex.d]; ae = p.ctx.exprs[a0.val]; return !a0.has_name && ae.kind == EK_BOOL && !ae.flag }
+  return false
+ if k == EK_IF: return _if_terms(p, ex.a)
+ if k == EK_MATCH: return _match_terms(p, ex.b, ex.c)
+ if k == EK_TRUST: return block_terms(p, ex.a, ex.b)
+ false
+
+pkg block_terms(p *Parser, s, n uint) bool:
+ i = n
+ while i > 0:
+  i--; st = p.ctx.stmts[p.ctx.ids[s + i]]; k = st.kind
+  if k in SK_RETURN, SK_FAIL, SK_BREAK, SK_CONT: return true
+  if k == SK_EXPR && _expr_terms(p, st.a): return true
+  if k == SK_TRUST && block_terms(p, st.a, st.b): return true
+  if k == SK_IF && _if_terms(p, st.a): return true
+  if k == SK_MATCH && _match_terms(p, st.b, st.c): return true
+ false
+
 parse_cond(p *Parser) CondBind uses alloc mem io:
  if !p.pending_eq && p.pos + 2 < p.toks.len && p.toks.ptr[p.pos].kind == TK_IDENT && p.toks.ptr[p.pos + 1].kind == TK_COMMA:
   j=p.pos; tuple=false

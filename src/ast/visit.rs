@@ -93,7 +93,11 @@ pub(crate) trait Visit<'a> {
                     if *op == AssignOp::Set && let Expr::Ident(n) = self.arena().get_expr(*target).0 { self.assign_typed(n, self.literal_type(*value)); }
                     else { self.expr(*target); }
                 }
-                Stmt::DeclVar { name, value, ty } => { self.ty(ty); if let Some(v) = value { self.expr(*v); } self.bind_typed(name, Some(ty)); }
+                Stmt::DeclVar { name, value, ty } => {
+                    if let Some(t) = ty { self.ty(t); }
+                    if let Some(v) = value { self.expr(*v); }
+                    self.bind_typed(name, ty.as_ref());
+                }
                 Stmt::UseBind { name, value } => { self.expr(*value); self.bind_typed(name, self.literal_type(*value)); }
                 Stmt::Unpack { names, value, shadow } => {
                     self.expr(*value);

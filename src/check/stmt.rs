@@ -207,17 +207,7 @@ impl Checker<'_> {
                 if !self.types.can_widen(t, exp) && (self.fits_result(arena, *e, t, inner) || self.is_owner_view(t, exp)) { return inner; }
                 return t;
             }
-            Stmt::DeclVar { name, ty, value } => {
-                let vt = self.resolve_type_ctx(arena, ctx, ty, span);
-                if ctx.report && vt == self.types.void { self.diags.error("E116", span, "local cannot have type void"); }
-                if let Some(v) = value {
-                    self.check_initializer(arena, ctx, *v, Some(vt), span);
-                } else if self.ty_has_no_empty(ctx.module, vt, &mut Vec::new()) {
-                    ctx.used_effects = ctx.used_effects.union(Effects::MEM);
-                }
-                ctx.bind(name, vt, self.fn_value_kind(arena, ctx, *value, vt));
-                if ctx.report { self.stmt_var_ty.insert(sid, vt); }
-            }
+            Stmt::DeclVar { name, ty, value } => self.check_local_decl(arena, ctx, sid, name, ty.as_ref(), *value),
             Stmt::Assign { target, op, value } => self.check_assign(arena, ctx, *target, *op, *value, (span, prior)),
             Stmt::IncDec { target, inc } => {
                 let before = self.diags.items.len();

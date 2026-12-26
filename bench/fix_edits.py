@@ -381,8 +381,14 @@ tick(x uint) uint { if x==FLAG:{ x++ }; x }
     verify('main():\n @x = 1\n _=x\n', "", old="mut ")
     verify('@add(a, b uint) uint: a + b\nmain(): _=add(1, 2)\n', "", old="func ")
     verify('f(x uint):\n match x:\n  1: _=x\n  _@\n', ": {}", old=":")
-    # Parser fixes are withheld when the reconstructed prefix differs from source.
-    for raw in (b"func\tadd(a uint) uint: a\n", b"f():\n let\tmut x=1\n _=x\n"):
+    # Removing this prefix would give the binding's else to the enclosing if.
+    inline = b"f(o ?uint,b bool) uint:\n if b: let x=o else: return 4\n 5\n"
+    path.write_bytes(inline)
+    for q in filter(None, (qq, stage0)):
+        assert report(q, 0, "--fix") == {"ok": True}
+        assert path.read_bytes() == inline
+    # Withhold ambiguous inline edits and prefixes with mismatched whitespace.
+    for raw in (inline.replace(b"let x", b"let mut x"), b"func\tadd(a uint) uint: a\n", b"f():\n let\tmut x=1\n _=x\n"):
         path.write_bytes(raw)
         for q in filter(None, (qq, stage0)):
             plain = report(q, 1)

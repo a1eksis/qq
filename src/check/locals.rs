@@ -3,8 +3,9 @@
 use super::collect::Checker;
 use super::fx::{BindingKind, FnCtx, FxHasher, FxMap, FxSet, NO_TY, ScopeBinding};
 use super::{Checked, ExprRes, FnSig};
-use crate::ast::{Arena, Expr, ExprId};
-use crate::types::{FnId, Ty, TyId};
+use crate::ast::{Arena, Expr, ExprId, StmtId, TypeExpr};
+use crate::span::Level;
+use crate::types::{Effects, FnId, Ty, TyId};
 use std::hash::Hasher;
 use std::collections::HashMap;
 
@@ -53,6 +54,41 @@ impl FnValues {
 }
 
 impl Checker<'_> {
+    pub(super) fn check_local_decl(&mut self, arena: &Arena, ctx: &mut FnCtx, sid: StmtId, name: &str, ty: Option<&TypeExpr>, value: Option<ExprId>) {
+        let (vt, kind) = if let Some(ty) = ty {
+            let span = arena.get_stmt(sid).1;
+            let vt = self.resolve_type_ctx(arena, ctx, ty, span);
+            if ctx.report && vt == self.types.void { self.diags.error("E116", span, "local cannot have type void"); }
+            if let Some(v) = value {
+                self.check_initializer(arena, ctx, v, Some(vt), span);
+            } else if self.ty_has_no_empty(ctx.module, vt, &mut Vec::new()) {
+                ctx.used_effects = ctx.used_effects.union(Effects::MEM);
+            }
+            (vt, self.fn_value_kind(arena, ctx, value, vt))
+        } else {
+            let v = value.expect("let binding has an initializer");
+            let vt = self.check_let_else(arena, ctx, v);
+            (vt, self.binding_kind(arena, ctx, v, vt))
+        };
+        ctx.bind(name, vt, kind);
+        if ctx.report { self.stmt_var_ty.insert(sid, vt); }
+    }
+
+    // Bind the name only after checking both the initializer and the exit.
+    fn check_let_else(&mut self, arena: &Arena, ctx: &mut FnCtx, value: ExprId) -> TyId {
+        let before = self.diags.items.len();
+        let vt = self.check_expr(arena, ctx, value, None);
+        if vt == self.types.void { return self.value_error(ctx, arena.get_expr(value).1); }
+        if ctx.report && !self.diags.items[before..].iter().any(|d| d.level == Level::Error)
+            && let Expr::IfExpr { else_body, .. } = arena.get_expr(value).0
+            && let Some(&first) = else_body.first()
+            && !self.stmts_diverge(arena, else_body)
+        {
+            self.diags.error("E018", arena.get_stmt(first).1, "the 'else' block of a 'let' binding must exit");
+        }
+        vt
+    }
+
     fn named_fn_value(&self, arena: &Arena, id: ExprId) -> bool {
         matches!(self.expr_res.get(&id), Some(ExprRes::FnVal(_)))
             && !matches!(arena.get_expr(id).0, Expr::Lambda { .. })

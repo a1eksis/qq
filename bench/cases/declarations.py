@@ -646,6 +646,78 @@ f() uses alloc:
             ("slice", "f(v *vec.Vec<cell.Cell<uint[4]>>,s const []cell.Cell<uint[4]>) uses alloc: v.extend_slice(s)"),
         )
     ],
+    Case("let_else_optional", "cap", "run", "pass",
+         """first<T>(x ?T,d T) T:
+ let x=x else: return d
+ x
+next(p *uint,ok bool) ?uint:
+ *p+=1
+ if ok: 9 else: none
+read(x uint,p *uint,ok bool) uint:
+ if true:
+  let x=next(p,ok) else:
+   *p+=8
+   return x+1
+  assert(x==9)
+ x
+main():
+ calls=0
+ assert(read(3,&calls,true)==3 && calls==1)
+ assert(read(3,&calls,false)==4 && calls==10)
+ assert(first<str>("a","b")=="a" && first<uint>(none,7)==7)
+ o ?uint=none
+ legacy=o else { 7 }
+ assert(legacy==7)
+""", profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True),
+    Case("let_else_cleanup", "cap", "run", "pass",
+         """mut closed=0
+struct Owner: n uint
+Owner.close() uses state: closed+=n
+make(n uint) ?Owner:
+ if n==0: return none
+ Owner{n}
+take(n uint) uint uses state:
+ tmp=make(n)
+ let v=tmp else: return 0
+ v.n
+discard(o ?Owner) uses state: let _=o else: return
+main() uses state panic:
+ assert(take(3)==3 && closed==3)
+ assert(take(0)==0 && closed==3)
+ discard(Owner{4})
+ discard(none)
+ assert(closed==7)
+""", profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True),
+    Case("let_else_inline", "cap", "run", "pass",
+         """f(o ?uint,b bool) uint:
+ if b: let _=o else: return 4
+ 5
+main():
+ assert(f(none,true)==4 && f(3,false)==5)
+""", profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True),
+    Case("let_else_discard", "cap", "check", "err:E108",
+         "f(o ?uint) uint { let _=o else: return 4; _ }\n", selfhost_strict=True),
+    Case("let_else_pointer_return", "cap", "check", "err:E122",
+         """bad(incoming *uint) *uint:
+ x=1
+ let p=(&x as ?*uint) else: return incoming
+ p
+""", selfhost_strict=True),
+    Case("let_else_value", "cap", "check", "err:E018",
+         "f(o ?uint) uint { let x=o else { 7 }; x }\n",
+         must_contain=("must exit",), selfhost_strict=True),
+    Case("let_else_partial", "cap", "check", "err:E116",
+         "f(o ?uint,b bool) uint { let x=o else { if b: return 1 }; x }\n",
+         selfhost_strict=True),
+    Case("let_else_scope", "cap", "check", "err:E108",
+         "f(o ?uint) uint { let x=o else: return x; x }\n",
+         selfhost_strict=True),
+    Case("let_else_scalar", "cap", "check", "err:E116",
+         "f(o bool) bool { let x=o else: return false; x }\n",
+         must_contain=("requires an optional",), selfhost_strict=True),
+    Case("let_else_void", "cap", "check", "err:E116",
+         "f(o ?void) { let x=o else: return; _=x }\n",
+         must_contain=("must produce a value",), selfhost_strict=True),
     # D3: transfer-habit diagnostics and zero false positives on valid identifiers.
     Case("d3_valid_contextual_names", "cap", "run", "pass",
          """import std/str

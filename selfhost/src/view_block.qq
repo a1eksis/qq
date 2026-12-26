@@ -309,6 +309,22 @@ _extract_binary_catch(use v *View,id uint) bool uses alloc:
  replacement=Replacement{id=child slot=tmp}
  true
 
+_let_else(use v *View,st Stmt,written bool):
+ with tree
+ b=ifs[exprs[st.b].a];name=st.s
+ discard=name=="$discard"
+ // A shadow can still refer to the outer binding on the failure path.
+ if !discard&&(v.known(name)||v.field(name)||has_name(globals.as_slice(),name)) {raw=true;return}
+ if !discard:
+  if lang==JS: v.put(if written: "let " else: "const ")
+  v.put(name);v.put(if lang==GO: " := " else: " = ");v.expr(b.cond);v.line(seen)
+ v.put(if lang==JS: "if (" else: "if ")
+ if discard: v.expr(b.cond,if lang==PY: 5 elif lang==JS: 8 else: 4)
+ else: v.put(name)
+ v.put(v.style(" is None"," === null)"," == nil"));v.begin()
+ _block(v,b.eb_s,b.eb_n);v.end_block()
+ if !discard: names.push(_binding(v,name,st.b,NO))
+
 _block(use v *View,start,count uint,tail bool=false,bind str="",dest uint=NO):
  with tree
  mark=names.len;scope=view_scope.State{}
@@ -361,6 +377,7 @@ _block(use v *View,start,count uint,tail bool=false,bind str="",dest uint=NO):
    if st.a!=NO {v.put(" ");v.expr(st.a,expected=return_ty)}
    replacement=saved
   elif k==SK_ASSIGN: _assign(v,st,written)
+  elif k==SK_DECL&&st.a==NO: _let_else(v,st,written)
   elif k==SK_DECL {names.push(Binding{name=st.s ty=view_names.local_type(v,st) initial=st.b has_initial=st.b!=NO});view_lit.declaration(v,st,written)}
   elif k==SK_IF: _branch(v,ifs[st.a],last,dest)
   elif k==SK_MATCH: view_match.render(v,st.a,st.b,st.c,last,dest)

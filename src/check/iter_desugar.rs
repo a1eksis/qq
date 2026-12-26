@@ -127,7 +127,7 @@ fn bind_iter_owner(arena: &mut Arena, scope: &mut Vec<StmtId>, source: IterOwner
     let mut body = Vec::new();
     let read = if arm.is_some() || fallback.is_some() {
         let ty = TypeExpr::Named(format!("__rf${}", ty.0));
-        scope.push(arena.stmt(Stmt::DeclVar { name: name.clone(), ty, value: None }, span));
+        scope.push(arena.stmt(Stmt::DeclVar { name: name.clone(), ty: Some(ty), value: None }, span));
         if let Some(rhs) = fallback { return bind_fallback(arena, value, parent, rhs, name, span); }
         bind_local(arena, &mut body, name, value, span)
     } else {

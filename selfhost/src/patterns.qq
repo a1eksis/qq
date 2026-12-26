@@ -308,3 +308,26 @@ binding_dest(sc *safety_state.SCtx,id uint,bind bool) byte:
  sm=sc.sm; k=sm.ctx.exprs[id].kind
  if !(k in EK_IF,EK_MATCH,EK_TRY,EK_CATCH,EK_COALESCE,EK_TRUST,EK_CALL): return drop_live.DEST_READ
  if sc.sum.is_move_expr(sm,id): drop_live.DEST_MOVE else: drop_live.DEST_READ
+
+pkg check_local_decl(fc *chk.FnCtx, sid uint, st Stmt) uses alloc mem io:
+ vt = NO
+ if st.a == NO: vt = _check_let_else(fc, st.b)
+ else:
+  vt = mono.resolve_ty(fc.sm, fc.module, st.a, fc.sub_s, fc.sub_n, st.file, st.line, st.col, fc.report)
+  if vt == T_VOID && fc.report: err_code(fc.sm.ctx, "E116", st.file, st.line, st.col, "local cannot have type void")
+  if st.b != NO: ccall.check_initializer(fc, st.b, vt, st.file, st.line, st.col)
+  elif safety_chk.has_no_empty_std(fc.sm, fc.module, vt, 0): fc.eff |= EFF_MEM
+ vid = closure.define_local(fc, st.s, vt, st.b, st.a != NO)
+ fc.sm.sinfo[sid].var_id = vid
+ fc.sm.sinfo[sid].var_ty = vt
+
+_check_let_else(fc *chk.FnCtx, value uint) uint uses alloc mem io:
+ ctx=fc.sm.ctx; before=ctx.errs
+ vt=cexpr.check_expr(fc,value,NO)
+ if vt==T_VOID: return infer.value_error(fc,value)
+ if fc.report && ctx.errs==before:
+  d=ctx.ifs[ctx.exprs[value].a]
+  if d.eb_n>0 && !safety_util.block_exits(fc.sm,d.eb_s,d.eb_n):
+   st=ctx.stmts[ctx.ids[d.eb_s]]
+   err_code(ctx,"E018",st.file,st.line,st.col,"the 'else' block of a 'let' binding must exit")
+ vt

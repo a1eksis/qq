@@ -297,7 +297,8 @@ pub enum Stmt {
     },
     DeclVar {
         name: String,
-        ty: TypeExpr,
+        /// Absent for a contextual let binding with a required fallback exit.
+        ty: Option<TypeExpr>,
         value: Option<ExprId>,
     },
     Expr(ExprId),

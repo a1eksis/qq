@@ -157,7 +157,7 @@ impl Body<'_, '_> {
         let size = self.ck.types.layout(ty).size.max(1);
         let bytes = self.expr(Expr::Int(size), self.ck.types.u64_, None);
         let value = self.builtin(Builtin::Rt(RuntimeFn::Alloc), vec![bytes], env);
-        let local = self.stmt(Stmt::DeclVar { name: "env".into(), ty: TypeExpr::Named(format!("__rf${}", env.0)), value: Some(value) });
+        let local = self.stmt(Stmt::DeclVar { name: "env".into(), ty: Some(TypeExpr::Named(format!("__rf${}", env.0))), value: Some(value) });
         self.ck.stmt_var_ty.insert(local, env);
         let ptr = self.local("env".into(), env);
         self.exec(Builtin::Assert, vec![ptr]);

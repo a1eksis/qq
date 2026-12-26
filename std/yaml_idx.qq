@@ -113,6 +113,21 @@ _hws(s str, pos *uint):
 
 pkg ws_eol(s str,i uint) bool: _eol(s,i)||s[i]==' '||s[i]=='\t'
 
+pkg doc_marker(s str,i uint) bool:
+ i<=s.len&&s.len-i>=3&&(s[i..i+3] in "...","---")&&ws_eol(s,i+3)
+
+// Start immediately after a line break and keep the first nonempty line's margin.
+_quoted_blank_lines(s str,pos *uint) uint!bad_yaml:
+ nl=0
+ while *pos<s.len:
+  line=*pos; _hws(s,pos)
+  if *pos==s.len: break
+  if !_eol(s,*pos):
+   if *pos==line&&doc_marker(s,line): fail bad_yaml
+   break
+  _eat_nl(s,pos); nl++
+ nl
+
 pkg map_colon(s str,pos uint) ?uint:
  n=s.len;i=pos;if i>=n: return none
  if s[i]=='"'||s[i]=='\'':
@@ -227,8 +242,7 @@ pkg parse_dq(s str, pos *uint, pool *Buf) (uint, uint)!bad_yaml uses alloc:
    e = s[*pos]; *pos += 1
    if e == '\r' || e == '\n' {
     if e == '\r' && *pos < n && s[*pos] == '\n' { *pos += 1 }
-    _hws(s, pos); nl = 0
-    while *pos < n && _eol(s, *pos) { _eat_nl(s, pos); nl++; _hws(s, pos) }
+    nl = _quoted_blank_lines(s, pos)?
     for _..nl: pool.push_byte('\n')
     lim = pool.len
    }
@@ -248,8 +262,7 @@ pkg parse_dq(s str, pos *uint, pool *Buf) (uint, uint)!bad_yaml uses alloc:
      'n': '\n', 'v': 11, 'f': 12, 'r': '\r', 'e': 27, ' ': ' ', _: fail bad_yaml
     pool.push_byte(b); lim = pool.len
   elif c == '\r' || c == '\n':
-   trim_pool_hws(pool, lim); _eat_nl(s, pos); nl = 0
-   while *pos < n { _hws(s, pos); if *pos < n && _eol(s, *pos) { _eat_nl(s, pos); nl++ } else: break }
+   trim_pool_hws(pool, lim); _eat_nl(s, pos); nl = _quoted_blank_lines(s, pos)?
    if nl == 0: pool.push_byte(' ') else: for _..nl: pool.push_byte('\n')
    lim = pool.len
  fail bad_yaml
@@ -265,8 +278,7 @@ pkg parse_sq(s str, pos *uint, pool *Buf) (uint, uint)!bad_yaml uses alloc:
    if *pos + 1 < n && s[*pos + 1] == '\'' { pool.push_byte('\''); *pos += 2; lim = pool.len }
    else { *pos += 1; return (saved, pool.len - saved) }
   elif c == '\r' || c == '\n':
-   trim_pool_hws(pool, lim); _eat_nl(s, pos); nl = 0
-   while *pos < n { _hws(s, pos); if *pos < n && _eol(s, *pos) { _eat_nl(s, pos); nl++ } else: break }
+   trim_pool_hws(pool, lim); _eat_nl(s, pos); nl = _quoted_blank_lines(s, pos)?
    if nl == 0: pool.push_byte(' ') else: for _..nl: pool.push_byte('\n')
    lim = pool.len
  fail bad_yaml

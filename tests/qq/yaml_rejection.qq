@@ -74,3 +74,15 @@ test "YAML reserved scalar and key starts survive a write and parse cycle":
   keyed=round.get_path(key.as_str()) else { assert(false); return }
   scalar=round.get_path("plain") else { assert(false); return }
   assert(round.as_str(keyed)==value.as_str()&&round.as_str(scalar)==lead)
+
+test "quoted continuations exclude document markers at the start of a line":
+ for src in ["---\n\"\n---\n\"\n","---\n'\n...\n'\n","[\"a\\\r\n \t\r\n--- x\r\nz\"]","{k: 'x\r...\t# suffix\rz'}"]:
+  _=yaml.parse(src) !bad_yaml: continue
+  trap()
+ plain=yaml.parse("[\"a\n  ---\n...more\", 'b\r---text\r  ...']")?
+ assert(plain.as_str(plain.get_path("0")??999)=="a --- ...more")
+ assert(plain.as_str(plain.get_path("1")??999)=="b ---text ...")
+ escaped=yaml.parse("\"a\\\n   ---\\\r\n \t\r\n\\u002e.. b\"")?
+ assert(escaped.as_str(escaped.root())=="a---\n... b")
+ punct=yaml.parse("\"a\n---\"")?
+ assert(punct.as_str(punct.root())=="a ---")

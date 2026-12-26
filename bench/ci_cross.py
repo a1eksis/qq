@@ -12,6 +12,9 @@ Modes:
   --verify-windows --dir <dir>
       Executes win-x64 PE32+ binaries on real Windows (x64 or ARM64 via Prism).
 
+  --verify-windows-selfhost <qq.exe>
+      Runs the Windows Selfhost compiler and checks its direct and native output.
+
   --verify-windows-package <bundle>
       Uses an extracted Windows x64 SDK to check test and offline updater JSON, capture
       a child process, and link DLL and static C11 consumers.
@@ -603,6 +606,37 @@ def _verify_windows_capture(qq: Path, tmp: Path, env: dict[str, str]) -> int:
     return 0
 
 
+def cmd_verify_windows_selfhost(qq: Path) -> int:
+    if os.name != "nt":
+        print("error: --verify-windows-selfhost requires Windows", file=sys.stderr)
+        return 2
+    qq = qq.resolve()
+    if not qq.is_file():
+        raise AssertionError(f"Windows Selfhost: missing compiler {qq}")
+    if not shutil.which("clang.exe"):
+        raise AssertionError("Windows Selfhost native checks require clang.exe on PATH")
+    with tempfile.TemporaryDirectory(prefix="qq Windows CI ") as td:
+        tmp = Path(td).resolve()
+        env = dict(os.environ, QQ_STD=str(STD_DIR), QQ_CACHE=str(tmp / "cache"))
+        env.update(TMPDIR=str(tmp), TEMP=str(tmp), TMP=str(tmp))
+        src = tmp / "backend interactions.qq"
+        shutil.copyfile(ROOT / "tests" / "qq" / "backend_interactions.qq", src)
+        for target in ("x86_64-windows", "native"):
+            exe = tmp / f"backend interactions {target}.exe"
+            verify = ["--verify-output"] if target == "x86_64-windows" else []
+            result = _run([str(qq), "build", "-t", target, "--release", *verify, str(src), "-o", str(exe)],
+                          cwd=tmp, env=env)
+            if result.returncode or not exe.is_file():
+                raise AssertionError(f"Windows Selfhost build -t {target}: rc={result.returncode}\n"
+                                     f"{result.stdout}\n{result.stderr}")
+            result = _run([str(exe)], cwd=tmp, env=env, timeout=30.0)
+            if result.returncode or result.stdout != "backend-interactions:ok\n" or result.stderr:
+                raise AssertionError(f"Windows Selfhost run -t {target}: rc={result.returncode}\n"
+                                     f"stdout={result.stdout!r}\nstderr={result.stderr!r}")
+            print(f"  PASS  Windows Selfhost -t {target}: backend interactions")
+        return _verify_windows_capture(qq, tmp, env)
+
+
 def cmd_verify_windows_package(bundle: Path) -> int:
     if os.name != "nt" or os.environ.get("OS") != "Windows_NT":
         print("error: --verify-windows-package requires Windows with OS=Windows_NT", file=sys.stderr)
@@ -819,6 +853,8 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     mode = ap.add_mutually_exclusive_group(required=True)
     mode.add_argument("--build", action="store_true", help="Cross-compile win-x64, linux-x64, and linux-a64 binaries")
     mode.add_argument("--verify-windows", action="store_true", help="Execute & verify win-x64 PE32+ binaries on Windows")
+    mode.add_argument("--verify-windows-selfhost", type=Path, metavar="QQ.EXE",
+                      help="Run Windows Selfhost and its direct and native output")
     mode.add_argument("--verify-windows-package", type=Path, metavar="BUNDLE",
                       help="Build Windows DLL and static libraries with BUNDLE/bin/qq.exe and run C11 consumers")
     mode.add_argument("--check-dll-ctypes", type=Path, help=argparse.SUPPRESS)
@@ -835,6 +871,8 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(sys.argv[1:] if argv is None else argv)
     try:
+        if args.verify_windows_selfhost is not None:
+            return cmd_verify_windows_selfhost(args.verify_windows_selfhost)
         if args.build:
             if not args.out:
                 print("error: --build requires --out <dir>", file=sys.stderr)

@@ -48,6 +48,35 @@ pub(super) fn targets(deps: &[Dep], key: u64, edges: Edges) -> Vec<u64> {
     keys
 }
 
+fn string_element(c: &Checked, elem: crate::types::TyId) -> bool {
+    elem == c.types.str_ || matches!(c.types.get(elem), Ty::Struct(s) if c.types.structs[s.0 as usize].fields.iter().all(|f| f.ty == c.types.str_))
+}
+
+// For &local, earlier stores into the vector can also attach the input bytes
+// to the argument temporary. Only its direct address selects the vector.
+fn direct_vector(c: &Checked, cfg: &Scfg, deps: &[Dep], key: u64, expr: ExprId) -> Option<u64> {
+    if root_kind(key) != SC_ROOT_TEMP || key != root_only(key) { return None; }
+    let Expr::AddrOf(id) = *c.program.arena.get_expr(expr).0 else { return None };
+    if !matches!(c.program.arena.get_expr(id).0, Expr::Ident(_)) { return None; }
+    let ty = c.ty_of(id);
+    if !matches!(c.types.get(c.ty_of(expr)), Ty::Ptr { inner, .. } if *inner == ty) { return None; }
+    let Some((_, false, elem)) = c.vec_buf_elem(ty) else { return None };
+    if !string_element(c, elem) { return None; }
+    let local = alias::expr_key(c, cfg, id, 0);
+    if root_kind(local) != SC_ROOT_LOCAL || root_only(local) != local { return None; }
+    let mut found = false;
+    for d in deps {
+        if root_only(d.place) == local && d.place != local { return None; }
+        if d.place != key || !d.physical() { continue; }
+        if d.conditional || d.storage.is_some() || d.kind > 1 { return None; }
+        if d.address {
+            if d.kind != 1 || d.target != local { return None; }
+            found = true;
+        }
+    }
+    found.then_some(local)
+}
+
 // A pointer returned by a helper can lose its exact address. Follow its possible
 // pointees for each typed dereference. A retained view past the last dereference
 // keeps storage alive but does not make it a destination for the store.
@@ -56,6 +85,9 @@ pub(super) fn store_targets(c: &Checked, cfg: &Scfg, deps: &[Dep], key: u64, exp
     let mut ty = expr.map(|e| c.types.get(c.ty_of(e)));
     let first = if matches!(ty, Some(Ty::Ptr { .. })) { Edges::Pointer } else { Edges::Address };
     follow(deps, &mut keys, key, first);
+    if keys.len() > 1 && let Some(local) = expr.and_then(|e| direct_vector(c, cfg, deps, key, e)) {
+        keys.retain(|&target| target == local);
+    }
     // A string retained by an earlier element store only supplies bytes.
     // Keep explicit addresses and all possible array pointers.
     if let Some(Ty::Ptr { inner, .. }) = ty
@@ -122,7 +154,7 @@ pub(super) fn string_vector(c: &Checked, cfg: &Scfg, st: &State, recv: ExprId, k
     let ty = c.ty_of(recv);
     if cfg.function(c).and_then(|f| f.params.get(i)).is_none_or(|p| p.1 != ty) { return None; }
     let Some((sid, true, elem)) = c.vec_buf_elem(ty) else { return None };
-    if elem != c.types.str_ && !matches!(c.types.get(elem), Ty::Struct(s) if c.types.structs[s.0 as usize].fields.iter().all(|f| f.ty == c.types.str_)) { return None; }
+    if !string_element(c, elem) { return None; }
     let mut found = false;
     for &d in st.source_deps(key).filter(|d| d.physical()) {
         if d.place != key || d.generation != 0 || !input_string(c, cfg, d) { return None; }

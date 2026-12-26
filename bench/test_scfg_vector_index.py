@@ -165,6 +165,20 @@ emit(roots *vec.Vec<str>,entry str) uses alloc:
  b.close()
  _=out.get(0).key
 """, "write"
+    pair = incoming.replace("emit(s str", "emit(key,value str") + " out.push(key)\n out.push(value)\n"
+    for elem, helper, first, second in (
+        ("str", pair, "out.get(0)", "out.get(1)"),
+        ("Row", rows + " out.push(Row{key value})\n", "out.get(0).key", "out.get(0).value"),
+    ):
+        inputs = "import std/str\n" + helper + f"""read() uses alloc:
+ a=str.buf_from("a")
+ b=str.buf_from("b")
+ out=vec.new<{elem}>()
+ emit(a.as_str(),b.as_str(),&out)
+"""
+        yield "independent_inputs_" + elem, inputs + " b.clear()\n _=a.len\n", "pass"
+        yield "retained_first_" + elem, inputs + f" a.clear()\n _={first}.len\n", "write"
+        yield "retained_second_" + elem, inputs + f" b.clear()\n _={second}.len\n", "write"
     yield "pointer_input", incoming + " out.push(s)\n" * 3, "pass"
     yield "pointer_copy", incoming + " p=out\n for i..2: p.push(s)\n", "pass"
     yield "pointer_watch", """import std/vec

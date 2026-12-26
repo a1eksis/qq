@@ -46,12 +46,45 @@ targets(deps const *Vec<ScfgDep>, key, edges uint) Vec<uint> uses alloc:
  extend(deps,&keys,0,edges)
  keys
 
+_string_element(sm *Sema,elem uint) bool:
+ if elem==T_STR: return true
+ if elem>=sm.tys.len || sm.tys[elem].kind!=K_STRUCT: return false
+ si=sm.structs[sm.tys[elem].a]
+ for j..si.f_n: if sm.sfields[si.f_s+j].ty!=T_STR: return false
+ true
+
+// Earlier element stores retain input bytes on the argument temporary.
+// The direct address of the local vector still selects the destination.
+_direct_vector(sm *Sema,cfg const *Scfg,deps const *Vec<ScfgDep>,key,expr uint) uint:
+ if key_root_kind(key)!=SC_ROOT_TEMP || key!=key_root_only(key) || expr>=sm.einfo.len || sm.ctx.exprs[expr].kind!=EK_ADDROF: return NO
+ id=sm.ctx.exprs[expr].a
+ if id>=sm.einfo.len || sm.ctx.exprs[id].kind!=EK_IDENT || sm.einfo[id].rk!=RK_LOCAL: return NO
+ ty=sm.einfo[id].ty; ptr=sm.einfo[expr].ty
+ if ptr>=sm.tys.len || sm.tys[ptr].kind!=K_PTR || sm.tys[ptr].a!=ty: return NO
+ if ty>=sm.tys.len || sm.tys[ty].kind!=K_STRUCT: return NO
+ elem=sm.vec_buf_elem(ty)
+ if !_string_element(sm,elem): return NO
+ local=local_root_key(sm,cfg.fn_id,sm.einfo[id].r1)
+ if key_root_kind(local)!=SC_ROOT_LOCAL: return NO
+ found=false
+ for d in deps:
+  if key_root_only(d.place)==local && d.place!=local: return NO
+  if d.place!=key || !dep_physical(d): continue
+  if (d.flags & 2)!=0 || d.storage_place!=0 || d.kind>1: return NO
+  if (d.flags & 1)!=0:
+   if d.kind!=1 || d.target!=local: return NO
+   found=true
+ if found: local else: NO
+
 // Follow possible addresses for the typed pointer chain, then explicit addresses only.
 store_targets(sm *Sema, cfg const *Scfg, deps const *Vec<ScfgDep>, key, expr uint) Vec<uint> uses alloc:
  keys=vec.new<uint>()
  ty=if expr<sm.einfo.len: sm.einfo[expr].ty else: NO
  first=if ty<sm.tys.len && sm.tys[ty].kind==K_PTR: POINTER else: ADDRESS
  follow(deps,&keys,key,first)
+ if keys.len>1:
+  local=_direct_vector(sm,cfg,deps,key,expr)
+  if local!=NO { keys[0]=local; keys.truncate(1) }
  // A retained input string supplies bytes. Keep explicit addresses and possible array pointers.
  arr=if first==POINTER: sm.tys[ty].a else: NO
  if arr<sm.tys.len && sm.tys[arr].kind==K_ARRAY && sm.tys[arr].a==T_STR && cfg.fn_id<sm.fns.len:
@@ -111,11 +144,8 @@ pkg string_vector(sm *Sema, cfg const *Scfg, deps const *Vec<ScfgDep>, recv,key 
  i=key & 0x00ffffff; fun const *FnInfo=&sm.fns[cfg.fn_id]; ty=sm.einfo[recv].ty
  if i==0 || i>fun.par_n || sm.fparams[fun.par_s+i-1].ty!=ty: return NO
  if ty>=sm.tys.len || !sm.is_ptr(ty): return NO
- elem=sm.vec_buf_elem(ty); if elem==NO: return NO
- if elem!=T_STR:
-  if elem>=sm.tys.len || sm.tys[elem].kind!=K_STRUCT: return NO
-  si=sm.structs[sm.tys[elem].a]
-  for j..si.f_n: if sm.sfields[si.f_s+j].ty!=T_STR: return NO
+ elem=sm.vec_buf_elem(ty)
+ if !_string_element(sm,elem): return NO
  found=false
  for d in deps:
   if key_root_only(d.place)!=key || !dep_physical(d): continue

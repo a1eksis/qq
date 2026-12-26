@@ -30,6 +30,7 @@ struct Walk:
  limit, current uint
  callbacks, refs ?*Vec<uint>
  usage ?*Usage
+ lint_paths bool
 
 // A single reachable function value is a dispatch hint. Foreign pointers still need a fallback.
 pkg candidate(callbacks const *Vec<uint>, ty uint) uint:
@@ -78,32 +79,45 @@ pkg has_call(ctx const *Ctx, id uint) bool:
   for i..ex.c { if has_call(ctx, ctx.lfields[ex.b + i].val): return true }
  false
 
-_walk_if(w *Walk, id uint):
+_walk_if(w *Walk, id uint) bool:
  ctx = w.sm.ctx; d = ctx.ifs[id]
- _walk_e(w, d.cond); _walk_ss(w, d.th_s, d.th_n)
- for i..d.el_n { el = ctx.elifs[d.el_s + i]; _walk_e(w, el.cond); _walk_ss(w, el.b_s, el.b_n) }
- _walk_ss(w, d.eb_s, d.eb_n)
+ _walk_e(w, d.cond)
+ exits = _walk_ss(w, d.th_s, d.th_n)
+ for i..d.el_n:
+  el = ctx.elifs[d.el_s + i]; _walk_e(w, el.cond)
+  if !_walk_ss(w, el.b_s, el.b_n): exits = false
+ other = _walk_ss(w, d.eb_s, d.eb_n)
+ exits && other
 
-_walk_match(w *Walk, scrut, a_s, a_n uint):
- ctx = w.sm.ctx; _walk_e(w, scrut)
- for i..a_n { ar = ctx.arms[a_s + i]; _walk_ss(w, ar.b_s, ar.b_n) }
+_walk_match(w *Walk, scrut, a_s, a_n uint) bool:
+ sm = w.sm; ctx = sm.ctx; _walk_e(w, scrut)
+ exits = w.lint_paths
+ for i..a_n:
+  ar = ctx.arms[a_s + i]
+  if !_walk_ss(w, ar.b_s, ar.b_n): exits = false
+ if !exits: return false
+ ty = sm.einfo[scrut].ty
+ ty != NO && safety_util.match_is_exhaustive(sm, ty, a_s, a_n)
 
-_walk_ss(w *Walk, s, n uint):
- sm = w.sm; ctx = sm.ctx
+// Only the lint walk returns definite exits. Each child block is visited once.
+_walk_ss(w *Walk, s, n uint) bool:
+ sm = w.sm; ctx = sm.ctx; lint = w.lint_paths
  if w.current != 0: if u = w.usage: u.costs[w.current - 1].stmts += n
  for i..n:
   sid = ctx.ids[s + i]; st = ctx.stmts[sid]; k = st.kind
   if u = w.usage:
    if k == SK_ASSIGN && (st.b in AO_DIV, AO_REM): u.divide = true
    if (k in SK_WHILE, SK_FOR_RANGE, SK_FOR_ITER) && st.f > 0: u.invariant = true
-  if k in SK_EXPR, SK_INCDEC, SK_WITH: _walk_e(w, st.a)
+  exits = false
+  if k == SK_EXPR: exits = _walk_e(w, st.a)
+  elif k in SK_INCDEC, SK_WITH: _walk_e(w, st.a)
   elif k == SK_USE { _walk_e(w, st.a); if sid < sm.sinfo.len && sm.sinfo[sid].extra != NO: _mark_fn(w, sm.sinfo[sid].extra) }
   elif k == SK_DECL { if st.b != NO: _walk_e(w, st.b) }
   elif k == SK_UNPACK: _walk_e(w, st.c)
   elif k == SK_ASSIGN { _walk_e(w, st.a); _walk_e(w, st.c) }
   elif k in SK_RETURN,SK_FAIL { if st.a != NO: _walk_e(w, st.a) }
   elif k == SK_GUARD { _walk_e(w, st.a); if (st.b in GK_RETURN,GK_FAIL) && st.c != NO: _walk_e(w, st.c) }
-  elif k == SK_IF: _walk_if(w, st.a)
+  elif k == SK_IF: exits = _walk_if(w, st.a)
   elif k == SK_WHILE { _walk_e(w, st.a); for q..st.f { _walk_e(w, ctx.ids[st.e + q]) }; _walk_ss(w, st.b, st.c) }
   elif k in SK_FOR_RANGE, SK_FOR_ITER:
    _walk_e(w, st.a)
@@ -111,17 +125,20 @@ _walk_ss(w *Walk, s, n uint):
    if k == SK_FOR_RANGE && st.filter != NO: _walk_e(w, st.filter)
    for q..st.f: _walk_e(w, ctx.ids[st.e + q])
    _walk_ss(w, st.c, st.d)
-  elif k == SK_MATCH: _walk_match(w, st.a, st.b, st.c)
-  elif k in SK_DEFER, SK_TRUST: _walk_ss(w, st.a, st.b)
+  elif k == SK_MATCH: exits = _walk_match(w, st.a, st.b, st.c)
+  elif k == SK_TRUST: exits = _walk_ss(w, st.a, st.b)
+  elif k == SK_DEFER: _walk_ss(w, st.a, st.b)
+  if lint && (exits || (k in SK_RETURN, SK_FAIL, SK_BREAK, SK_CONT) || (k == SK_WHILE && sm.sinfo[sid].flag)): return true
+ false
 
-_walk_e(w *Walk, id uint):
+_walk_e(w *Walk, id uint) bool:
  sm = w.sm; ctx = sm.ctx
- if id == NO || id >= ctx.exprs.len: return
+ if id == NO || id >= ctx.exprs.len: return false
  ex = &ctx.exprs[id]; k = ex.kind
  if id < sm.einfo.len:
   ei = &sm.einfo[id]; rk = ei.rk
   // Local reads and literals have no children, but interface conversions can add a vtable.
-  if k <= EK_DOTIDENT && rk <= RK_SELF && ei.iface_impl == NO: return
+  if k <= EK_DOTIDENT && rk <= RK_SELF && ei.iface_impl == NO: return false
   if rk == RK_BUILTIN:
    if u = w.usage: u.builtins[ei.r1] = true
    if ei.r1 == BI_DROP_VAL && ei.r2 != NO: _mark_fn(w, ei.r2)
@@ -142,7 +159,7 @@ _walk_e(w *Walk, id uint):
   if ei.iface_impl != NO && ei.iface_impl < sm.iimpls.len:
    ii = sm.iimpls[ei.iface_impl]
    for k..ii.fids_n: _mark_fn(w, sm.tids[ii.fids_s + k])
- if k <= EK_DOTIDENT: return
+ if k <= EK_DOTIDENT: return false
  if u = w.usage:
   if k == EK_BINARY && (ex.a in BO_DIV, BO_REM): u.divide = true
   elif k == EK_CATCH: u.catches = true
@@ -168,6 +185,7 @@ _walk_e(w *Walk, id uint):
      else: w.indirect=closure.exact_callee(sm,ex.a,ex.ival)==NO
     else: w.indirect=!(c.rk in RK_FN,RK_METHOD,RK_FNVAL,RK_CLOSURE,RK_ENUM_VAL)
   _walk_e(w, ex.a); for i..ex.ival: _walk_e(w, ctx.cargs[ex.d + i].val)
+  if w.lint_paths: return safety_util.expr_exits(sm, id, false)
  elif k in EK_CHAINED, EK_ARRAY { for i..ex.b: _walk_e(w, ctx.ids[ex.a + i]) }
  elif k == EK_FSTR { if id < sm.einfo.len { ei2 = sm.einfo[id]; if ei2.r3 != fstr.FSTR_STACK: _mark_fn(w, ei2.r1); for i..ei2.ord_n: _mark_fn(w, sm.tids[ei2.ord_s + i]) }; for i..ex.c { pe = ctx.ids[ex.a + i]; if pe != NO: _walk_e(w, pe) } }
  elif k == EK_IN { _walk_e(w, ex.a); for i..ex.c: _walk_e(w, ctx.ids[ex.b + i]) }
@@ -176,19 +194,26 @@ _walk_e(w *Walk, id uint):
   if (w.for_impact || w.refs!=none) && id<sm.einfo.len && sm.einfo[id].ty<sm.tys.len:
    _mark_fn(w,owned.invoke(sm,sm.struct_of(sm.einfo[id].ty)))
   for i..ex.c: _walk_e(w, ctx.lfields[ex.b + i].val)
- elif k == EK_IF: _walk_if(w, ex.a)
- elif k == EK_MATCH: _walk_match(w, ex.a, ex.b, ex.c)
- elif k == EK_TRUST: _walk_ss(w, ex.a, ex.b)
- elif k == EK_CATCH { _walk_e(w, ex.a); for i..ex.c { ca = ctx.carms[ex.b + i]; _walk_ss(w, ca.b_s, ca.b_n) } }
+ elif k == EK_IF: return _walk_if(w, ex.a)
+ elif k == EK_MATCH: return _walk_match(w, ex.a, ex.b, ex.c)
+ elif k == EK_TRUST: return _walk_ss(w, ex.a, ex.b)
+ elif k == EK_CATCH:
+  exits = _walk_e(w, ex.a)
+  for i..ex.c:
+   ca = ctx.carms[ex.b + i]
+   if !_walk_ss(w, ca.b_s, ca.b_n): exits = false
+  return exits
+ false
 
 startup(sm const *Sema,gi uint) bool:
  id=sm.globals[gi].val
  id!=NO && has_call(sm.ctx,id)
 
-_run_walk(sm *Sema, entry uint, is_test bool, fl, gl, cl *Vec<bool>, roots ?const *Vec<uint>, callbacks ?*Vec<uint>, include_tests bool,refs ?*Vec<uint>, usage ?*Usage) uses alloc:
+_run_walk(sm *Sema, entry uint, is_test bool, fl, gl, cl *Vec<bool>,
+ roots ?const *Vec<uint>, callbacks ?*Vec<uint>, include_tests bool,refs ?*Vec<uint>, usage ?*Usage, lint_paths bool) uses alloc:
  ctx = sm.ctx; nf = sm.fns.len; ng = sm.globals.len
  use wl = vec.with_cap<uint>(if nf < 32: 32 else: (nf >> 2) + 8)
- w = Walk{=sm fn_live=fl glob_live=gl ca_live=cl wl=&wl =callbacks =refs =usage}
+ w = Walk{=sm fn_live=fl glob_live=gl ca_live=cl wl=&wl =callbacks =refs =usage =lint_paths}
  if is_test { for fid..nf { if sm.fns[fid].is_test: _mark_fn(&w, fid) } }
  elif entry != NO: _mark_fn(&w, entry)
  else:
@@ -236,12 +261,14 @@ pkg calls_before(sm *Sema, fid, limit uint) bool uses alloc:
  w.limit != 0
 
 /// Computes reachable functions and globals with a deterministic worklist (zero string allocs).
-compute(sm *Sema, entry uint, is_test bool, roots ?const *Vec<uint> = none, callbacks ?*Vec<uint> = none, include_tests bool = false, refs ?*Vec<uint> = none, usage ?*Usage = none) Reach uses alloc mem:
+compute(sm *Sema, entry uint, is_test bool,
+ roots ?const *Vec<uint> = none, callbacks ?*Vec<uint> = none, include_tests bool = false,
+ refs ?*Vec<uint> = none, usage ?*Usage = none, lint_paths bool = false) Reach uses alloc mem:
  nf = sm.fns.len; ng = sm.globals.len; nc = sm.const_arrs.len
  fl = vec.zeros<bool>(nf)
  gl = vec.zeros<bool>(ng)
  cl = vec.zeros<bool>(nc)
- _run_walk(sm, entry, is_test, &fl, &gl, &cl, roots, callbacks, include_tests, refs, usage)
+ _run_walk(sm, entry, is_test, &fl, &gl, &cl, roots, callbacks, include_tests, refs, usage, lint_paths)
  Reach{fn_live=fl glob_live=gl ca_live=cl}
 
 pkg is_dead_user(sm *Sema, r *Reach, fid uint) bool:

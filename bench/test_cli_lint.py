@@ -84,6 +84,43 @@ def check(qq, cwd):
     dead, = warnings(api.name)
     assert (dead["code"], dead["line"]) == ("L001", 5) and "_spare" in dead["msg"], dead
 
+    # Only definite exits cut off references, including an unreachable defer registration.
+    flow = cwd / "flow.qq"
+    flow.write_text(
+        "main() uint:\n"
+        " defer touch()\n"
+        " pick(true) + choose(false) + keep(false,true)\n"
+        "pick(flag bool) uint:\n"
+        " if flag:\n"
+        "  return value()\n"
+        "  after_return()\n"
+        " else: return value()\n"
+        " defer after_branch()\n"
+        "choose(flag bool) uint:\n"
+        " match flag:\n"
+        "  true: return arm()\n"
+        "  false: return 1\n"
+        " after_match()\n"
+        "keep(outer,inner bool) uint:\n"
+        " if outer:\n"
+        "  if inner: return 2\n"
+        "  return 3\n"
+        " fallthrough()\n"
+        "touch(): _=0\n"
+        "value() uint: 7\n"
+        "arm() uint: 5\n"
+        "fallthrough() uint: 6\n"
+        "after_return(): _=0\n"
+        "after_branch(): _=0\n"
+        "after_match() uint: 0\n",
+        encoding="utf-8",
+    )
+    dead_paths = warnings(flow.name)
+    assert [(w["code"], w["line"]) for w in dead_paths] == [("L001", line) for line in (24, 25, 26)], dead_paths
+    names = ("after_return", "after_branch", "after_match")
+    assert all(name in row["msg"] for name, row in zip(names, dead_paths)), dead_paths
+    flow.unlink()
+
     (cwd / "qq.toml").write_text('name="cli"\nentry="src/app.qq"\n', encoding="utf-8")
     app, helper = "src/app.qq", "src/helper.qq"
     root, dep = cwd / app, cwd / helper

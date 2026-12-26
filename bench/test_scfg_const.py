@@ -98,6 +98,15 @@ copy(dst *str) uses mem:
 """, [("E122", 7, 2)]
 
 
+CHAN_SLOTS = """import std/sync
+main() int uses alloc sync:
+ q=sync.chan<uint>(1)
+ if !q.send(7): return 1
+ if (q.recv()??0)!=7: return 2
+ 0
+"""
+
+
 def validate(binary, path):
     result = subprocess.run([binary, "check", "--json", "--safety-cfg-cutover", path],
                             env=dict(os.environ, QQ_STD=str(ROOT / "std")), cwd=ROOT,
@@ -125,10 +134,17 @@ def main():
             path = Path(folder) / (name + ".qq")
             path.write_text(source)
             paths.append((path.relative_to(ROOT), positions))
+        chan = Path(folder) / "chan_slots.qq"
+        chan.write_text(CHAN_SLOTS)
+        paths.append((chan.relative_to(ROOT), []))
         failures = 0
         for path, positions in paths:
             expected = [(str(path), *location) for location in positions]
             actual = [validate(binary, path) for binary in binaries]
+            if path == chan.relative_to(ROOT):
+                # The channel case scopes findings to its callers and std/sync.
+                files = {str(path), "std/sync.qq"}
+                actual = [[row for row in rows if row[0] in files] for rows in actual]
             if actual != [expected, expected]:
                 failures += 1
                 print("FAIL", path, expected, actual)

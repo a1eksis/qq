@@ -99,6 +99,21 @@ pkg mutate_incoming_fields(sm *Sema, cfg const *Scfg, st *ScfgState, op ScfgOp, 
    fk=compose_field_key(k, fi)
    if (fk & (1<<52))==0: st.invalidate_deps_on_except(fk, exc, op.span, arena)
 
+// Resolve the selected vector field while keeping the receiver loan.
+_vector_field(sm *Sema, cfg const *Scfg, st *ScfgState, op ScfgOp, dst uint) bool uses alloc:
+ key=place_key(cfg,op.place)
+ if key_root_kind(key)!=SC_ROOT_LOCAL || key_field_tag(key)==0 || (key & (1<<52))!=0 || vec_op(sm,resolved_callee_fid(sm,op.origin_expr))!=SC_VEC_SLICE: return false
+ use keys=vec.new<uint>(); definite=false
+ first=scfg_assign.selection(sm,cfg,&st.deps,op.place,&keys,&definite)
+ if !definite || first!=1 || keys.len!=2: return false
+ slot=keys[0]; target=keys[1]
+ if slot!=key_root_only(key) || key_root_kind(target)!=SC_ROOT_PARAM || key_field_tag(target)==0: return false
+ for d in st.deps:
+  if keys_overlap(d.place,target) || (d.place!=slot && keys_overlap(d.place,key)): return false
+ _=st.add_dep(dst,target,0,op.span,0)
+ _=st.add_dep(dst,key,0,op.span,3)
+ true
+
 pkg receiver_returned(sm *Sema, cfg const *Scfg, st *ScfgState, sum const *ScfgSum, cs ScfgFnSum, op ScfgOp) bool uses alloc mem:
  dst=place_key(cfg,op.dst)
  re=call_receiver_expr(sm, op)
@@ -108,6 +123,8 @@ pkg receiver_returned(sm *Sema, cfg const *Scfg, st *ScfgState, sum const *ScfgS
  if op.origin_expr<sm.einfo.len && ty<sm.tys.len:
   view=sm.einfo[op.origin_expr].ty
   if view<sm.tys.len && sm.is_slice_like(view) && sm.vec_buf_elem(ty)==sm.elem_ty(view):
+   elem=sm.elem_ty(view)
+   if !sm.is_ptr(ty) && elem>=T_BOOL && elem<=T_F64 && _vector_field(sm,cfg,st,op,dst): return true
    fk=compose_field_key(place_key(cfg,op.place),0)
    // Borrowed storage can outlive a local copy of its handle.
    if !sm.is_ptr(ty) || !key_is_local_or_temp(fk):

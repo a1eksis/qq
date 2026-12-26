@@ -89,6 +89,21 @@ pub(super) fn has_ptr_base(c: &Checked, mut eid: u32) -> bool {
     false
 }
 
+// A slice from a vector field follows the selected owner through a copied pointer.
+// Keep the receiver loan as well so a subsequent move or close remains visible.
+fn vector_field(c: &Checked, cfg: &Scfg, st: &mut State, op: ScfgOp, dst: u64) -> bool {
+    let key = place_key(cfg, op.place);
+    if root_kind(key) != SC_ROOT_LOCAL || field_tag(key) == 0 || key & (1 << 52) != 0
+        || !direct_call_id(c, op.origin_expr).is_some_and(|i| vec_op(c, &c.fns[i as usize]) == VecOp::Slice) { return false; }
+    let Some((keys, 1, true)) = assign::selection(c, cfg, &st.deps, op.place, false, false) else { return false };
+    let [slot, target] = keys[..] else { return false };
+    if slot != root_only(key) || root_kind(target) != SC_ROOT_PARAM || field_tag(target) == 0
+        || st.deps.iter().any(|d| overlap(d.place, target) || d.place != slot && overlap(d.place, key)) { return false; }
+    let _ = add_dep(st, Dep { place: dst, target, origin: op.span, ..Dep::default() });
+    let _ = add_dep(st, Dep { place: dst, target: key, origin: op.span, kind: 3, ..Dep::default() });
+    true
+}
+
 // Incoming pointer roots have no self-dependency to follow in effect().
 pub(super) fn mutate_incoming_fields(c: &Checked, cfg: &Scfg, st: &mut State, op: ScfgOp, arena: bool) {
     let Some(expression) = receiver(c, op) else { return };
@@ -121,6 +136,7 @@ pub(super) fn returned(c: &Checked, cfg: &Scfg, st: &mut State, facts: &Facts, s
         && c.types.is_slice_like(view)
         && let Some((_, pointer, elem)) = c.vec_buf_elem(recv)
         && c.types.elem_ty(view) == Some(elem) {
+        if !pointer && is_scalar_ty(c, elem) && vector_field(c, cfg, st, op, dst) { return true; }
         let field = compose_field(place_key(cfg, op.place), 0);
         // Borrowed storage can outlive a local copy of its handle.
         if !(pointer && local_temp(field)) && st.deps.iter().any(|d| d.place == field && d.physical()) {

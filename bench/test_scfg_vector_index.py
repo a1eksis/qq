@@ -106,6 +106,13 @@ f() uses alloc:
  v.push(1)
  v.push(v.as_slice()[0])
 """, "pass"
+    fields = """import std/vec
+struct Data: a,b vec.Vec<uint>
+use_both(x,y []uint) uint: x.len+y.len
+"""
+    yield "copied_fields", fields + "f(p *Data) uint:\n d=p\n use_both(d.a.as_slice(),d.b.as_slice())\n", "pass"
+    yield "copied_same", fields + "f(p *Data) uint:\n d=p\n use_both(d.a.as_slice(),d.a.as_slice())\n", "alias"
+    yield "optional_fields", fields + "f(p ?*Data) uint: if d=p: use_both(d.a.as_slice(),d.b.as_slice()) else: 0\n", "pass"
     yield "parameter_index_copy", """import std/vec
 f(p *vec.Vec<str>) uses alloc:
  p.push(p.as_slice()[0])

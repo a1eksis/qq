@@ -1,0 +1,41 @@
+import std/fs
+
+test "durable atomic stream matches one-shot publication and consumes the stage":
+ dir=fs.temp_dir_new("qq_atomic_durable_")?
+ root=dir.as_str(); path=f"{root}/dst"; dst=path.as_str()
+ defer { fs.remove_all(root) !io: assert(false) }
+ fs.write_all(dst,"previous")?
+ // A directory handle can exist on a filesystem that cannot sync it.
+ one_shot_error=false
+ fs.write_atomic(dst,"first\0second",true) !io { one_shot_error=true } !_ { assert(false) }
+ expected=fs.read_all(dst)?
+ if !fs.dir_ops_supported(): assert(one_shot_error&&expected.as_str()=="previous")
+ if !one_shot_error: assert(expected.as_str()=="first\0second")
+ fs.write_all(dst,"previous")?
+ stage=fs.atomic_file(dst)?
+ stage.write_all("first")?
+ stage.write_all("\0second")?
+ assert(fs.read_all(dst)?.as_str()=="previous")
+ refused=false
+ stage.commit_durable() !io { refused=true } !write: assert(false)
+ assert(refused==one_shot_error&&fs.read_all(dst)?.as_str()==expected.as_str())
+ assert(fs.list_dir(root)?.len()==1)
+ closed=false
+ stage.commit() !io { closed=true } !write: assert(false)
+ assert(closed)
+ closed=false
+ stage.write_all("late") !write: closed=true
+ assert(closed)
+ stage.close()
+
+test "durable atomic stream discards its stage when publication fails":
+ if !fs.dir_ops_supported(): return
+ dir=fs.temp_dir_new("qq_atomic_durable_reject_")?
+ root=dir.as_str(); path=f"{root}/dst"; dst=path.as_str()
+ defer { fs.remove_all(root) !io: assert(false) }
+ stage=fs.atomic_file(dst)?
+ stage.write_all("prepared")?
+ fs.make_dir(dst)?
+ refused=false
+ stage.commit_durable() !io { refused=true } !write: assert(false)
+ assert(refused&&fs.is_dir(dst)&&fs.list_dir(root)?.len()==1)

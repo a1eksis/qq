@@ -273,9 +273,26 @@ pkg atomic_file_impl(path str,mode uint) (int,int,uint,str.Buf)!open|io uses io 
  split=names.len; names.push(dst)
  (fd,parent,split,names)
 
-pkg finish_atomic(fd,parent int,names str,split uint,commit bool)!write|io uses io:
+// Takes ownership of the staged file and the optional parent sync handle.
+_commit_stage(fd,parent,sync_fd int,stage,dst str,written,replace_link bool)!write|io uses io:
+ defer fs_at.close(sync_fd)
+ ready=written&&(sync_fd<0||file_sync(fd as uint,false)==0)
+ _finish_stage(fd,parent,stage,dst,ready,replace_link)?
+ ready else write
+ if sync_fd>=0:
+  rc=file_sync(sync_fd as uint,false)
+  cr=close_fd(sync_fd as uint); sync_fd= -1
+  rc==0&&cr==0 else io
+
+pkg finish_atomic(fd,parent int,names str,split uint,commit,durable bool)!write|io uses io:
  defer fs_at.close(parent)
- _finish_stage(fd,parent,names[..split],names[split..],commit,false)?
+ stage=names[..split]; dst=names[split..]
+ if !commit||!durable: return _finish_stage(fd,parent,stage,dst,commit,false)?
+ sync_fd=if parent>=0: fs_at.open_sync_dir_at(parent) else: -1
+ if sync_fd<0:
+  _finish_stage(fd,parent,stage,dst,false,false) !_ {}
+  fail io
+ _commit_stage(fd,parent,sync_fd,stage,dst,true,false)?
 
 _write_atomic_at(parent int,path,data str,mode uint,exec_bit,replace_link,durable bool,name bytes)!open|write|io uses io:
  if exec_bit: mode=mode_with_exec(mode)
@@ -286,13 +303,8 @@ _write_atomic_at(parent int,path,data str,mode uint,exec_bit,replace_link,durabl
   sync_fd=fs_at.open_sync_dir_at(parent)
   sync_fd>=0 else io
  fd=_begin_atomic(parent,path,mode,replace_link,name)?
- ok=io.write_all_fd(fd,data)&&(!durable||file_sync(fd as uint,false)==0)
- _finish_stage(fd,parent,name as str,path,ok,replace_link)?
- ok else write
- if durable:
-  rc=file_sync(sync_fd as uint,false)
-  cr=close_fd(sync_fd as uint); sync_fd= -1
-  rc==0&&cr==0 else io
+ sync=sync_fd; sync_fd= -1
+ _commit_stage(fd,parent,sync,name as str,path,io.write_all_fd(fd,data),replace_link)?
 
 pkg write_atomic_impl(path,data str,mode uint,exec_bit,replace_link,durable bool)!open|write|io uses io alloc:
  if !ok_path(path)||path[path.len-1]=='/': fail io

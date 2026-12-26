@@ -430,38 +430,34 @@ struct AtomicFile: _fd,_parent int, _split uint, _names str.Buf
 atomic_file(path str,mode uint=0o600) AtomicFile!open|io uses io alloc:
  fd,parent,split,names=fs_ops.atomic_file_impl(path,mode)?
  AtomicFile{_fd=fd _parent=parent _split=split _names=names}
-AtomicFile._finish(commit bool)!write|io uses io:
+AtomicFile._finish(commit,durable bool)!write|io uses io:
  _split>0 else io
  split=_split; _split=0
- fs_ops.finish_atomic(_fd,_parent,_names.as_str(),split,commit)?
+ fs_ops.finish_atomic(_fd,_parent,_names.as_str(),split,commit,durable)?
 /// Appends all bytes to the stage. A failed write cancels this file, including earlier writes.
 AtomicFile.write_all(data str)!write uses io:
  _split>0 else write
  if !io.write_all_fd(_fd,data):
-  _finish(false) !_ {}
+  _finish(false,false) !_ {}
   fail write
 /// Closes and renames the stage. A detected stage replacement returns `io` before publication.
 /// Success gives atomic visibility without a durability guarantee.
-AtomicFile.commit()!write|io uses io: _finish(true)?
+AtomicFile.commit()!write|io uses io: _finish(true,false)?
+/// Syncs the stage, renames it, then syncs the pinned parent directory.
+/// An unavailable pinned-directory sync handle or a replaced stage returns `io` before publication.
+/// Stage sync or close failure returns `write` before publication.
+/// Parent sync or sync-handle close failure returns `io` after publication. Either outcome ends the staged write.
+AtomicFile.commit_durable()!write|io uses io: _finish(true,true)?
 /// Discards uncommitted output and releases resources. May also be called after commit.
 AtomicFile.close() uses io alloc:
- if _split>0: _finish(false) !_ {}
+ if _split>0: _finish(false,false) !_ {}
  _names.close()
-/// Atomically replaces a regular file via an `O_EXCL` sibling (mode 0600).
-/// `durable=true` syncs the staged file before rename and its parent directory after rename.
-/// A staged-file sync or close failure returns `write` before publication.
-/// An unsupported pinned-directory handle returns `io` before staging.
-/// A detected stage replacement returns `io` before publication.
-/// Parent sync or sync-handle close failure returns `io` after publication.
+/// Atomically replaces a regular file via an `O_EXCL` sibling (mode 0600). A replaced stage returns `io` before publication.
+/// `durable=true` follows `AtomicFile.commit_durable` sync ordering and errors. An unavailable sync handle returns `io` before staging.
 /// Path checks and rename are separate. The parent directory must not be concurrently modified by an untrusted process.
 write_atomic(path,data str,durable bool=false)!open|write|io uses io alloc: fs_ops.write_atomic_impl(path,data,0o600,false,false,durable)?
-/// Creates with nonzero `mode` subject to umask. `exec_bit` adds execute bits matching read permissions. Zero mode fails `io`.
-/// `durable=true` syncs the staged file before rename and its parent directory after rename.
-/// A staged-file sync or close failure returns `write` before publication.
-/// An unsupported pinned-directory handle returns `io` before staging.
-/// A detected stage replacement returns `io` before publication.
-/// Parent sync or sync-handle close failure returns `io` after publication.
-/// Path checks and rename are separate. The parent directory must not be concurrently modified by an untrusted process.
+/// Uses `write_atomic` publication rules with nonzero `mode` subject to umask and optional final-link replacement.
+/// `exec_bit` adds execute bits matching read permissions. Zero mode fails `io`.
 write_atomic_ex(path,data str,mode uint,exec_bit bool,replace_link bool=false,durable bool=false)!open|write|io uses io alloc: fs_ops.write_atomic_impl(path,data,mode,exec_bit,replace_link,durable)?
 /// Generates a random path under `os.temp_dir()` (`<prefix><16hex>`) without creating it.
 temp_file_path(prefix str) str.Buf!io uses io alloc: fs_ops.temp_file_path_impl(prefix)?

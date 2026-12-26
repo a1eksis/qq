@@ -90,6 +90,8 @@ The checks use small inputs. The [full benchmark](../bench/apps/data/README.md) 
 
 [qq-http](../bench/apps/http/http.qq) handles `POST /usage`, updates two counters and returns JSON. The [smoke run](../bench/apps/http/README.md#run) checks the account and region totals after concurrent requests.
 
+In your own handler, `c.read_req(max_body)` accepts a body of exactly `max_body` bytes. On `limit`, `c.is_open()` is false because the connection can’t be reused. You can still call `c.write_resp(413, "text/plain", "Body too large", false)` for a final reply, then call `c.close()`.
+
 ## Use SQLite from qq
 
 The [SQLite example](sqlite/README.md) shows a transactional binding for the system library. It needs a C compiler, `pkg-config` and SQLite development files. Its manifest uses `pkg-config` in `[link]` and demonstrates a local path dependency with an explicit capability policy.

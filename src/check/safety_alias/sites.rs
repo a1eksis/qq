@@ -1,17 +1,42 @@
 use super::*;
 
 impl Checker<'_> {
-    pub(super) fn emit_alias_conflict(&mut self, call: Option<(Inputs<'_>, Option<(usize, usize)>)>,
+    pub(super) fn emit_alias_conflict(&mut self, call: Option<(Inputs<'_>, Option<AliasPair>)>,
         groups: &[Operand], sc: &mut SCtx, id: ExprId, span: Span, owner: &str) {
-        let sites = call.and_then(|((arena, _, _), pair)| self.operand_sites(arena, id, groups, span, pair, sc));
-        let name = sites.and(call)
-            .and_then(|(ctx, pair)| self.stored_pointer_owner(ctx, id, sc, groups, pair?)).unwrap_or(owner);
+        let direct = call.and_then(|(_, pair)| match pair { Some(AliasPair::Direct(i, j)) => Some((i, j)), _ => None });
+        let sites = call.and_then(|((arena, _, _), pair)| {
+            let indexed = match pair {
+                Some(AliasPair::IndexedRead(i, j)) => self.indexed_read_sites(arena, id, groups, span, (i, j)),
+                _ => None,
+            };
+            indexed.or_else(|| self.operand_sites(arena, id, groups, span, direct, sc))
+        });
+        let name = sites.and(call).and_then(|(ctx, _)| self.stored_pointer_owner(ctx, id, sc, groups, direct?)).unwrap_or(owner);
         let msg = format!("cannot borrow '{name}' as mutable while also borrowed in the same call");
         let next = self.diags.items.len();
         self.emit_e132(sc, id.0, sites.map_or(span, |(_, second)| second), msg);
         if let Some((first, _)) = sites && let Some(diag) = self.diags.items.get_mut(next) {
             diag.origin = Some(crate::span::EffectOrigin { span: first, reason: "conflicting operand here".into(), chain: Vec::new() });
         }
+    }
+
+    fn indexed_read_sites(&self, arena: &Arena, id: ExprId, groups: &[Operand], span: Span,
+        (i, j): (usize, usize)) -> Option<(Span, Span)> {
+        let Expr::Call { args, .. } = arena.get_expr(id).0 else { return None };
+        let Some(ExprRes::Fn(f)) = self.expr_res.get(&id) else { return None };
+        if i >= j || groups.len() != args.len() || args.len() != self.fns[f.0 as usize].params.len() { return None; }
+        // A unique write and read pair makes the result independent of row order.
+        let [(root, _, path, _)] = groups[j].mutations.as_slice() else { return None };
+        let matches = |(r, _, p): &PlaceKey| super::super::safety::globals::root_matches(r, root) && alias_overlap(p, path);
+        if groups.iter().enumerate().any(|(k, g)| !g.arenas.is_empty() || k != j && (!g.mutations.is_empty()
+            || g.conflicts(root, path, Access::Exclusive) || k != i && g.reads.iter().any(matches))) { return None; }
+        // Leave attribution at the call when a competing direct pair could come first.
+        for (k, a) in groups.iter().take(i + 1).enumerate() {
+            for (_, b) in groups.iter().enumerate().skip(k + 1).take_while(|&(l, _)| (k, l) <= (i, j)) {
+                if a.borrows.iter().any(|(root, _, path, access)| b.conflicts(root, path, *access)) { return None; }
+            }
+        }
+        Self::ordered_sites(arena, (args[i].value, args[j].value), span)
     }
 
     // The field slot can distinguish its target from other owners reachable by the wrapper.
@@ -64,6 +89,10 @@ impl Checker<'_> {
             if recv.is_some() || !matches!(res, Some(ExprRes::Fn(_))) { return None; }
             self.unique_direct_args(arena, args, sc, pair?)?
         };
+        Self::ordered_sites(arena, (first, second), span)
+    }
+
+    fn ordered_sites(arena: &Arena, (first, second): (ExprId, ExprId), span: Span) -> Option<(Span, Span)> {
         let first = arena.get_expr(first).1;
         let second = arena.get_expr(second).1;
         (first.file == span.file && second.file == span.file && span.start <= first.start

@@ -87,13 +87,19 @@ CASES = (
     Case("arena_append_before_direct", ARENA_MIXED.replace("p.reset()", '_=p.dup("more")'), "x", (11, 2)),
     Case("indexed_read_before_direct",
          INDEX_WRITE + "consume(n uint,x *uint,m uint,y *uint) { *x=n; *y=m }\n" + INDEX_LOCALS +
-         " consume(a[0],&v,write(&a[0]),&v)\n", "a", (6, 2)),
+         " consume(a[0],&v,write(&a[0]),&v)\n", "a", (6, 18), (6, 10)),
     Case("named_indexed_read_before_direct",
          INDEX_WRITE + "consume(x,y *uint,m,n uint) { *x=n; *y=m }\n" + INDEX_LOCALS +
-         " consume(n=a[0],y=&v,m=write(&a[0]),x=&v)\n", "a", (6, 2)),
+         " consume(n=a[0],y=&v,m=write(&a[0]),x=&v)\n", "a", (6, 24), (6, 12)),
     Case("indexed_mutation_written_before_read",
          INDEX_WRITE + "consume(m uint,x *uint,n uint,y *uint) { *x=n; *y=m }\n" + INDEX_LOCALS +
          " consume(write(&a[0]),&v,a[0],&v)\n", "v", (6, 2)),
+    Case("indexed_read_without_direct_conflict",
+         INDEX_WRITE + "consume(n uint,x *uint,m uint,y *uint) { *x=n; *y=m }\n" + INDEX_LOCALS +
+         " w=0\n consume(\n  a[0],&v,\n  write(&a[0]),&w)\n", "a", (9, 3), (8, 3)),
+    Case("indexed_read_ambiguous",
+         INDEX_WRITE + "consume(n uint,x *uint,m,k uint): *x=n+m+k\n" + INDEX_LOCALS +
+         " consume(a[0],&v,write(&a[0]),a[0])\n", "a", (6, 2)),
     Case("stored_pointer", WRAPPER + VISIT + FIELD + ' _=visit(h.ctx,&h)\n', "c", (8, 16), (8, 10)),
     Case("other_stored_pointer", TWO_FIELDS + ' _=visit(h.other,&h)\n', "a", (9, 18), (9, 10)),
     Case("indirect_stored_pointer", WRAPPER + VISIT + FIELD + ' p=&h\n _=visit(p.ctx,p)\n', "c", (9, 16), (9, 10)),

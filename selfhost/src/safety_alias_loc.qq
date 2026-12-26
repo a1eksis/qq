@@ -33,7 +33,7 @@ _direct_sites(sm const *Sema, d,n,i,j uint, at SourceLoc) ?OperandSites uses all
   if root==NO || root==owner || !safety_util.set_has_add(&seen,root): return none
  _ordered_sites(ctx,first,second,at)
 
-_sites(sc *SCtx, id,start,i,j uint, at SourceLoc, direct_only bool) ?OperandSites uses alloc mem:
+_sites(sc *SCtx, id,start,i,j uint, at SourceLoc, direct_only,indexed bool) ?OperandSites uses alloc mem:
  ctx=sc.sm.ctx; call=&ctx.exprs[id]
  // Formatted pushes have a separate lowering for the receiver.
  if call.kind!=EK_CALL || sc.sm.einfo[id].rk==RK_PUSH_FSTR: return none
@@ -47,6 +47,8 @@ _sites(sc *SCtx, id,start,i,j uint, at SourceLoc, direct_only bool) ?OperandSite
  elif !(rk in RK_FN,RK_METHOD,RK_IFACE_CALL,RK_BUILTIN,RK_ENUM_VAL,RK_EXTERN) && cal.ty!=NO && sc.sm.tys[cal.ty].kind==K_CLOSURE:
   first=call.a
  n=ctx.explicit_args(call)
+ if indexed && i<j && j<n && rk==RK_FN:
+  return _ordered_sites(ctx,ctx.cargs[call.d+i].val,ctx.cargs[call.d+j].val,at)
  // Operand zero is the written receiver.
  if direct_only && i==1 && j==2 && n==2 && rk==RK_METHOD && ctx.exprs[call.a].kind==EK_FIELD:
   a=ctx.cargs[call.d].val; b=ctx.cargs[call.d+1].val
@@ -68,9 +70,9 @@ _rk_name(sc *SCtx, rk uint) str uses alloc:
  if (rk&safety_alias.RK_TAG_GLOB)!=0: return safety_glob.rk_glob_name(sc.sm,rk)
  lname(sc,rk)
 
-emit(sc *SCtx, st *State, id,start uint, at SourceLoc, owner,i,j uint, direct_only bool) uses alloc mem io:
- sites=_sites(sc,id,start,i,j,at,direct_only)
- named=if sites!=none: safety_alias_name.stored_pointer_owner(sc,st,id,start,i,j) else: NO
+emit(sc *SCtx, st *State, id,start uint, at SourceLoc, owner,i,j uint, direct_only,indexed bool) uses alloc mem io:
+ sites=_sites(sc,id,start,i,j,at,direct_only,indexed)
+ named=if sites!=none && !indexed: safety_alias_name.stored_pointer_owner(sc,st,id,start,i,j) else: NO
  msg = trust { pool.join3(&sc.sm.ctx.sp, "cannot borrow '", _rk_name(sc, if named==NO: owner else: named), "' as mutable while also borrowed in the same call") }
  if site=sites:
   if safety_util.set_has_add(&sc.seen_e132,id):

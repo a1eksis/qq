@@ -67,6 +67,12 @@ impl Access {
     fn conflicts(self, other: Self) -> bool { self != other || self == Self::Exclusive }
 }
 
+#[derive(Clone, Copy)]
+enum AliasPair {
+    Direct(usize, usize),
+    IndexedRead(usize, usize),
+}
+
 #[derive(Default)]
 pub(super) struct Operand {
     pub(super) borrows: Vec<PlaceBorrow>,
@@ -454,7 +460,7 @@ impl Checker<'_> {
                     && !call.is_some_and(|ctx| self.sibling_args(ctx, sc, id, i, j, &mut chain))
                 {
                     hit = Some(a.stable_owner_name(b, (sc, st), row, peer));
-                    pair = Some((i, j));
+                    pair = Some(AliasPair::Direct(i, j));
                 }
                 if hit.is_none() && !b.arena_slot {
                     hit = a.arenas.iter().find_map(|(r, name, p)| b.conflicts(r, p, Access::Shared).then_some(name.as_str()));
@@ -462,7 +468,12 @@ impl Checker<'_> {
                 if hit.is_none() && !a.call_global {
                     hit = b.mutations.iter().find_map(|(r, name, p, _)| {
                         let borrowed = a.conflicts(r, p, Access::Exclusive) && !call.is_some_and(|ctx| self.can_reserve(ctx, sc, id, i, j));
-                        (borrowed || a.reads.iter().chain(&a.arenas).any(|(root, _, path)| super::safety::globals::root_matches(root, r) && alias_overlap(path, p))).then_some(name.as_str())
+                        let overlaps = |(root, _, path): &PlaceKey| super::safety::globals::root_matches(root, r) && alias_overlap(path, p);
+                        if !borrowed && a.reads.iter().any(overlaps) {
+                            pair = Some(AliasPair::IndexedRead(i, j));
+                            return Some(name.as_str());
+                        }
+                        (borrowed || a.arenas.iter().any(overlaps)).then_some(name.as_str())
                     });
                 }
                 if let Some(dn) = hit {

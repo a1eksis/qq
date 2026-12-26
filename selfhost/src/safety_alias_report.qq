@@ -9,7 +9,7 @@ _ap_overlap(sc *SCtx, a, b uint) bool:
 
 struct Hit:
  owner,first,second,kind uint
- ambiguous bool
+ ambiguous,indexed bool
 
 DIRECT = 0
 ARENA = 1
@@ -33,17 +33,33 @@ _could_be_direct(sc *SCtx,gm,gn uint,best Hit) bool:
    if !_before(best.first,best.second,a.grp,b.grp) && _direct(sc,a,b,false): return true
  false
 
-_rank_call(sc *SCtx,id,gn uint) bool:
+_rank_call(sc *SCtx,id,gm,gn uint) bool:
  sm=sc.sm; ctx=sm.ctx; ex=&ctx.exprs[id]
  if ex.kind!=EK_CALL || sm.einfo[id].rk==RK_PUSH_FSTR || sm.einfo[ex.a].rk!=RK_FN: return false
- !sc.al_grps[gn-1].call_global && ctx.explicit_args(ex)==ex.ival
+ !(gn>gm && sc.al_grps[gn-1].call_global) && ctx.explicit_args(ex)==ex.ival
 
-_consider(best *Hit, rank bool, owner,first,second,kind uint) bool:
- if !rank { best.owner=owner; return true }
+_indexed_pair(sc *SCtx, id,gm,gn,mm,mn,rm,rn uint, best Hit) bool:
+ if best.first>=best.second || mn!=mm+1 || !_rank_call(sc,id,gm,gn): return false
+ // A unique write and read pair makes the result independent of row order.
+ m=sc.al_muts[mm]
+ for j in gm..gn:
+  a=sc.al_grps[j]
+  if a.grp!=m.grp && safety_glob.rk_matches(a.rk,m.rk) && _ap_overlap(sc,a.pid,m.pid): return false
+ for j in rm..rn:
+  r=sc.al_reads[j]
+  if r.grp!=best.first && r.grp!=m.grp && safety_glob.rk_matches(r.rk,m.rk) && _ap_overlap(sc,r.pid,m.pid): return false
+ true
+
+_consider(best *Hit, rank bool, owner,first,second,kind uint, indexed bool=false) bool:
+ if !rank {
+  *best=Hit{owner=owner first=NO second=NO kind=kind}
+  if indexed { best.first=first; best.second=second; best.indexed=true }
+  return true
+ }
  if owner==NO: return false
  same=first==best.first && second==best.second
  if _before(first,second,best.first,best.second) || (same && kind<best.kind):
-  *best=Hit{owner=owner first=first second=second kind=kind}
+  *best=Hit{owner=owner first=first second=second kind=kind indexed=indexed}
  elif same && kind==best.kind && owner!=best.owner: best.ambiguous=true
  false
 
@@ -64,7 +80,7 @@ pkg aliasing(sc *SCtx, st *State, id, gm, mm, rm, am, amask uint, arena_slot *Ve
      break
    if best.owner!=NO: break
  direct=best
- rank=direct.owner!=NO && (an>am || mn>mm) && _rank_call(sc,id,gn)
+ rank=direct.owner!=NO && (an>am || mn>mm) && _rank_call(sc,id,gm,gn)
  if (best.owner==NO || rank) && check_pairs && gn>gm && an>am:
   for i in am..an:
    a=sc.al_arena[i]
@@ -88,7 +104,7 @@ pkg aliasing(sc *SCtx, st *State, id, gm, mm, rm, am, amask uint, arena_slot *Ve
     r=sc.al_reads[j]
     if m.grp!=r.grp && safety_glob.rk_matches(m.rk,r.rk) && _ap_overlap(sc,m.pid,r.pid):
      owner=if m.rk==safety_glob.RK_GLOB_ANY: r.rk else: m.rk
-     if _consider(&best,rank,owner,r.grp,m.grp,NESTED): break
+     if _consider(&best,rank,owner,r.grp,m.grp,NESTED,indexed=true): break
    if best.owner!=NO && !rank: break
    for j in am..an:
     a=sc.al_arena[j]
@@ -98,5 +114,8 @@ pkg aliasing(sc *SCtx, st *State, id, gm, mm, rm, am, amask uint, arena_slot *Ve
    if best.owner!=NO && !rank: break
  if rank && best.kind!=DIRECT:
   if best.ambiguous || _could_be_direct(sc,gm,gn,best): best=direct
-  else { best.first=NO; best.second=NO }
- if best.owner!=NO: safety_alias_loc.emit(sc,st,id,gm,SourceLoc{fi ln col},best.owner,best.first,best.second,mn==mm && an==am)
+  elif !best.indexed { best.first=NO; best.second=NO }
+ if best.owner!=NO:
+  indexed=best.indexed && an==am && (rank || !_could_be_direct(sc,gm,gn,best)) && _indexed_pair(sc,id,gm,gn,mm,mn,rm,rn,best)
+  if best.indexed && !indexed { best.first=NO; best.second=NO }
+  safety_alias_loc.emit(sc,st,id,gm,SourceLoc{fi ln col},best.owner,best.first,best.second,mn==mm && an==am,indexed)

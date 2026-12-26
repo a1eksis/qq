@@ -60,7 +60,7 @@ _is_dangerous_global(a str) bool:
   "style","href","src","action","formaction","poster","cite","background": true
   "usemap","longdesc","profile","manifest","ping","srcset","imagesrcset","xlink:href": true
   "srcdoc","codebase","classid","archive","pluginspage","dynsrc","lowsrc","definitionurl": true
-  "icon","attributename","values","from","to","by","is": true
+  "icon","attributename","values","from","to","by","is","xml:base": true
   _: false
 
 HtmlCtx._is_dangerous_attr() bool:
@@ -76,8 +76,8 @@ HtmlCtx._is_dangerous_attr() bool:
     "link": a == "rel" || a == "as"
     "object": a == "data" || a == "type"
     "param": a == "value"
-    "meta": a == "content" || a == "http-equiv"
-    "iframe": a == "sandbox"
+    "meta": a == "content" || a == "http-equiv" || a == "charset"
+    "iframe": a == "sandbox" || a == "allow"
     "embed": a == "code" || a == "type"
     "applet": a == "code"
     "annotation-xml": a == "encoding"
@@ -459,3 +459,17 @@ test "foreign stack limits and ambiguous recovery deny interpolation permanently
  c = ctx_new(); c.feed("<svg>")
  for i..32: c.feed("<g>")
  assert(c.blocked && c._mode() == _Mode.deny)
+
+test "template HTML denies xml:base, iframe allow, and meta charset attributes":
+ for s in [
+  "<div xml:base=\"", "<svg xml:base='", "<div XML:BASE=",
+  "<iframe allow=\"", "<iframe allow='", "<IFRAME ALLOW=",
+  "<meta charset=\"", "<meta charset='", "<META CHARSET="
+ ]:
+  c = ctx_new(); c.feed(s)
+  assert(c._mode() == _Mode.deny)
+  msg = str.buf_new(); c.deny_reason(&msg)
+  assert(str.contains(msg.as_str(), "sensitive attribute"))
+ for s in ["<div allow=\"", "<div charset=\"", "<iframe title=\""]:
+  c = ctx_new(); c.feed(s)
+  assert(c._mode() == _Mode.text)

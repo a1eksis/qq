@@ -122,17 +122,67 @@ pkg explicit(sm *Sema, cfg const *Scfg, st *ScfgState, sum const *ScfgSum, op Sc
  cs=call_summary(sm,sum,op.origin_expr)
  writes(st,cs.glob_mut)
  key=place_key(cfg,op.place)
- if key==key_root_only(key) && key_root_kind(key)==SC_ROOT_LOCAL: st.vacate(key)
+ if key==key_root_only(key) && (key_root_kind(key) in SC_ROOT_LOCAL,SC_ROOT_PARAM): st.vacate(key)
  cs.close_borrow
+
+// A named replacement needs a closed parameter or an address of inline storage.
+_replacement_slot(sm *Sema, cfg const *Scfg, st const *ScfgState, key, ty uint) bool:
+ if st.current_op==0: return false
+ end=st.current_op-1
+ closed=key_root_kind(key)==SC_ROOT_PARAM && st.is_vacant(key)
+ while true:
+  if !closed && (key_root_kind(key)!=SC_ROOT_LOCAL || st.find_closed(key)!=NO): return false
+  before=NO; pid=NO; later=false
+  for i..cfg.ops.len:
+   op=cfg.ops[i]
+   if i>=end && cfg.ops[end].block==cfg.entry: break
+   // A back edge can carry a later rebind past the store.
+   if later && op.kind==SC_EXIT && op.subkind==SC_BRANCH && op.target==op.target2 && op.target<cfg.blocks.len:
+    term=cfg.blocks[op.target].terminator_op
+    if term<end && (before==NO || before<=term): return false
+   swapped=op.kind==SC_SWAP && (root_key(cfg,op.src)==key || root_key(cfg,op.place)==key)
+   exposed=!closed && op.kind==SC_BORROW && root_key(cfg,op.place)==key && cfg.places[op.place].projection_n==0
+   if !swapped && !exposed && (root_key(cfg,op.dst)!=key || cfg.places[op.dst].projection_n!=0): continue
+   if i>=end { later=true; continue }
+   if swapped || exposed: return false
+   if closed || before!=NO || i==0 || !(op.kind in SC_ASSIGN,SC_COPY,SC_MOVE): return false
+   addr=cfg.ops[i-1]
+   if addr.kind!=SC_BORROW || addr.dst!=op.src || addr.origin_expr!=op.origin_expr || addr.origin_expr>=sm.ctx.exprs.len || sm.ctx.exprs[addr.origin_expr].kind!=EK_ADDROF: return false
+   before=i-1; pid=addr.place
+  if before==NO: return closed
+  if pid>=cfg.places.len: return false
+  p=cfg.places[pid]
+  if p.root_kind!=SC_ROOT_LOCAL && !(p.root_kind==SC_ROOT_PARAM && p.root!=0 && p.root<=param_count(sm,cfg.fn_id)): return false
+  // A fixed array owns its elements. A slice only describes borrowed storage.
+  indirect=false
+  for i..p.projection_n:
+   pr=cfg.projections[p.projection_s+i]
+   if pr.origin_expr>=sm.ctx.exprs.len: return false
+   ex=sm.ctx.exprs[pr.origin_expr]
+   if ex.a>=sm.einfo.len || sm.einfo[ex.a].ty>=sm.tys.len: return false
+   t=sm.tys[sm.einfo[ex.a].ty]
+   if ex.kind==EK_INDEX && t.kind==K_ARRAY: continue
+   if ex.kind==EK_DEREF && i==0: indirect=true
+   elif ex.kind==EK_FIELD:
+    if i==0 && t.kind==K_PTR { indirect=true; t=sm.tys[t.a] }
+    if t.kind!=K_STRUCT || sm.structs[t.a].is_packed: return false
+   else: return false
+  if !indirect:
+   target=place_key(cfg,pid)
+   return sm.ty_size(ty)!=0 || (st.is_vacant(target) && st.find_closed(target)==NO)
+  key=root_key(cfg,pid); end=before
+ false
 
 // A pointer expression need not designate a known drop slot.
 // Its possible destinations still invalidate outstanding views.
-_indirect_store(cfg const *Scfg, st *ScfgState, op ScfgOp, emit bool, out *Vec<ScfgDiag>) uses alloc:
+_indirect_store(sm *Sema, cfg const *Scfg, st *ScfgState, op ScfgOp, emit bool, out *Vec<ScfgDiag>) uses alloc:
  if op.dst>=cfg.places.len: return
  p=cfg.places[op.dst]
- if p.root_kind!=SC_ROOT_TEMP || p.projection_n!=1 || cfg.projections[p.projection_s].kind!=SC_PROJ_DEREF: return
- root=root_key(cfg,op.dst)
- if emit && st.trust_depth==0: emit_diag(out,SC_DIAG_REPLACE as byte,cfg.fn_id,root,op.span,op.span,op.span)
+ if p.projection_n!=1 || cfg.projections[p.projection_s].kind!=SC_PROJ_DEREF: return
+ root=root_key(cfg,op.dst); temp=p.root_kind==SC_ROOT_TEMP
+ if emit && st.trust_depth==0 && (temp || !_replacement_slot(sm,cfg,st,root,op.target)):
+  emit_diag(out,SC_DIAG_REPLACE as byte,cfg.fn_id,root,op.span,op.span,op.span)
+ if !temp: return
  for i..st.deps.len:
   d=st.deps[i]
   if d.place==root && dep_physical(d):
@@ -141,7 +191,7 @@ _indirect_store(cfg const *Scfg, st *ScfgState, op ScfgOp, emit bool, out *Vec<S
 
 pkg apply(sm *Sema, cfg const *Scfg, st *ScfgState, sum const *ScfgSum, op ScfgOp, emit bool, out *Vec<ScfgDiag>) uses alloc mem:
  if op.kind==SC_MOVE && op.target!=0 && op.target<sm.ty_flags.len && (sm.ty_flags[op.target] & safety_flags.OWN)!=0:
-  _indirect_store(cfg,st,op,emit,out)
+  _indirect_store(sm,cfg,st,op,emit,out)
  if sm.globals.len==0 && (!emit || st.deps.len==0): return
  key=place_key(cfg,op.place)
  if op.target==0 || op.target==NO || (op.kind==SC_DROP && op.subkind==1): return

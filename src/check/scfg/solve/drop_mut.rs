@@ -83,20 +83,82 @@ pub(super) fn explicit(c: &Checked, cfg: &Scfg, st: &mut State, sum: &Summary, o
     let effects = call_summary(c, sum, op.origin_expr);
     writes(st, effects.glob_mut);
     let key = place_key(cfg, op.place);
-    if key == root_only(key) && root_kind(key) == SC_ROOT_LOCAL { st.vacate(key); }
+    if key == root_only(key) && matches!(root_kind(key), SC_ROOT_LOCAL | SC_ROOT_PARAM) { st.vacate(key); }
     effects.close_borrow
 }
 
 pub(super) const DIAG_REPLACE: u8 = 45;
 
+// A named replacement needs either a closed parameter or a fresh address
+// of storage owned by this frame. A pointer copy carries no drop slot.
+fn replacement_slot(c: &Checked, cfg: &Scfg, st: &State, mut key: u64, ty: TyId) -> bool {
+    let mut end = st.current_op.saturating_sub(1) as usize;
+    let closed = root_kind(key) == SC_ROOT_PARAM && has(&st.vacant, key);
+    loop {
+        if !closed && (root_kind(key) != SC_ROOT_LOCAL || event(&st.closed, key).is_some()) { return false; }
+        let mut binding = None;
+        let mut later = false;
+        for (i, op) in cfg.ops.iter().enumerate() {
+            if i >= end && cfg.ops[end].block == cfg.entry { break; }
+            // A later rebind matters only if a loop carries it back past this store
+            // without executing the pointer initializer again.
+            if later && op.kind == SC_EXIT && op.subkind == SC_BRANCH && op.target == op.target2
+                && let Some(b) = cfg.blocks.get(op.target as usize)
+                && (b.terminator_op as usize) < end && binding.is_none_or(|(at, _)| at <= b.terminator_op as usize) {
+                return false;
+            }
+            let swap = op.kind == SC_SWAP && (root_key(cfg, op.src) == key || root_key(cfg, op.place) == key);
+            let exposed = !closed && op.kind == SC_BORROW && root_key(cfg, op.place) == key
+                && cfg.places[op.place as usize].projection_len == 0;
+            if !swap && !exposed && (root_key(cfg, op.dst) != key || cfg.places[op.dst as usize].projection_len != 0) { continue; }
+            if i >= end { later = true; continue; }
+            if swap || exposed { return false; }
+            if closed || binding.is_some() || i == 0 || !matches!(op.kind, SC_ASSIGN | SC_COPY | SC_MOVE) { return false; }
+            let addr = cfg.ops[i - 1];
+            if addr.kind != SC_BORROW || addr.dst != op.src || addr.origin_expr != op.origin_expr
+                || !matches!(c.program.arena.exprs.get(addr.origin_expr as usize), Some((Expr::AddrOf(_), _))) { return false; }
+            binding = Some((i - 1, addr.place));
+        }
+        let Some((before, pid)) = binding else { return closed };
+        let Some(p) = cfg.places.get(pid as usize) else { return false };
+        if p.root_kind != SC_ROOT_LOCAL && !(p.root_kind == SC_ROOT_PARAM && p.root != 0
+            && cfg.function(c).is_some_and(|f| p.root as usize <= f.params.len())) { return false; }
+        // A fixed array owns its elements. A slice only describes borrowed storage.
+        let mut indirect = false;
+        for i in 0..p.projection_len {
+            let pr = cfg.projections[(p.projection_start + i) as usize];
+            match c.program.arena.get_expr(ExprId(pr.origin_expr)).0 {
+                Expr::Index { base, .. } if matches!(c.types.get(c.ty_of(*base)), Ty::Array { .. }) => {}
+                Expr::Deref(_) if i == 0 => indirect = true,
+                Expr::Field { base, .. } => {
+                    let mut ty = c.ty_of(*base);
+                    if i == 0 && let Ty::Ptr { inner, .. } = *c.types.get(ty) { indirect = true; ty = inner; }
+                    if !matches!(c.types.get(ty), Ty::Struct(s) if !c.types.structs[s.0 as usize].packed) { return false; }
+                }
+                _ => return false,
+            }
+        }
+        if !indirect {
+            let target = place_key(cfg, pid);
+            return c.types.layout(ty).size != 0 || (has(&st.vacant, target) && event(&st.closed, target).is_none());
+        }
+        // Resolve the previous pointer at the point where its address was used.
+        key = root_key(cfg, pid);
+        end = before;
+    }
+}
+
 // A pointer expression can carry the address of an owner without proving
 // a drop slot. Expire views of every possible destination before the move.
-fn indirect_store(cfg: &Scfg, st: &mut State, op: ScfgOp, out: Option<&mut Vec<Diag>>) {
+fn indirect_store(c: &Checked, cfg: &Scfg, st: &mut State, op: ScfgOp, out: Option<&mut Vec<Diag>>) {
+    if !single_deref(cfg, op.dst) { return; }
     let root = root_key(cfg, op.dst);
-    if root_kind(root) != SC_ROOT_TEMP || !single_deref(cfg, op.dst) { return; }
-    if st.trust == 0 && let Some(out) = out {
+    let temp = root_kind(root) == SC_ROOT_TEMP;
+    if st.trust == 0 && let Some(out) = out
+        && (temp || !replacement_slot(c, cfg, st, root, TyId(op.target))) {
         emit(out, diag(DIAG_REPLACE, cfg, root, op.span, op.span, op.span));
     }
+    if !temp { return; }
     for i in 0..st.deps.len() {
         let d = st.deps[i];
         if d.place == root && d.physical() {
@@ -108,7 +170,7 @@ fn indirect_store(cfg: &Scfg, st: &mut State, op: ScfgOp, out: Option<&mut Vec<D
 
 pub(super) fn apply(c: &Checked, cfg: &Scfg, st: &mut State, sum: &Summary, facts: &Facts, op: ScfgOp, mut out: Option<&mut Vec<Diag>>) {
     if op.kind == SC_MOVE && op.target != 0 && op.target != SC_NO && facts.owns(TyId(op.target)) {
-        indirect_store(cfg, st, op, out.as_deref_mut());
+        indirect_store(c, cfg, st, op, out.as_deref_mut());
     }
     if c.globals.is_empty() && (out.is_none() || st.deps.is_empty()) { return; }
     let key = place_key(cfg, op.place);

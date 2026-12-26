@@ -63,6 +63,44 @@ check(n uint)!missing:
     # Closing a descriptor does not close the data borrowed by its elements.
     yield "live_copy", SHADOW_CASES["borrowed_copy_live"][0], ()
     yield "closed_table", SHADOW_CASES["borrowed_table_closed"][0], (("E130", 9),)
+    # A pointer returned by a call lacks the drop slot of a direct local address.
+    entry = "struct Entry: n uint\nEntry.close(): n=0\n"
+    local = entry + "take(p *Entry) *Entry: p\nf():\n e=Entry{1}\n"
+    for name, addr, expected in (
+        ("local", "&e", ()), ("call", "take(&e)", (("E123", 7),)),
+    ):
+        yield "owner_address_" + name, local + f" p={addr}\n *p=Entry{{2}}\n", expected
+    yield "owner_address_optional", local.replace(") *Entry:", ") ?*Entry:") + (
+        " if p=take(&e):\n  *p=Entry{2}\n"), (("E123", 7),)
+    # A fixed array owns its elements. A slice only describes the caller's storage.
+    for name, ty, expected in (
+        ("array", "Entry[2]", ()), ("slice", "[]Entry", (("E123", 5),)),
+    ):
+        yield "owner_slot_" + name, entry + f"put(e {ty}):\n p=&e[0]\n *p=Entry{{2}}\n", expected
+    for name, address, expected in (
+        ("fresh", "p=&*a", ()), ("copy", "p=a", (("E123", 7),)),
+        ("rebind", "p=&e; p=&e", (("E123", 7),)),
+        ("addressed", "p=&e; _=&p", (("E123", 7),)),
+    ):
+        yield "owner_slot_" + name, entry + f"put():\n e=Entry{{1}}\n a=&e\n {address}\n *p=Entry{{2}}\n", expected
+    # Only the pointer initialized outside the loop carries a rebind to the next iteration.
+    for name, setup, reset, expected in (
+        ("carried", "p=&e", "", (("E123", 6),)),
+        ("fresh", "_=e.n", "p=&e; ", ()),
+    ):
+        yield "owner_loop_" + name, entry + (
+            f"put(a *Entry):\n e=Entry{{0}}\n {setup}\n for i..2 {{ {reset}*p=Entry{{i}}; p=a }}\n"), expected
+    for name, release, expected in (
+        ("missing", "_=c", (("E123", 5),)),
+        ("explicit", "drop_val(p)", ()),
+        ("conditional", "if c: drop_val(p)", (("E123", 5),)),
+        ("branches", "if c { p.close() } else { drop_val(p) }", ()),
+        ("other", "drop_val(q)", (("E123", 5),)),
+        ("redirect", "drop_val(p); p=q", (("E123", 5),)),
+        ("reused", "drop_val(p); *p=Entry{1}", (("E123", 5),)),
+    ):
+        yield "owner_store_" + name, entry + f"put(p,q *Entry,c bool):\n {release}\n *p=Entry{{2}}\n", expected
+
     base = """struct Ref: p *uint
 Ref.close(): _=p
 pass(p *Ref) *Ref: p

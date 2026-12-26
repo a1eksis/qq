@@ -1,6 +1,7 @@
 /// Miri-grade dynamic memory, initialization shadow, provenance, quarantine, and sync checker for `interp`.
 
 import ast.*; import interp_rt.*; import tys.*; import std/bytes
+import std/cell
 const _REDZONE = 16
 
 // Grow upward from the end of the main stack. Padding must be safe to copy
@@ -127,6 +128,14 @@ clear_stack_init(vm *Vm, lo, hi uint) uses alloc mem:
  else: memzero(vm.init_bm.ptr + bi, ei - bi)
  if vm.mt != 0: interp_mt.clear_race(vm, lo, hi - lo)
  if vm.borrows != 0: interp_borrows.shadow_clear(vm, lo, hi - lo)
+
+pkg recycle_bitmap(vm *Vm, bitmap ?*cell.Cell<Vec<byte>>) uses alloc io mem sync:
+ if slot = bitmap:
+  vm.init_bm.truncate((STACK_TOP - MEM_BASE) >> 3)
+  saved = vm.init_bm.take()
+  vm.close()
+  slot.set(saved)
+ else: vm.close()
 
 _fill_poison(dst *byte, len uint) uses mem:
  i = 0

@@ -1,6 +1,7 @@
 /// Pure-`.qq` reference interpreter driver, call frames, and statement executor.
 
 import ast.*; import interp_expr.*; import interp_rt.*
+import std/cell
 struct RunRes:
  ok, unsupported, used_mt, bt_trunc bool
  code, err_tag, val, fail_seed, fail_fn, fail_line uint
@@ -18,15 +19,15 @@ _annotate_fail(r *RunRes, seed, total uint) uses alloc:
   elif !r.ok { r.stderr.push(" (trap "); r.stderr.push_u64(r.code); r.stderr.push_byte(')') }
   r.stderr.push_byte('\n')
 
-_run_interleave(sm *tys.Sema, entry uint, argv const []str, release, redirect bool, interleave uint, strict_borrows bool = false, stream bool = false) RunRes uses alloc mem io sync net:
+_run_interleave(sm *tys.Sema, entry uint, argv const []str, release, redirect bool, interleave uint, strict_borrows bool = false, stream bool = false, bitmap ?*cell.Cell<Vec<byte>> = none) RunRes uses alloc mem io sync net:
  n_sched, pin = interp_dpor.resolve_interleave(interleave)
- if pin != NO: return _run_fn(sm, entry, argv, release, redirect, pin, strict_borrows, stream=stream)
- r0 = _run_fn(sm, entry, argv, release, redirect, 0, strict_borrows, stream=stream && n_sched<=1)
+ if pin != NO: return _run_fn(sm, entry, argv, release, redirect, pin, strict_borrows, stream=stream, bitmap=bitmap)
+ r0 = _run_fn(sm, entry, argv, release, redirect, 0, strict_borrows, stream=stream && n_sched<=1, bitmap=bitmap)
  if n_sched <= 1 || r0.unsupported || !r0.ok || r0.code != 0 || !r0.used_mt:
   if !r0.ok || r0.code != 0: _annotate_fail(&r0, 0, n_sched)
   return r0
  for s in 1..n_sched:
-  rs = _run_fn(sm, entry, argv, release, redirect, s, strict_borrows)
+  rs = _run_fn(sm, entry, argv, release, redirect, s, strict_borrows, bitmap=bitmap)
   if rs.unsupported || !rs.ok || rs.code != 0:
    _annotate_fail(&rs, s, n_sched); r0.close(); return rs
   rs.close()
@@ -36,8 +37,8 @@ _run_interleave(sm *tys.Sema, entry uint, argv const []str, release, redirect bo
 run_fn_os(sm *tys.Sema, entry uint, argv const []str, release bool, interleave uint = 0, strict_borrows bool = false) RunRes uses alloc mem io sync net:
  _run_interleave(sm, entry, argv, release, false, interleave, strict_borrows, true)
 
-test_fn(sm *tys.Sema, entry uint, redirect, release bool, interleave uint = 0, strict_borrows bool = false, detail ?*Buf = none) ?bool uses alloc mem io sync net:
- ir = _run_interleave(sm, entry, [], release, redirect, interleave, strict_borrows)
+test_fn(sm *tys.Sema, entry uint, redirect, release bool, interleave uint = 0, strict_borrows bool = false, detail ?*Buf = none, bitmap ?*cell.Cell<Vec<byte>> = none) ?bool uses alloc mem io sync net:
+ ir = _run_interleave(sm, entry, [], release, redirect, interleave, strict_borrows, bitmap=bitmap)
  if ir.unsupported: return none
  ok = ir.ok && ir.code == 0
  if !ok {
@@ -49,10 +50,11 @@ test_fn(sm *tys.Sema, entry uint, redirect, release bool, interleave uint = 0, s
 run_traced(sm *tys.Sema, entry uint, argv const []str, release, redirect, strict_borrows bool, log *diff_trace.TraceLog) RunRes uses alloc mem io sync net:
  _run_fn(sm, entry, argv, release, redirect, 0, strict_borrows, trust { log as uint })
 
-_run_fn(sm *tys.Sema, entry uint, argv const []str, release, redirect bool, sched_seed uint = 0, strict_borrows bool = false, trace_ptr uint = 0, stream bool = false) RunRes uses alloc mem io sync net:
+_run_fn(sm *tys.Sema, entry uint, argv const []str, release, redirect bool, sched_seed uint = 0, strict_borrows bool = false, trace_ptr uint = 0, stream bool = false, bitmap ?*cell.Cell<Vec<byte>> = none) RunRes uses alloc mem io sync net:
  if entry == NO || entry >= sm.fns.len:
   return RunRes{code=TRAP_MEM bt=vec.new<Frame>() stdout=str.buf_new() stderr=str.buf_new()}
- vm = vm_new(sm, argv, true); vm.redirect=redirect; vm.release=release; vm.sched_seed=sched_seed; vm.trace=trace_ptr; vm.stream=stream
+ cached = if bm = bitmap: bm.replace(vec.new<byte>()) else: vec.new<byte>()
+ vm = vm_new_with_bitmap(sm, argv, true, cached); vm.redirect=redirect; vm.release=release; vm.sched_seed=sched_seed; vm.trace=trace_ptr; vm.stream=stream
  if vm.flow == FL_NONE && interp_borrows.resolve_strict(strict_borrows): interp_borrows.borrows_init(&vm)
  if vm.flow == FL_NONE: interp_layout.init_globals(&vm)
  sr = 0; ef = sm.fns[entry]; hs = has_sret(sm, ef.ret)
@@ -67,7 +69,8 @@ _run_fn(sm *tys.Sema, entry uint, argv const []str, release, redirect bool, sche
  so = str.buf_new(); se = str.buf_new(); bt = vec.with_cap<Frame>(vm.trap_bt_n); btr = vm.trap_bt_trunc
  for bi..vm.trap_bt_n { bt.push(vm.trap_bt[bi]) }
  trust { memcpy((&so) as *byte, (&vm.stdout) as const *byte, Buf.size); memzero((&vm.stdout) as *byte, Buf.size); memcpy((&se) as *byte, (&vm.stderr) as const *byte, Buf.size); memzero((&vm.stderr) as *byte, Buf.size) }
- vm.close()
+ // Every newly live stack slot is cleared by sp_alloc before it can be read.
+ interp_mem.recycle_bitmap(&vm, bitmap)
  RunRes{=ok unsupported=unsup used_mt=umt bt_trunc=btr =code err_tag=etag =val fail_seed=sched_seed fail_fn=ffn fail_line=fln =bt stdout=so stderr=se}
 
 _ret_slot_addr(vm *Vm, f const *tys.FnInfo) uint:

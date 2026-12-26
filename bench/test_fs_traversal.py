@@ -107,7 +107,39 @@ main() int uses io alloc:
  0
 '''
 
-WINDOWS = '''import std/fs
+WINDOWS = r'''import std/fs
+import std/glob
+import std/os
+import std/str
+
+check_walk() int uses io alloc:
+ cwd=os.cwd() !io: return 7
+ here=cwd.as_str()
+ if here.len<3||here[1]!=':': return 8
+ drive=here[..2]
+ root=f"{drive}/"
+ entries=fs.list_dir(root) !io: return 9
+ entries.sort_names()
+ i=0; same=true
+ fs.walk_each(root,1,|e| {
+  same=i<entries.len()&&e.relative()==entries.name(i)&&e.kind==entries.kind(i)
+  if same: i++
+  same
+ }) !io: return 10
+ if !same||i!=entries.len(): return 11
+ rel=glob.walk(drive,"src",1) !io: return 12
+ if rel.len!=1||rel[0].as_str()!=f"{drive}src": return 13
+ data=fs.read_all(rel[0].as_str()) !_: return 14
+ if data.as_str()!="same": return 15
+ ns=str.buf_from("\\\\?\\")
+ for c in here: ns.push_byte(if c=='/': '\\' else: c)
+ ns.push("\\tree")
+ paths=fs.walk_dir(ns.as_str()) !io: return 16
+ matches=glob.walk(ns.as_str(),"sub/leaf",2) !io: return 17
+ if paths.len()!=2||matches.len!=1||paths.name(1)!=matches[0].as_str(): return 18
+ leaf=fs.read_all(matches[0].as_str()) !_: return 19
+ if leaf.as_str()!="nested": return 20
+ 0
 main() int uses io alloc:
  if sys_read_dir(".", -2)!=none: return 1
  d=fs.list_dir(".")?
@@ -118,7 +150,7 @@ main() int uses io alloc:
  fs.copy_file("src","SRC") !io: return 5
  f.close()
  fs.copy_file("src","different") !io: return 6
- 0
+ check_walk()
 '''
 
 
@@ -184,11 +216,14 @@ def windows_aliases(qq, tmp, settings):
     if platform.system() != "Linux" or not Path(wine).is_file():
         print("SKIP Windows execution requires Wine64 on Linux")
         return
-    work = tmp / "windows"
-    work.mkdir()
+    # Exercise a volume root instead of Wine's synthetic mapping of the Unix root.
+    work = tmp / "wineprefix/drive_c/qq-traversal"
+    work.mkdir(parents=True)
     (work / "src").write_bytes(b"same")
     os.link(work / "src", work / "hard")
     (work / "different").write_bytes(b"old")
+    (work / "tree/sub").mkdir(parents=True)
+    (work / "tree/sub/leaf").write_bytes(b"nested")
     private = dict(settings, WINEPREFIX=str(tmp / "wineprefix"), WINEARCH="win64", WINEDEBUG="-all", DISPLAY="")
     try:
         run([wine, exe], work, private)
@@ -199,7 +234,7 @@ def windows_aliases(qq, tmp, settings):
         server = Path(wine).with_name("wineserver64")
         if server.is_file():
             run([server, "-k"], work, private, expect=None)
-    print("PASS Windows hardlink and open-reader aliases under Wine64")
+    print("PASS Windows file aliases and walk roots under Wine64")
 
 
 def traversal(cmd, work, settings):

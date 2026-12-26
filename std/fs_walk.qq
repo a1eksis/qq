@@ -12,17 +12,32 @@ pkg const COMPLETE=0
 pkg const FILTER=1
 pkg const STREAM=2
 
+// Convert only inserted separators. A Windows filename can contain a backslash byte inside a character.
+_glob_suffix(out *str.Buf,full str,prefixes const []uint) str uses alloc:
+ out.clear(); lo=prefixes[0]
+ for off in prefixes[1..]:
+  out.push(full[lo..off-1]); out.push_byte('/'); lo=off
+ out.push(full[lo..]); out.as_str()
+
 // Collectors charge full joined paths, streaming visitors only keep pending names.
 // Pending siblings share an open parent, so the handle count scales with depth.
 pkg walk_each_impl(root str,limit,mode uint,visit Fn(str,str,byte) bool uses alloc io)!io uses io alloc:
- r=ops.trim_slash(root)
  at=fs_at.supported()
+ win=!at&&(fs_at.windows()||(ops.windows_path(root) !io: false))
+ trimmed=ops.trim_slash(root)
+ r=if win&&trimmed.len==2&&trimmed[1]==':'&&root.len>2: root[..3] else: trimmed
+ namespace=win&&(str.starts_with(r,"\\\\?\\")||str.starts_with(r,"\\\\.\\"))
+ sep=if namespace: '\\' else: '/'
  if !at&&!fs.is_dir(r): fail io
  rootfd=if at: fs_at.open_dir(r)? else: -1
  defer fs_at.close(rootfd)
  if limit==0&&mode!=COMPLETE: return
  r.len<_MAX_BYTES else io
- stk=str.buf_new(); cur=str.buf_new(); ops.push_join(&cur,r,"")
+ stk=str.buf_new(); cur=str.buf_new(); rel=str.buf_new()
+ cur.push(r)
+ // A bare drive uses that drive's working directory. Its first name adjoins the colon.
+ if r.len>0&&r[r.len-1]!='/'&&!(win&&r.len==2&&r[1]==':'):
+  if !namespace||r[r.len-1]!='\\': cur.push_byte(sep)
  base=cur.len
  prefixes=vec.new<uint>(); todo=vec.new<(uint,uint,byte)>(); dirs=vec.new<int>()
  dirs.push(rootfd); todo.push((0,0,fs.PK_DIR as byte))
@@ -35,7 +50,8 @@ pkg walk_each_impl(root str,limit,mode uint,visit Fn(str,str,byte) bool uses all
    while dirs.len>dep: fs_at.close(dirs.pop() ?? -1)
    cur.truncate(prefixes[dep-1]); cur.push(stk.as_str()[off..]); stk.truncate(off)
    cs=cur.as_str()
-   if !visit(cs,cs[base..],kind): return
+   suffix=if namespace&&mode==FILTER&&dep>1: _glob_suffix(&rel,cs,prefixes.as_slice()[..dep]) else: cs[base..]
+   if !visit(cs,suffix,kind): return
   // A complete walk must check the last directory even at the depth limit.
   if kind!=fs.PK_DIR as byte||(mode!=COMPLETE&&dep>=limit): continue
   fd=rootfd
@@ -51,7 +67,7 @@ pkg walk_each_impl(root str,limit,mode uint,visit Fn(str,str,byte) bool uses all
    left=_MAX_BYTES-stk.len
   dep<limit&&i<=entries else io
   entries-=i
-  if dep>0: cur.push_byte('/')
+  if dep>0: cur.push_byte(sep)
   prefixes.truncate(dep); prefixes.push(cur.len)
   d.sort_names()
   while i>0:
@@ -67,3 +83,9 @@ pkg walk_each_impl(root str,limit,mode uint,visit Fn(str,str,byte) bool uses all
     old=cur.len; cur.push(name); found=sys_path_kind(cur.as_str()); cur.truncate(old)
     if found>0: k=found as byte
    todo.push((stk.len,dep+1,k)); stk.push(name)
+
+test "glob normalizes inserted separators in Windows names":
+ full="x:\\sub\x83\x5cdir\\leaf\x95\x5c.txt"
+ offsets uint[2]=[3,12]
+ scratch=str.buf_new()
+ assert(_glob_suffix(&scratch,full,offsets)=="sub\x83\x5cdir/leaf\x95\x5c.txt")

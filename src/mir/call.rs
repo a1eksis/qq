@@ -98,15 +98,19 @@ impl Lowerer<'_> {
         let types = &c.types;
         Some(match b {
             Builtin::Assert => {
-                if let Some(a) = args.first() {
-                    let c = self.lower_cond(a.value);
-                    if !self.terminated { self.emit_trap_if_zero(c, TRAP_ASSERT); }
+                match args {
+                    [a] if a.name.is_none() && matches!(c.program.arena.get_expr(a.value).0, Expr::Bool(false)) =>
+                        self.terminate_with_trap(TRAP_ASSERT, None),
+                    [a, ..] => {
+                        let cond = self.lower_cond(a.value);
+                        if !self.terminated { self.emit_trap_if_zero(cond, TRAP_ASSERT); }
+                    }
+                    [] => {}
                 }
                 Val::Void
             }
             Builtin::Trap | Builtin::ComptimeError => {
-                self.emit(Inst::Trap { code: TRAP_USER });
-                self.terminate(Term::Unreachable);
+                self.terminate_with_trap(TRAP_USER, None);
                 Val::Void
             }
             Builtin::Load => {

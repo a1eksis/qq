@@ -69,8 +69,12 @@ impl Lowerer<'_> {
         let (ok, fail) = (self.new_block(), self.new_block());
         if on_true { self.branch(cond, fail, ok); } else { self.branch(cond, ok, fail); }
         self.switch_to(fail);
+        self.terminate_with_trap(code, bounds);
+        self.switch_to(ok);
+    }
+
+    pub(super) fn terminate_with_trap(&mut self, code: u32, bounds: Option<(Bound, [Local; 2])>) {
         self.emit_at(Inst::Trap { code }, bounds);
         self.terminate(Term::Unreachable);
-        self.switch_to(ok);
     }
 }

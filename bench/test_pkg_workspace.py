@@ -290,16 +290,21 @@ def check(qq: Path, root: Path) -> None:
         member = case / "apps" / "app"
         (case / "src").mkdir(parents=True)
         (member / "src").mkdir(parents=True)
-        (case / "qq.toml").write_text(
-            'name = "root-app"\nversion = "0.1.0"\nentry = "src/main.qq"\n'
-            '[workspace]\nmembers = ["apps/app"]\n'
-        )
+        (case / "qq.toml").write_text('[workspace]\nmembers = ["apps/app"]\n')
         (member / "qq.toml").write_text('name = "app"\nversion = "0.1.0"\n')
         (member / "src" / "main.qq").write_text("main() int: 0\n")
         (case / "src" / "main.qq").write_text('test "root package is discovered": assert(true)\n')
         (member / "src" / "app_test.qq").write_text('test "workspace member is discovered": assert(true)\n')
-        tests = json.loads(run("test", "--workspace", "--json", cwd=case).stdout)
-        assert tests["total"] == 2 and tests["passed"] == 2, tests
+        for cwd in (case, member):
+            tests = json.loads(run(*workspace_test, cwd=cwd).stdout)
+            assert tests["total"] == tests["passed"] == 2, tests
+            assert {row["name"] for row in tests["cases"]} == {
+                "root package is discovered", "workspace member is discovered",
+            }, tests
+        (case / "src" / "qq.toml").write_text('name = "standalone"\nversion = "0.1.0"\n')
+        tests = json.loads(run(*workspace_test, cwd=case).stdout)
+        assert tests["total"] == tests["passed"] == 1, tests
+        assert tests["cases"][0]["name"] == "workspace member is discovered", tests
 
     with tempfile.TemporaryDirectory(prefix="qq-workspace-library-", dir=root) as tmp:
         case = Path(tmp)

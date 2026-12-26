@@ -224,6 +224,31 @@ forward(dst *str,v str):
               "set(p,b.as_str())\nb.close()\nputs(a.as_str())", "pass"),
     _outparam("read_only", "peek(p *str,s str): _=(*p).len+s.len",
               _BUF + "p=&s\npeek(p,b.as_str())\n" + _READ, "pass"),
+    Case("store_alias_implicit_global", "temporal", "check", "err:E132",
+         """struct Row: n uint
+mut total=Row{1}
+Row.read() uint uses state { total.n++; n }
+f() uint uses state: total.read()
+g() uint uses state { p=&total; p.read() }
+""", min_count=2, must_contain=("'total'",), selfhost_strict=True),
+    Case("store_alias_implicit_capture", "temporal", "check", "err:E132",
+         """mut total uint
+f() uses alloc state:
+ p=&total
+ inc=|| { *p=4; total++ }
+ inc()
+""", must_contain=("'total'",), selfhost_strict=True),
+    Case("store_alias_implicit_sibling", "temporal", "check", "pass",
+         """struct Row: n uint
+mut first=Row{1}
+mut second=Row{2}
+Row.read() uint uses state { first.n++; n }
+f() uint uses alloc state:
+ p=&second
+ inc=|| { p.n++; first.n++ }
+ inc()
+ second.read()
+""", selfhost_strict=True),
     Case("store_alias_same_global_mut_err", "temporal", "check", "err:E132",
          """mut total=1
 counter() *uint uses state { &total }

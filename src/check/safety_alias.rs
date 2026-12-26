@@ -402,7 +402,10 @@ impl Checker<'_> {
 
     #[allow(clippy::too_many_arguments)]
     pub(super) fn check_call_aliasing(&mut self, arena: &Arena, id: ExprId, callee: ExprId, args: &[CallArg], res: Option<&ExprRes>, sum: &SafetySummaries, sc: &mut SCtx, st: &State, span: Span) {
-        if sc.in_trust || args.is_empty() { return; }
+        if sc.in_trust { return; }
+        // A receiver and a global written by the callee are separate operands.
+        let call_mg = self.call_mut_globals(callee, args, res, sum);
+        if args.is_empty() && call_mg == 0 { return; }
         let ctx = (arena, sum, st);
         let recv = match res {
             Some(ExprRes::MethodCall { recv, func } | ExprRes::PushFStr { recv: Some(recv), push_fn: func, .. }) => Some((*recv, sum.mutates_receiver(*func), !sum.closes_slot(*func, 0) && !sum.arena_mutates_slot(*func, 0) && !self.in_ar_place(arena, &sum.is_ar, *recv))),
@@ -410,7 +413,6 @@ impl Checker<'_> {
             _ => self.is_ty(callee, |t| matches!(t, Ty::Closure { .. })).then_some((callee, true, false)),
         };
         let implicit = self.implicit_borrow(res, sum, sc);
-        let call_mg = self.call_mut_globals(callee, args, res, sum);
         let n = args.len() + usize::from(recv.is_some() || implicit.is_some()) + usize::from(call_mg != 0);
         if n < 2 || (n == 2 && args.iter().any(|a| literal(arena, a.value))) { return; }
         let mut groups = Vec::with_capacity(n);

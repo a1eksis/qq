@@ -1,6 +1,6 @@
 /// Dependency graph queries over the shared lockfile.
 
-import pkg_cache; import pkg_lock.*; import pkg_manifest.*; import pkg_workspace; import pool.*; import std/map
+import pkg_cache; import pkg_lock.*; import pkg_manifest.*; import pkg_semver; import pkg_workspace; import pool.*; import std/map
 
 struct WhyNode: idx, parent uint
 
@@ -9,14 +9,35 @@ _enqueue(unseen *map.StrMap, nodes *Vec<WhyNode>, name str, parent uint) uses al
   _ = unseen.remove(name)
   nodes.push(WhyNode{idx parent})
 
-// The manifest supplies root names only. The lock supplies all further edges,
-// even when a local checkout or registry is unavailable.
-_seed(sp *Pool, dir str, unseen *map.StrMap, nodes *Vec<WhyNode>, err *str) bool uses io alloc mem:
+_matches_registry(pin const *LockedPkg, dep Dep) bool:
+ registry = str.starts_with(pin.source, "registry:")
+ if dep.kind != SPEC_VER: return !registry
+ registry && pkg_semver.satisfies(pin.ver, dep.val)
+
+// The lock supplies further edges even when checkouts and registries are offline.
+_seed(sp *Pool, dir, target str, pins const *Vec<LockedPkg>, unseen *map.StrMap, nodes *Vec<WhyNode>, stale *Vec<uint>, err *str) bool uses io alloc mem:
  deps = vec.new<Dep>(); dev = vec.new<Dep>()
  if !read_deps(sp, dir, &deps, err, dev_deps=&dev): return false
- for dep in deps: _enqueue(unseen, nodes, dep.name, ast.NO)
- for dep in dev: _enqueue(unseen, nodes, dep.name, ast.NO)
+ deps.extend_slice(dev[..])
+ blocked = map.str_new()
+ for dep in deps:
+  if idx = unseen.get(dep.name):
+   if !_matches_registry(&pins[idx], dep) && blocked.get(dep.name) == none:
+    blocked.set(dep.name, 1); stale.push(idx)
+ // The queried pin must satisfy any direct requirement in this member.
+ target_stale = blocked.get(target) != none
+ for dep in deps:
+  if !target_stale && blocked.get(dep.name) == none: _enqueue(unseen, nodes, dep.name, ast.NO)
  true
+
+_find(pins const *Vec<LockedPkg>, unseen *map.StrMap, nodes *Vec<WhyNode>, target uint) uint uses alloc:
+ cursor = 0
+ while cursor < nodes.len:
+  idx = nodes[cursor].idx
+  if idx == target: return cursor
+  for child in pins[idx].deps: _enqueue(unseen, nodes, child, cursor)
+  cursor++
+ ast.NO
 
 /// Returns the shortest declared dependency chain from the selected project.
 /// At the workspace root every member contributes direct dependencies.
@@ -25,24 +46,28 @@ pkg why_path(sp *Pool, root, project, name str, pkgs const *Vec<LockedPkg>, out 
  if target == ast.NO { *err = join2(sp, "not_found:", name); return false }
  unseen = map.str_with_cap(pkgs.len)
  for i..pkgs.len: unseen.set(pkgs[i].name, i)
- nodes = vec.new<WhyNode>()
- if !_seed(sp, project, &unseen, &nodes, err): return false
+ nodes = vec.new<WhyNode>(); stale = vec.new<uint>()
+ if !_seed(sp, project, name, pkgs, &unseen, &nodes, &stale, err): return false
  if root == project:
   members = vec.new<str>()
   if !pkg_workspace.read_members(sp, root, &members, err): return false
   for member in members:
    dir = pkg_cache.join_raw(sp, root, member)
-   if !_seed(sp, dir, &unseen, &nodes, err): return false
- cursor = 0
- while cursor < nodes.len:
-  idx = nodes[cursor].idx
-  if idx == target:
-   while cursor != ast.NO:
-    out.push(sp.dup(pkgs[nodes[cursor].idx].name))
-    cursor = nodes[cursor].parent
-   out.reverse()
-   return true
-  for child in pkgs[idx].deps: _enqueue(&unseen, &nodes, child, cursor)
-  cursor++
+   if !_seed(sp, dir, name, pkgs, &unseen, &nodes, &stale, err): return false
+ cursor = _find(pkgs, &unseen, &nodes, target)
+ if cursor != ast.NO:
+  while cursor != ast.NO:
+   out.push(sp.dup(pkgs[nodes[cursor].idx].name))
+   cursor = nodes[cursor].parent
+  out.reverse()
+  return true
+ // Diagnose a stale root only when no current root reaches the target.
+ nodes.clear()
+ for idx in stale: _enqueue(&unseen, &nodes, pkgs[idx].name, ast.NO)
+ cursor = _find(pkgs, &unseen, &nodes, target)
+ if cursor != ast.NO:
+  while nodes[cursor].parent != ast.NO: cursor = nodes[cursor].parent
+  *err = join2(sp, "drift:", pkgs[nodes[cursor].idx].name)
+  return false
  *err = join2(sp, "unreachable:", name)
  false

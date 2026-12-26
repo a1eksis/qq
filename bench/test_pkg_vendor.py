@@ -66,6 +66,46 @@ def why(p):
     assert result.returncode == 0 and result.stdout == "mid -> common\n" and not result.stderr, result
 
 
+def why_stale_dev_route(p):
+    package(p.registry, "dev_anchor", common=V)
+    package(p.registry, "runtime", runtime_mid=V)
+    package(p.registry, "runtime_mid", common=V, dev_anchor=V)
+    p.select("ws/app", dev_anchor=V, runtime=V)
+    ws = p.app.parent
+    p.lock = ws / "qq.lock"
+    (ws / "qq.toml").write_text('[workspace]\nmembers = ["app", "other"]\n')
+    other = ws / "other"
+    other.mkdir()
+    dev = f'[dev-deps]\ndev_anchor = "{V}"\n'
+    member = 'name = "other"\n'
+    (other / "qq.toml").write_text(member + dev)
+    base = p.doc.read_text()
+    p.doc.write_text(base + dev)
+    p.sync(dev_anchor=V, runtime=V, runtime_mid=V, common=V)
+    p.registry.rename(p.base / "offline")
+    p.cache.rename(p.base / "previous")
+
+    short = {"ok": True, "path": ["dev_anchor", "common"]}
+    alternate = {"ok": True, "path": ["runtime", "runtime_mid", "common"]}
+    assert command(p, "why", "common") == short
+    stale = dev.replace(f'"{V}"', '"^2.0.0"')
+    p.doc.write_text(base + stale)
+    assert command(p, "why", "common") == alternate
+    assert command(p, "why", "common", cwd=ws) == short
+    command(p, "why", "dev_anchor", fail="drift:dev_anchor")
+    assert command(p, "why", "dev_anchor", cwd=ws)["path"] == ["dev_anchor"]
+
+    (other / "qq.toml").write_text(member + stale)
+    assert command(p, "why", "common", cwd=ws) == alternate
+    command(p, "why", "dev_anchor", cwd=ws, fail="drift:dev_anchor")
+    command(p, "why", "common", cwd=other, fail="drift:dev_anchor")
+    command(p, "why", "runtime_mid", cwd=other, fail="unreachable:runtime_mid")
+
+    (other / "qq.toml").write_text(member + f'[deps]\nruntime = "{V}"\n')
+    assert command(p, "why", "dev_anchor", cwd=ws)["path"] == ["runtime", "runtime_mid", "dev_anchor"]
+    assert not (other / "qq.lock").exists()
+
+
 def execute(p, cold=False, drift=False):
     before = p.snapshot()
     for tool in p.qq, p.qqc:
@@ -236,7 +276,7 @@ def main():
     parser.add_argument("--qq", type=Path, default=ROOT / "bin/qq")
     parser.add_argument("--qqc", type=Path, default=ROOT / "target/release/qqc")
     args = parser.parse_args()
-    for case in why, vendor, shared_pin, aliases, workspace_output, cache_output, cache_pinned:
+    for case in why, why_stale_dev_route, vendor, shared_pin, aliases, workspace_output, cache_output, cache_pinned:
         with tempfile.TemporaryDirectory(prefix="qq-vendor-") as d:
             case(Project(Path(d).resolve(), args.qq.resolve(), args.qqc.resolve()))
         print(case.__name__, "PASS")

@@ -47,6 +47,13 @@ _compiler_prefix(sp *Pool, cc, stage_dir str, host_windows bool) Vec<str> uses a
  args.push(cc)
  args
 
+_run_c_driver(args const []str, cross_dll bool) int uses io alloc:
+ rc=os.exec(args)
+ // The POSIX env wrapper uses 126 and 127 for launch errors and forwards child status.
+ if cross_dll && (rc == -1 || rc == 126 || rc == 127):
+  io.eprintln("qq build: -t dll requires a working x86_64-w64-mingw32-gcc on PATH (use -o <name>.c --emit-header to emit C11 DLL source + .def + .h on any OS)")
+ rc
+
 _compile_bundle_groups(sp *Pool, groups const []SourceGroup, compiler const []str, stage_dir, oflag str, is_win, is_sh, is_dll, is_st, need_pth, debug bool, out *Vec<str>) bool uses io alloc mem:
  index=0
  for group_i in 0..groups.len:
@@ -68,7 +75,7 @@ _compile_bundle_groups(sp *Pool, groups const []SourceGroup, compiler const []st
    av.push("-Wno-pointer-sign"); av.push("-Wno-parentheses-equality")
    for dir in group.include_dirs: { av.push("-I"); av.push(dir) }
    av.push("-c"); av.push(source); av.push("-o"); av.push(object)
-   if os.exec(av.as_slice())!=0: return false
+   if _run_c_driver(av.as_slice(),is_dll&&!is_win)!=0: return false
    out.push(object)
    index++
  true
@@ -387,9 +394,7 @@ compile_c(sp *Pool, c_src, out, opt, tgt str, is_mac, is_win bool, link_dirs, li
    av.push("-o"); av.push(link_out)
    _push_link_args(sp, &av, link_dirs, link_libs)
    if (!is_mac || is_dll) && !is_win: av.push("-lm")
-   rc = os.exec(av.as_slice())
- if is_dll && !is_win && rc == -1:
-  io.eprintln("qq build: -t dll requires Windows clang or x86_64-w64-mingw32-gcc (use -o <name>.c --emit-header to emit C11 DLL source + .def + .h on any OS)")
+   rc = _run_c_driver(av.as_slice(),is_dll&&!is_win)
  imp = if is_dll && is_win: c_hdr.replace_ext(sp, link_out, ".lib") else: ""
  // Validate the DLL and its import library before replacing either output.
  ok = rc == 0 && _link_ready(link_out) && (imp.len == 0 || _link_ready(imp))

@@ -46,3 +46,24 @@ test "ws reassembler rejects malformed control frames directly":
    _ = rx.push_owned(fr) !badctrl { rejected = true; none } !_: none
   assert(rejected)
   rx.close()
+
+test "ws reassembler clears fragments after malformed control frames":
+ for owned in [false, true]:
+  rx = ws.reassembler(32)
+  first = ws.Frame{opcode = ws.OP_TEXT, payload = str.buf_from("a")}
+  assert(rx.push(&first)? == none)
+  bad = ws.Frame{opcode = ws.OP_PING}
+  rejected = false
+  if owned:
+   _ = rx.push_owned(bad) !badctrl { rejected = true; none } !_: none
+  else:
+   _ = rx.push(&bad) !badctrl { rejected = true; none } !_: none
+  assert(rejected)
+  tail = ws.Frame{fin = true, opcode = ws.OP_CONT, payload = str.buf_from("b")}
+  cleared = false
+  _ = rx.push(&tail) !badframe { cleared = true; none } !_: none
+  assert(cleared)
+  fresh = ws.Frame{fin = true, opcode = ws.OP_TEXT, payload = str.buf_from("ok")}
+  op, msg = rx.push(&fresh)? else trap()
+  assert(op == ws.OP_TEXT && msg.as_str() == "ok")
+  rx.close()

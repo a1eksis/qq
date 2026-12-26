@@ -1,6 +1,7 @@
 /// Generic dynamic array `Vec<T>` with overflow-checked growth.
 
 import std/mem
+import std/_core_unsafe as slot
 import std/_sort_core as sort; import std/sort_radix
 import std/iter
 
@@ -135,10 +136,7 @@ Vec<T>.swap_remove(i uint) T:
 
 /// Reverse the elements in place without allocating or dropping any of them.
 Vec<T>.reverse():
- if len<=1||T.size==0: return
- trust:
-  l=ptr; r=ptr+(len-1)*T.size
-  for i..(len>>1) { t=load(l); *l=load(r); *r=t; l=l+T.size; r=r-T.size }
+ slot.reverse(self[..])
 
 /// Returns `true` when the vector contains no elements.
 Vec<T>.is_empty() bool: len==0
@@ -216,89 +214,17 @@ Vec<T>.retain(pred Fn(const *T) bool):
  // Partition kept elements to the prefix first, update len, then drop the removed tail.
  for r in w+1..n:
   pr=_elem_ptr(r,&z)
-  if pred(pr as const *T) { _swap(w,r); w++ }
+  if pred(pr as const *T) { slot.swap_at(self[..],w,r); w++ }
  len=w; p=ptr
  for i in w..n: _drop_raw<T>(p,i)
-
-Vec<T>._swap(i,j uint):
- if i==j||T.size==0: return
- trust { pi=ptr+i*T.size; pj=ptr+j*T.size; t=load(pi); *pi=load(pj); *pj=t }
-
-Vec<T>._heap_sort(lo,hi uint,cmp Fn(const *T,const *T) int):
- n=hi-lo; i=n>>1; end=n; p=trust { ptr as const *T }
- while end>1:
-  if i>0: i--
-  else { end--; _swap(lo,lo+end) }
-  root=i
-  while root<(end>>1):
-   ch=root*2+1
-   if ch+1<end&&cmp(trust { p+(lo+ch)*T.size },trust { p+(lo+ch+1)*T.size })<0: ch++
-   if cmp(trust { p+(lo+root)*T.size },trust { p+(lo+ch)*T.size })>=0: break
-   _swap(lo+root,lo+ch); root=ch
 
 /// In-place O(n log n) branchless block-introsort (zero allocation).
 Vec<T>.sort_by(cmp Fn(const *T,const *T) int):
  if len<=1||T.size==0: return
- p=trust { ptr as const *T }
- if len>16:
-  slo uint[64]; shi uint[64]; sdep byte[64]
-  ol byte[32]; or_ byte[32]
-  sp=0; lo=0; hi=len; dep=((64-clz(len))*2) as byte
-  while true:
-   n=hi-lo
-   if n<=16||dep==0:
-    if n>16: _heap_sort(lo,hi,cmp)
-    if sp==0: break
-    sp--
-    trust { lo=slo.ptr[sp]; hi=shi.ptr[sp]; dep=sdep.ptr[sp] }
-    continue
-   dep--
-   mid=lo+(n>>1); last=hi-1
-   if cmp(trust { p+mid*T.size },trust { p+lo*T.size })<0: _swap(lo,mid)
-   if cmp(trust { p+last*T.size },trust { p+lo*T.size })<0: _swap(lo,last)
-   if cmp(trust { p+last*T.size },trust { p+mid*T.size })<0: _swap(mid,last)
-   _swap(lo,mid)
-   piv=trust { p+lo*T.size }; l=lo+1; r=hi; nl=0; nr=0; sl=0; sr=0
-   while r-l>=64:
-    if nl==0:
-     sl=0
-     for k..32:
-      trust { ol.ptr[nl]=k as byte }
-      nl+=(cmp(trust { p+(l+k)*T.size },piv)>=0) as uint
-    if nr==0:
-     sr=0
-     for k..32:
-      trust { or_.ptr[nr]=k as byte }
-      nr+=(cmp(trust { p+(r-1-k)*T.size },piv)<=0) as uint
-    m=if nl<nr: nl else: nr
-    if m>0:
-     trust:
-      pa=ptr+(l+(ol.ptr[sl] as uint))*T.size; pb=ptr+(r-1-(or_.ptr[sr] as uint))*T.size
-      t=load(pa); *pa=load(pb)
-      for k in 1..m:
-       pa=ptr+(l+(ol.ptr[sl+k] as uint))*T.size; *pb=load(pa)
-       pb=ptr+(r-1-(or_.ptr[sr+k] as uint))*T.size; *pa=load(pb)
-      *pb=t
-    nl-=m; nr-=m; sl+=m; sr+=m
-    if nl==0: l+=32
-    if nr==0: r-=32
-   i=l; j=r
-   while i<j:
-    while i<j&&cmp(trust { p+i*T.size },piv)<0: i++
-    while j>i&&cmp(trust { p+(j-1)*T.size },piv)>0: j--
-    if i>=j: break
-    j--; _swap(i,j); i++
-   k=i-1; _swap(lo,k)
-   if k-lo<hi-k-1:
-    trust { slo.ptr[sp]=k+1; shi.ptr[sp]=hi; sdep.ptr[sp]=dep }
-    sp++; hi=k
-   else:
-    trust { slo.ptr[sp]=lo; shi.ptr[sp]=k; sdep.ptr[sp]=dep }
-    sp++; lo=k+1
- for i in 1..len:
-  if cmp(trust { p+(i-1)*T.size },trust { p+i*T.size })<=0: continue
-  j=i
-  while j>0&&cmp(trust { p+(j-1)*T.size },trust { p+j*T.size })>0 { _swap(j-1,j); j-- }
+ if len==2:
+  if cmp(&self[0] as const *T,&self[1] as const *T)>0: slot.swap_at(self[..],0,1)
+  return
+ sort.sort_refs<T,const *T>(self[..],|p| p,cmp)
 
 /// Sorts elements in ascending order in place (zero allocation).
 /// Uses radix sort for `uint`, `int` and `f64`, SWAR introsort for `str` and introsort for other scalars.
@@ -313,7 +239,7 @@ Vec<T>.sort():
    if T.size==8: sort.sort_float<T,int>(ptr,len)
    else: sort.sort_float<T,i32>(ptr,len)
  elif T.is_int: sort_by(|a,b| if *a<*b: -1 elif *a>*b: 1 else: 0)
- elif T.kind=="bool": sort_by(|a,b| (*a as int)-(*b as int))
+ elif T.kind=="bool": sort_by_key(|p| *p)
  else: comptime_error("Vec.sort requires a str, integer, float, or bool element type")
 
 /// Sorts by string, integer, float or boolean keys in the same order as `Vec.sort`.
@@ -321,134 +247,16 @@ Vec<T>.sort():
 Vec<T>.sort_by_key<K>(key Fn(const *T) K):
  if !(K.kind=="str"||K.is_int||K.is_float||K.kind=="bool"): comptime_error("Vec.sort_by_key requires a str, integer, float, or bool key type")
  if len<=1||T.size==0: return
- p=ptr as const *T
- if K.kind=="str":
-  if len>16:
-   slo uint[64]; shi uint[64]; sdep byte[64]
-   ol byte[32]; or_ byte[32]
-   sp=0; lo=0; hi=len; dep=((64-clz(len))*2) as byte
-   while true:
-    n=hi-lo
-    if n<=16||dep==0:
-     if n>16: _heap_sort(lo,hi,|a,b| sort.cmp_str(key(a),key(b)))
-     if sp==0: break
-     sp--
-     trust { lo=slo.ptr[sp]; hi=shi.ptr[sp]; dep=sdep.ptr[sp] }
-     continue
-    dep--
-    mid=lo+(n>>1); last=hi-1
-    if sort.cmp_str(key(trust { p+mid*T.size }),key(trust { p+lo*T.size }))<0: _swap(lo,mid)
-    if sort.cmp_str(key(trust { p+last*T.size }),key(trust { p+lo*T.size }))<0: _swap(lo,last)
-    if sort.cmp_str(key(trust { p+last*T.size }),key(trust { p+mid*T.size }))<0: _swap(mid,last)
-    _swap(lo,mid)
-    pk=key(trust { p+lo*T.size }); l=lo+1; r=hi; nl=0; nr=0; sl=0; sr=0
-    while r-l>=64:
-     if nl==0:
-      sl=0
-      for k..32:
-       trust { ol.ptr[nl]=k as byte }
-       nl+=(sort.cmp_str(key(trust { p+(l+k)*T.size }),pk)>=0) as uint
-     if nr==0:
-      sr=0
-      for k..32:
-       trust { or_.ptr[nr]=k as byte }
-       nr+=(sort.cmp_str(key(trust { p+(r-1-k)*T.size }),pk)<=0) as uint
-     m=if nl<nr: nl else: nr
-     if m>0:
-      trust:
-       pa=ptr+(l+(ol.ptr[sl] as uint))*T.size; pb=ptr+(r-1-(or_.ptr[sr] as uint))*T.size
-       t=load(pa); *pa=load(pb)
-       for k in 1..m:
-        pa=ptr+(l+(ol.ptr[sl+k] as uint))*T.size; *pb=load(pa)
-        pb=ptr+(r-1-(or_.ptr[sr+k] as uint))*T.size; *pa=load(pb)
-       *pb=t
-     nl-=m; nr-=m; sl+=m; sr+=m
-     if nl==0: l+=32
-     if nr==0: r-=32
-    i=l; j=r
-    while i<j:
-     while i<j&&sort.cmp_str(key(trust { p+i*T.size }),pk)<0: i++
-     while j>i&&sort.cmp_str(key(trust { p+(j-1)*T.size }),pk)>0: j--
-     if i>=j: break
-     j--; _swap(i,j); i++
-    k=i-1; _swap(lo,k)
-    if k-lo<hi-k-1:
-     trust { slo.ptr[sp]=k+1; shi.ptr[sp]=hi; sdep.ptr[sp]=dep }
-     sp++; hi=k
-    else:
-     trust { slo.ptr[sp]=lo; shi.ptr[sp]=k; sdep.ptr[sp]=dep }
-     sp++; lo=k+1
-  for i in 1..len:
-   if sort.cmp_str(key(trust { p+(i-1)*T.size }),key(trust { p+i*T.size }))<=0: continue
-   v=trust { load(ptr+i*T.size) }; vk=key(&v as const *T); j=i-1
-   trust { *(ptr+i*T.size)=load(ptr+j*T.size) }
-   while j>0&&sort.cmp_str(key(trust { p+(j-1)*T.size }),vk)>0:
-    trust { *(ptr+j*T.size)=load(ptr+(j-1)*T.size) }
-    j--
-   trust { *(ptr+j*T.size)=v }
-  return
- cutoff=if K.is_float: 32 else: 16
- if len>cutoff:
-  if K.is_float:
-   run=sort.float_run(self[..],key)
-   if run>0: return
-   if run<0 { reverse(); return }
-  slo uint[64]; shi uint[64]; sdep byte[64]
-  sp=0; lo=0; hi=len; dep=((64-clz(len))*2) as byte
-  while true:
-   n=hi-lo
-   if n<=cutoff||dep==0:
-    if n>cutoff: _heap_sort(lo,hi,|a,b| sort.cmp_key<K>(key(a),key(b)))
-    if sp==0: break
-    sp--
-    lo=slo[sp]; hi=shi[sp]; dep=sdep[sp]
-    continue
-   dep--
-   mid=lo+(n>>1); last=hi-1
-   k0=key(&self[lo] as const *T); km=key(&self[mid] as const *T); kl=key(&self[last] as const *T)
-   if sort.cmp_key<K>(km,k0)<0 { _swap(lo,mid); tk=k0; k0=km; km=tk }
-   if sort.cmp_key<K>(kl,k0)<0 { _swap(lo,last); tk=k0; k0=kl; kl=tk }
-   if sort.cmp_key<K>(kl,km)<0 { _swap(mid,last); km=kl }
-   // A nonzero numeric pivot needs the bitwise comparison only for NaN keys.
-   pivot=if K.is_float: sort.float_key(km) else: 0
-   ordered=if K.is_float: km==km&&km!=0 else: false
-   _swap(lo,mid); i=lo+1; j=hi
-   while i<j:
-    if K.is_float:
-     while i<j:
-      x=key(&self[i] as const *T)
-      if !(x<km)&&(ordered&&x==x||sort.float_key(x)>=pivot): break
-      i++
-     while j>i:
-      x=key(&self[j-1] as const *T)
-      if !(x>km)&&(ordered&&x==x||sort.float_key(x)<=pivot): break
-      j--
-    else:
-     while i<j&&sort.cmp_key<K>(key(trust { p+i*T.size }),km)<0: i++
-     while j>i&&sort.cmp_key<K>(key(trust { p+(j-1)*T.size }),km)>0: j--
-    if i>=j: break
-    j--; _swap(i,j); i++
-   k=i-1; _swap(lo,k)
-   if k-lo<hi-k-1:
-    slo[sp]=k+1; shi[sp]=hi; sdep[sp]=dep
-    sp++; hi=k
-   else:
-    slo[sp]=lo; shi[sp]=k; sdep[sp]=dep
-    sp++; lo=k+1
- pk=key(&self[0] as const *T)
- for i in 1..len:
-  vk=key(&self[i] as const *T)
-  if sort.cmp_key<K>(pk,vk)<=0 { pk=vk; continue }
-  v=trust { load(ptr+i*T.size) }; j=i-1
-  trust { *(ptr+i*T.size)=load(ptr+j*T.size) }
-  while j>0:
-   x=key(&self[j-1] as const *T)
-   if K.is_float:
-    if !(x>vk)&&(x<vk||sort.cmp_key<K>(x,vk)<=0): break
-   else: if sort.cmp_key<K>(x,vk)<=0: break
-   trust { *(ptr+j*T.size)=load(ptr+(j-1)*T.size) }
-   j--
-  trust { *(ptr+j*T.size)=v }
+ if K.kind=="bool":
+  if len==2:
+   if key(&self[0] as const *T)&&!key(&self[1] as const *T): slot.swap_at(self[..],0,1)
+   return
+  sort.bool_keys(self[..],key)
+ else:
+  if len==2:
+   if sort.cmp_key<K>(key(&self[0] as const *T),key(&self[1] as const *T))>0: slot.swap_at(self[..],0,1)
+   return
+  sort.sort_refs<T,K>(self[..],key,|a,b| sort.cmp_key<K>(a,b))
 
 /// Owning draining iterator over elements of a `Vec<T>`. Drops unconsumed elements on close.
 struct VecIntoIter<T>: ptr *T, idx,len uint

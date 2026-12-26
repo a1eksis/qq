@@ -1,4 +1,5 @@
 /// Sorting kernels shared by vectors and slices.
+import std/_core_unsafe as slot
 import std/sort_radix; import std/_bit_repr: bitcast, r_u32_le, r_u64_le
 
 // Invert the magnitude bits of negative encodings to get signed integer order.
@@ -12,7 +13,7 @@ pkg float_key<T>(v T) int:
  else: _flip(bitcast<T,int>(v))
 
 // Equal nonzero numbers have the same bits. Leave zero ties and NaNs to the full comparator.
-pkg float_run<T,K>(s const []T,key Fn(const *T) K) int:
+_float_run<T,K>(s const []T,key Fn(const *T) K) int:
  if s.len<2: return 1
  prev=key(&s[0]); desc=prev>key(&s[s.len-1])
  for i in 1..s.len:
@@ -29,7 +30,6 @@ pkg cmp_key<K>(a,b K) int:
   if a==b&&a!=0: return 0
   x=float_key(a); y=float_key(b)
   (x>y) as int-(x<y) as int
- elif K.kind=="bool": (a as int)-(b as int)
  else: comptime_error("Vec.sort_by_key requires a str, integer, float, or bool key type")
 
 _cmp_i32(a,b i32) int: (a>b) as int-(a<b) as int
@@ -148,12 +148,12 @@ pkg cmp_str(a,b str) int:
   if ap!=bp:
    if n>=8:
     i=0; lim=n-8
-    while i<lim:
+    while true:
      va=r_u64_le(ap,i); vb=r_u64_le(bp,i)
      if va!=vb { sa=bswap64(va); sb=bswap64(vb); return if sa<sb: -1 else: 1 }
+     if i==lim: break
      i+=8
-    va=r_u64_le(ap,lim); vb=r_u64_le(bp,lim)
-    if va!=vb { sa=bswap64(va); sb=bswap64(vb); return if sa<sb: -1 else: 1 }
+     if i>lim: i=lim
    elif n>=4:
     va=r_u32_le(ap,0); vb=r_u32_le(bp,0)
     if va!=vb { sa=bswap32(va as word); sb=bswap32(vb as word); return if sa<sb: -1 else: 1 }
@@ -165,3 +165,147 @@ pkg cmp_str(a,b str) int:
     if n>=2 { ca=ap[1]; cb=bp[1]; if ca!=cb: return if ca<cb: -1 else: 1 }
     if n==3 { ca=ap[2]; cb=bp[2]; if ca!=cb: return if ca<cb: -1 else: 1 }
  if al<bl: -1 elif al>bl: 1 else: 0
+
+_key<T,K>(s const []T,i uint,key Fn(const *T) K) K: key(&s[i])
+
+_cmp<T,K>(s const []T,i,j uint,key Fn(const *T) K,cmp Fn(K,K) int) int:
+ a=&s[i]; b=&s[j]
+ if K.kind=="ptr": cmp(a,b)
+ elif K.kind=="str": cmp_str(key(a),key(b))
+ else: cmp(key(a),key(b))
+
+_median<T,K>(s const []T,i,j,k uint,key Fn(const *T) K,cmp Fn(K,K) int) uint:
+ lt=_cmp<T,K>(s,i,j,key,cmp)<0
+ if (_cmp<T,K>(s,j,k,key,cmp)<0)==lt: j
+ elif (_cmp<T,K>(s,i,k,key,cmp)<0)==lt: k
+ else: i
+
+_masks<T,K>(section const []T,l,r,ln,rn uint,key Fn(const *T) K,cmp Fn(K,K) int) (uint,uint):
+ left=0; right=0
+ pk=if K.kind=="ptr": &section[0] else: key(&section[0])
+ pivot=if K.is_float: float_key(pk) else: 0
+ ordered=if K.is_float: pk==pk&&pk!=0 else: false
+ lt=section[l..l+ln]
+ for k..lt.len:
+  bad=false
+  if K.is_float:
+   x=key(&lt[k])
+   bad=if ordered&&x==x: x>=pk else: float_key(x)>=pivot
+  else: bad=if K.kind=="ptr": cmp(&lt[k],pk)>=0 elif K.is_int: key(&lt[k])>=pk else: cmp_str(key(&lt[k]),pk)>=0
+  left|=(bad as uint)<<k
+ rt=section[r-rn..r]
+ for k..rt.len:
+  bad=false
+  if K.is_float:
+   x=key(&rt[rt.len-1-k])
+   bad=if ordered&&x==x: x<=pk else: float_key(x)<=pivot
+  else: bad=if K.kind=="ptr": cmp(&rt[rt.len-1-k],pk)<=0 elif K.is_int: key(&rt[rt.len-1-k])<=pk else: cmp_str(key(&rt[rt.len-1-k]),pk)<=0
+  right|=(bad as uint)<<k
+ (left,right)
+
+_insertion_index<T,K>(s const []T,i uint,key Fn(const *T) K,cmp Fn(K,K) int) uint:
+ pk=if K.kind=="ptr": 0 else: key(&s[i])
+ j=i
+ while j>0:
+  if K.is_float:
+   x=key(&s[j-1])
+   if !(x>pk)&&(x<pk||cmp_key<K>(x,pk)<=0): break
+  elif (if K.kind=="ptr": cmp(&s[j-1],&s[i])<=0 elif K.is_int: key(&s[j-1])<=pk else: cmp_str(key(&s[j-1]),pk)<=0): break
+  j--
+ j
+
+pkg bool_keys<T>(s []T,key Fn(const *T) bool):
+ i=0; j=s.len
+ while i<j:
+  while i<j&&!_key<T,bool>(s,i,key): i++
+  while j>i&&_key<T,bool>(s,j-1,key): j--
+  if i<j { j--; slot.swap_at(s,i,j); i++ }
+
+// A pointer key means compare the elements directly. Scalar keys cache each pivot.
+pkg sort_refs<T,K>(s []T,key Fn(const *T) K,cmp Fn(K,K) int):
+ if s.len>20:
+  if K.is_float:
+   run=_float_run(s,key)
+   if run>0: return
+   if run<0 { slot.reverse(s); return }
+  else:
+   rev=_cmp<T,K>(s,0,s.len-1,key,cmp)>0
+   at=1
+   while at<s.len:
+    c=_cmp<T,K>(s,at-1,at,key,cmp)
+    if (if rev: c<0 else: c>0): break
+    at++
+   if at==s.len:
+    if rev: slot.reverse(s)
+    return
+  // Visit the smaller side first. Its length falls by at least half per push.
+  slo uint[64]; shi uint[64]; sdep byte[64]
+  sp=0; lo=0; hi=s.len; dep=((64-clz(s.len))*2) as byte
+  while true:
+   n=hi-lo
+   if n<=20||dep==0:
+    if n>20:
+     section=s[lo..hi]
+     i=section.len>>1; end=section.len
+     while end>1:
+      if i>0: i--
+      else { end--; slot.swap_at(section,0,end) }
+      root=i
+      while root<(end>>1):
+       ch=root*2+1
+       if ch+1<end&&_cmp<T,K>(section,ch,ch+1,key,cmp)<0: ch++
+       if _cmp<T,K>(section,root,ch,key,cmp)>=0: break
+       slot.swap_at(section,root,ch); root=ch
+    if sp==0: break
+    sp--
+    lo=slo[sp]; hi=shi[sp]; dep=sdep[sp]
+    continue
+   dep--
+   section=s[lo..hi]
+   first=0; mid=section.len>>1; last=section.len-1
+   // Use a ninther when a larger partition can repay the extra comparisons.
+   if section.len>=256:
+    h=section.len>>3
+    first=_median<T,K>(section,0,h,2*h,key,cmp)
+    mid=_median<T,K>(section,mid-h,mid,mid+h,key,cmp)
+    last=_median<T,K>(section,last-2*h,last-h,last,key,cmp)
+   median=_median<T,K>(section,first,mid,last,key,cmp); slot.swap_at(section,0,median)
+   // The pivot stays in slot zero until all key comparisons finish.
+   // Each set bit marks a misplaced element counted inward from its edge.
+   l=1; r=section.len; left=0; right=0
+   while l<r:
+    n=r-l; ln=64; rn=64
+    // Matching empties at least one mask. A carried mask still covers 64 elements.
+    if n<128:
+     if left!=0: rn=n-ln
+     elif right!=0: ln=n-rn
+     else { ln=n>>1; rn=n-ln }
+    both=_masks<T,K>(section,l,r,if left==0: ln else: 0,if right==0: rn else: 0,key,cmp)
+    left|=both.0; right|=both.1
+    while left!=0&&right!=0:
+     slot.swap_at(section,l+ctz(left),r-1-ctz(right))
+     left&=left-1; right&=right-1
+    if left==0: l+=ln
+    if right==0: r-=rn
+    // Compact the last unmatched mask from its highest bit to keep lower offsets valid.
+    if n<=128:
+     while left!=0:
+      k=63-clz(left); left^=1<<k; r--
+      slot.swap_at(section,l+k,r)
+     if right==0: l=r
+     while right!=0:
+      k=63-clz(right); right^=1<<k
+      slot.swap_at(section,l,r-1-k); l++
+     break
+   boundary=l-1; slot.swap_at(section,0,boundary)
+   k=lo+boundary
+   if k-lo<hi-k-1:
+    slo[sp]=k+1; shi[sp]=hi; sdep[sp]=dep
+    sp++; hi=k
+   else:
+    slo[sp]=lo; shi[sp]=k; sdep[sp]=dep
+    sp++; lo=k+1
+ for i in 1..s.len:
+  j=_insertion_index<T,K>(s,i,key,cmp)
+  // Finish every callback before moving the key or its backing element.
+  if j<i: slot.rotate_right(s[j..i+1])

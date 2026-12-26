@@ -222,34 +222,26 @@ test "private": trust {_=unused()}
     # A safe caller can sort through a callback without inheriting `mem` effects.
     d = report('import std/vec\nsort(v *vec.Vec<uint>):\n'
                ' v.sort_by(|a,b| if *a<*b: -1 elif *a>*b: 1 else: 0)\n'
-               ' v.reverse()\n v.sort_by_key(|a| *a)\n'
+               ' v.reverse()\n v.sort_by_key(|a| *a)\n v.sort_by_key(|a| (*a&1)==0)\n'
                'sort_str(v *vec.Vec<str>): v.sort_by_key(|a| *a)\n'
                'main() uses alloc:\n v=vec.new<uint>()\n for i..128: v.push(127-i)\n sort(&v)\n'
                ' s=vec.new<str>()\n s.push("z")\n s.push("a")\n sort_str(&s)\n')
     assert d["ok"] and d["root_unsafe_blocks"] == d["root_uses_mem"] == 0, d
-    sort_fns = {r["fn"] for r in d["reachable_trust_sites"]}
-    assert {"vec.Vec.sort_by", "vec.Vec.sort_by_key"} <= sort_fns, sort_fns
+    # Callback comparisons run outside the three slot permutations.
     sites = d["reachable_trust_sites"]
     assert all(r["is_std"] for r in sites), sites
-    assert {(r["file"], r["fn"]) for r in sites if r["file"] != "std/vec.qq"} == {
-        ("std/_sort_core.qq", "_sort_core.cmp_str"),
-        ("std/_bit_repr.qq", "_bit_repr.r_u32_le"),
-        ("std/_bit_repr.qq", "_bit_repr.r_u64_le"),
+    assert {(r["file"], r["fn"], r["trust_blocks"]) for r in sites} == {
+        ("std/vec.qq", "vec.oom", 1),
+        ("std/vec.qq", "vec.Vec._grow", 1),
+        ("std/vec.qq", "vec.Vec._write_slot", 1),
+        ("std/vec.qq", "vec.Vec.close", 2),
+        ("std/_core_unsafe.qq", "_core_unsafe.swap_at", 1),
+        ("std/_core_unsafe.qq", "_core_unsafe.rotate_right", 1),
+        ("std/_core_unsafe.qq", "_core_unsafe.reverse", 1),
+        ("std/_sort_core.qq", "_sort_core.cmp_str", 1),
+        ("std/_bit_repr.qq", "_bit_repr.r_u32_le", 0),
+        ("std/_bit_repr.qq", "_bit_repr.r_u64_le", 0),
     }, sites
-    for header, call in (("Vec<T>.sort_by(", "cmp("), ("Vec<T>.sort_by_key", "key(")):
-        body = (ROOT / "std/vec.qq").read_text().split(header, 1)[1].split("\n/// ", 1)[0]
-        trusted = None
-        braced = 0
-        for line in body.splitlines():
-            indent = len(line) - len(line.lstrip())
-            if trusted is not None and indent <= trusted: trusted = None
-            if line.strip() == "trust:": trusted = indent
-            if call in line:
-                assert trusted is None and braced == 0, line
-                if "trust {" in line and line.index("trust {") < line.index(call):
-                    span = line[line.index("trust {"):line.index(call)]
-                    assert span.count("{") <= span.count("}"), line
-            if "trust {" in line or braced: braced += line.count("{") - line.count("}")
     # Capacity checks share one package-private OOM trap across stdlib modules.
     d = report("""import std/vec
 import std/str

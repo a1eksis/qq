@@ -100,14 +100,26 @@ test "Vec sort preserves owners through insertion, heap and reverse":
  sm.sort_by(|x,y| (x.n as int)-(y.n as int))
  for i..9: assert(sm[i].n==i+1)
  assert(sum==0); sm.close(); assert(sum==45)
- for n in [0,1,2,7,8,9,31,32,33,49]:
-  dr uint[49]; p=dr.ptr as uint; v=vec.with_cap<_SortOwner>(n)
-  for i..n { k=(i*17)%n; x=_SortOwner{drops=p key=k}; x.tail[112]=k as byte; v.push(x) }
+ for n in [0,1,2,7,8,9,19,20,21,31,32,33,49,63,64,65,127,128,129,130,255,256,257]:
+  dr uint[257]; p=dr.ptr as uint; v=vec.with_cap<_SortOwner>(n)
+  for i..n { k=(i*37)%n; x=_SortOwner{drops=p key=k}; x.tail[112]=k as byte; v.push(x) }
   v.sort_by(|a,b| (a.key as int)-(b.key as int))
   for i..n: assert(v[i].key==i&&v[i].tail[112]==i as byte)
   v.sort_by(|a,b| (b.key as int)-(a.key as int))
   for i..n: assert(v[i].key==n-1-i&&dr[i]==0)
+  v.sort_by_key(|a| (a.key&1)==0)
+  for i..n: assert(((v[i].key&1)==0)==(i>=n/2)&&dr[i]==0)
   v.close(); for i..n: assert(dr[i]==1)
+
+test "Vec sort callbacks can borrow a heap-backed element until the next mutation":
+ v=vec.new<str.Buf>()
+ for i..129: v.push(str.repeat("x",1+(i*37)%129))
+ seen=""
+ v.sort_by(|a,b| { seen=a.as_str(); (a.len as int)-(b.len as int) })
+ assert(seen.len>0&&seen[0]=='x'&&v[0].len==1)
+ other=""
+ v.sort_by_key(|a| { other=a.as_str(); 129-a.len })
+ assert(other.len>0&&other[0]=='x'&&v[0].len==129)
 
 struct _Zst:
 test "Vec sorts zero-size elements, equal keys and inconsistent comparisons":
@@ -127,9 +139,10 @@ test "Vec sorts zero-size elements, equal keys and inconsistent comparisons":
  // Non-SWO comparators must terminate in-bounds and preserve all elements.
  ns1=vec.with_cap<uint>(96); ns2=vec.with_cap<uint>(96)
  for i..96 { ns1.push(i+1); ns2.push(i+1) }
- ns1.sort_by(|_a,_b| -1); ns2.sort_by(|_a,_b| 1)
- s1=0; s2=0; for i..96 { s1+=ns1[i]; s2+=ns2[i] }
- assert(s1==4656&&s2==4656)
+ ns1.sort_by(|a,_b| if *a==1: 1 else: -1); ns2.sort_by(|a,_b| if *a==1: -1 else: 1)
+ seen1 bool[97]; seen2 bool[97]
+ for i..96 { seen1[ns1[i]]=true; seen2[ns2[i]]=true }
+ for i in 1..97: assert(seen1[i]&&seen2[i])
 
 test "Vec extends empty, full and partial ranges with and without growth":
  chars=vec.with_cap<byte>(8); chars.extend_slice("view")

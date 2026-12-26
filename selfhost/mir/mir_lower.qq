@@ -46,6 +46,62 @@ _choose(sm const *Sema,w *Walk,condition,yes,no uint) uint uses alloc:
  ty=w.m.code[a].ty
  w.m.param(ty)
 
+_pattern(w *Walk,x uint,p Pat) uint uses alloc:
+ ty=w.m.code[x].ty
+ if p.kind==PK_INT && !p.neg && p.is_bool==(ty==BIT):
+  literal=w.m.lit(p.ival,ty)
+  return _bin(w,BO_EQ,x,literal)
+ if ty!=NUM || p.kind!=PK_RANGE: return ABSENT
+ lo,span,mode=p.range_bounds(false)
+ if mode!=1: return w.m.lit((mode==2) as uint,BIT)
+ low=w.m.lit(lo); width=w.m.lit(span)
+ delta=_bin(w,BO_SUB,x,low)
+ _bin(w,BO_LE,delta,width)
+
+// Transport the scrutinee only to the next pattern. Arm results join
+// with the enclosing bindings, including suspended operands.
+_match(sm const *Sema,w *Walk,scrut,s,n uint) uint uses alloc:
+ if w.owner.ty!=0 || n==0: return ABSENT
+ x=_expr(sm,w,scrut)
+ if x==ABSENT || !(w.m.code[x].ty in NUM,BIT): return ABSENT
+ top=w.locals.len; w.locals.push(x)
+ use live=vec.from(w.locals[..])
+ scope=live[..top]
+ exits=ABSENT; ty byte=0
+ for i..n:
+  arm=sm.ctx.arms[s+i]
+  if arm.p_n==0 || arm.b_n!=1: return ABSENT
+  last=i+1==n
+  wild=arm.p_n==1 && sm.ctx.pats[arm.p_s].kind==PK_WILD
+  if last!=wild: return ABSENT
+  missed=ABSENT
+  if !wild:
+   taken=ABSENT
+   for j..arm.p_n:
+    cond=_pattern(w,w.locals[top],sm.ctx.pats[arm.p_s+j])
+    if cond==ABSENT: return ABSENT
+    _fork(w,cond,scope,live[..],&taken,&missed)
+    if j+1!=arm.p_n:
+     _resolve(w,missed,w.m.blocks.len); missed=ABSENT
+     _=_enter(w,live[..])
+   _resolve(w,taken,w.m.blocks.len)
+   _=_enter(w,scope)
+  w.locals.truncate(top)
+  st=sm.ctx.stmts[sm.ctx.ids[arm.b_s]]
+  if st.kind==SK_RETURN: return ABSENT
+  y=_value(sm,w,st)
+  if y==ABSENT: return ABSENT
+  if i==0: ty=w.m.code[y].ty
+  if w.m.code[y].ty!=ty: return ABSENT
+  exits=_jump(w,scope,exits,y)*2
+  if !last:
+   w.locals.push(ABSENT)
+   _resolve(w,missed,w.m.blocks.len)
+   _=_enter(w,live[..])
+ join=_enter(w,scope)
+ _resolve(w,exits,join)
+ w.m.param(ty)
+
 _supported(f FnInfo) bool:
  (_type(f.ret) in NUM,BIT) && !f.fallible && f.recv==NO && f.cap_n==0 && f.req_n==0 && f.ens_n==0 && f.par_n<=f.nlocals
 
@@ -60,7 +116,7 @@ _call(sm const *Sema,w *Walk,ex Expr,info ExprInfo) uint uses alloc:
  if !_supported(f) || f.decl==0 || f.is_mono || f.body_n!=1 || f.ret!=info.ty: return ABSENT
  if f.par_n!=f.nlocals || f.par_n!=ex.ival: return ABSENT
  body=sm.ctx.stmts[sm.ctx.ids[f.body_s]]
- if !(body.kind in SK_RETURN,SK_EXPR,SK_IF): return ABSENT
+ if !(body.kind in SK_RETURN,SK_EXPR,SK_IF,SK_MATCH): return ABSENT
  w.calls++; w.depth++
  start=w.locals.len
  for i..f.par_n: w.locals.push(ABSENT)
@@ -73,7 +129,7 @@ _call(sm const *Sema,w *Walk,ex Expr,info ExprInfo) uint uses alloc:
   if value==ABSENT || w.m.code[value].ty!=_type(param.ty): return ABSENT
   w.locals[start+p]=value
  saved=w.base; w.base=start
- value=if body.kind==SK_IF: _conditional(sm,w,sm.ctx.ifs[body.a]) else: _expr(sm,w,body.a)
+ value=_value(sm,w,body)
  w.base=saved; w.depth--
  w.locals.truncate(start)
  value
@@ -82,6 +138,12 @@ _conditional(sm const *Sema,w *Walk,d IfData) uint uses alloc:
  if d.has_bind || d.el_n!=0 || d.th_n!=1 || d.eb_n!=1: return ABSENT
  a=sm.ctx.stmts[sm.ctx.ids[d.th_s]]; b=sm.ctx.stmts[sm.ctx.ids[d.eb_s]]
  if a.kind==SK_EXPR && b.kind==SK_EXPR: return _choose(sm,w,d.cond,a.a,b.a)
+ ABSENT
+
+_value(sm const *Sema,w *Walk,st Stmt) uint uses alloc:
+ if st.kind in SK_EXPR,SK_RETURN: return _expr(sm,w,st.a)
+ if st.kind==SK_IF: return _conditional(sm,w,sm.ctx.ifs[st.a])
+ if st.kind==SK_MATCH: return _match(sm,w,st.a,st.b,st.c)
  ABSENT
 
 _expr(sm const *Sema,w *Walk,id uint) uint uses alloc:
@@ -104,6 +166,7 @@ _expr(sm const *Sema,w *Walk,id uint) uint uses alloc:
   x,y=_pair(sm,w,ex.b,ex.c)
   return _bin(w,ex.a,x,y)
  if ex.kind==EK_IF: return _conditional(sm,w,sm.ctx.ifs[ex.a])
+ if ex.kind==EK_MATCH: return _match(sm,w,ex.a,ex.b,ex.c)
  if ex.kind==EK_FIELD && info.rk==RK_FIELD && w.owner.ty!=0:
   lid=mir_owner.field(sm,w.owner,id)
   if lid>=w.locals.len: return ABSENT
@@ -156,11 +219,14 @@ _redirect(w *Walk,at,target uint) uint:
 _resolve(w *Walk,at,target uint):
  while at!=ABSENT: at=_redirect(w,at,target)
 
-_branch(w *Walk,cond uint,saved const []uint,taken,missed *uint) uses alloc:
+_fork(w *Walk,cond uint,first,second const []uint,taken,missed *uint) uses alloc:
  b=_here(w)
- yes=_link(w,saved,*taken); no=_link(w,saved,*missed)
+ yes=_link(w,first,*taken); no=_link(w,second,*missed)
  w.m.blocks[b].term=Exit{kind=BRANCH value=cond =yes =no}
  *taken=b*2; *missed=b*2+1
+
+_branch(w *Walk,cond uint,saved const []uint,taken,missed *uint) uses alloc:
+ _fork(w,cond,saved,saved,taken,missed)
 
 // Branch directly to the selected continuation. Only a value context
 // needs to materialize the boolean and merge it into a block parameter.
@@ -189,12 +255,15 @@ _exit(w *Walk,c *Cycle,stop bool) uses alloc:
  if stop: c.stop=at*2
  else: c.skip=at*2
 
-_ret(sm const *Sema,w *Walk,id uint) bool uses alloc:
- v=_expr(sm,w,id)
+_ret_value(w *Walk,v uint) bool uses alloc:
  if v==ABSENT: return false
  if w.owner.ty!=0: mir_owner.finish(w.m,&w.locals,[])
  b=_here(w); w.m.blocks[b].term=Exit{kind=RET value=v}
  true
+
+_ret(sm const *Sema,w *Walk,id uint) bool uses alloc:
+ v=_expr(sm,w,id)
+ _ret_value(w,v)
 
 // Evaluate the exit action only on the false edge. A successful guard
 // preserves local bindings, including those declared inside the loop.
@@ -393,8 +462,9 @@ _stmts(sm const *Sema,w *Walk,c *Cycle,s,n uint,tail bool) bool uses alloc:
   if !_open(w): return false
   id=sm.ctx.ids[s+i]; st=sm.ctx.stmts[id]; si=sm.sinfo[id]
   last=tail && i+1==n
-  if st.kind==SK_RETURN || (last && st.kind==SK_EXPR):
-   if !_ret(sm,w,st.a): return false
+  if st.kind==SK_RETURN || (last && (st.kind in SK_EXPR,SK_MATCH)):
+   v=_value(sm,w,st)
+   if !_ret_value(w,v): return false
   elif st.kind==SK_EXPR && w.owner.ty!=0:
    if !mir_owner.explicit(sm,w.owner,w.m,&w.locals,st.a): return false
   elif st.kind in SK_BREAK,SK_CONT: _exit(w,c,st.kind==SK_BREAK)

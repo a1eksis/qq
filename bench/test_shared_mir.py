@@ -104,6 +104,33 @@ revoke(s str,i,d,n uint) uint:
   a+=(s[i] as uint)/d
   d=j
  a
+select_byte(s str,i,d uint) uint:
+ base=6+i
+ value=match s[i] as uint:
+  0 | 17: base
+  16..128: 102/d
+  128..=255: if d==0: base+1 else: 30/d
+  _: 5
+ base+value
+
+classify(x,y uint,b bool) uint:
+ match x:
+  1..1: x/y
+  0 | 0xffffffffffffffff: if b: y else: x+y
+  0xfffffffffffffffe..=0xffffffffffffffff: 7
+  1..4:
+   match b:
+    false: 13
+    _: x/y
+  _: 9
+
+inspect(s str,i uint) uint:
+ match s[i] as uint:
+  0: 6
+  _: 6
+
+order_match(s str,i,d uint) uint:
+ (i/d)+(match s[i] as uint { 0: d+1; _: 3 })
 """
 
 
@@ -185,6 +212,28 @@ def vectors():
     yield 22, (0, 1, 2, 2), None
     yield 22, (0, 1, 0, 2), 0
     yield 22, (0, len(DATA), 2, 2), 0
+    yield 23, (0, 0, 0), 12
+    yield 23, (0, 2, 0), 16
+    yield 23, (0, 3, 0), 19
+    yield 23, (0, 1, 5), 13
+    yield 23, (0, 4, 0), None
+    yield 23, (0, 4, 2), 61
+    yield 23, (0, 5, 0), 16
+    yield 23, (0, len(DATA), 0), None
+    yield 24, (1, 0, 0), 13
+    yield 24, (2, 0, 1), None
+    yield 24, (3, 2, 1), 1
+    yield 24, (4, 0, 1), 9
+    yield 24, (0, 21, 1), 21
+    yield 24, (MASK, 2, 0), 1
+    yield 24, (MASK - 1, 0, 0), 7
+    yield 24, (MASK - 2, 0, 0), 9
+    yield 25, (0, 0), 6
+    yield 25, (1, 0), None
+    yield 26, (1, 2, 0), None
+    yield 26, (1, 2, 2), None
+    yield 26, (0, 1, 1), 4
+    yield 26, (0, 0, 6), 7
 
 
 def expected():
@@ -192,8 +241,12 @@ def expected():
         status = 0
         if result is None and (fid == 10 or (fid == 8 and args[0] >= 2)):
             status = 3
-        elif result is None and fid in (13, 21, 22):
+        elif result is None and fid in (13, 21, 22, 24):
             status = 2
+        elif result is None and fid == 23:
+            status = 1 if args[1] >= len(DATA) else 2
+        elif result is None and fid in (25, 26):
+            status = 2 if fid == 26 and not args[2] else 1
         elif result is None:
             # f3 indexes first. The other mixed cases divide before indexing.
             status = 1 if fid in (8, 14) or (fid == 3 and args[1] >= len(DATA)) or args[2] else 2
@@ -245,7 +298,13 @@ def main():
         driver, src, c, exe = (tmp / name for name in ("driver", "sample.qq", "out.c", "out"))
         run(args.qq.resolve(), "build", "--release", "--verify-output", "-t", "x86_64-linux",
             "-o", driver, f"{PILOT}/mir_c11.qq")
-        for extra in ("unsupported(x int) int: x\n", "identity<T>(x T) T: x\n", "const OMITTED=3\n"):
+        unsupported = (
+            "unsupported(x int) int: x\n",
+            "identity<T>(x T) T: x\n",
+            "const OMITTED=3\n",
+            "exit_arm(n uint) uint:\n v=match n:\n  0: return 9\n  _: 1\n v+7\n",
+        )
+        for extra in unsupported:
             src.write_text(SOURCE + extra)
             if run(driver, src, 2, status=1):
                 raise ValueError(f"partial emission after {extra!r}")
@@ -253,8 +312,9 @@ def main():
         body, count = harness()
         for regs in (0, 1, 2, 8):
             output = run(driver, src, regs)
-            if output.count("return 1;") != 6 or output.count("return 2;") != 7:
-                raise ValueError("expected six bound checks and seven division checks")
+            checks = output.count("return 1;"), output.count("return 2;")
+            if checks != (9, 10):
+                raise ValueError(f"expected 9 bound checks and 10 division checks, got {checks}")
             c.write_text(output + body)
             run("clang", "-O2", "-std=c11", "-fsanitize=undefined", "-fno-sanitize-recover=all",
                 c, "-o", exe)

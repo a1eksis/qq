@@ -1,0 +1,27 @@
+import std/vec
+import std/str
+
+struct _Owner: name str.Buf, drops,key uint
+_Owner.close() uses alloc,mem { (drops as *uint)[key]++; name.close() }
+
+test "Vec swaps whole owners without closing them":
+ drops uint[3]
+ v=vec.with_cap<_Owner>(3)
+ for i..3: v.push(_Owner{name=str.repeat("x",i+1) drops=drops.ptr as uint key=i})
+ v.swap(0,2); v.swap(2,2)
+ assert(v.len==3&&v.cap==3)
+ for i..3: assert(v[i].key==2-i&&v[i].name.len==3-i&&drops[i]==0)
+ v.close()
+ for d in drops: assert(d==1)
+
+mut _zst_drops uint=0
+struct _ZstOwner:
+_ZstOwner.close() uses state { _zst_drops++ }
+
+test "Vec swaps zero-sized owners with no storage":
+ _zst_drops=0
+ v=vec.with_cap<_ZstOwner>(3)
+ for _..2: v.push(_ZstOwner{})
+ v.swap(1,0); v.swap(1,1)
+ assert(v.len==2&&v.cap==3&&_zst_drops==0)
+ v.close(); assert(_zst_drops==2)

@@ -229,6 +229,15 @@ impl<'a> Walker<'a> {
         }
     }
 
+    pub(in crate::check::scfg) fn with_field_base(&mut self, name: &'a str, sid: crate::types::StructId) -> u32 {
+        // A use parameter keeps its fields under shadowing. Several parameters can be named _.
+        if let Some(i) = self.params().iter().rposition(|(n, ty, fields)| *fields && n == name
+            && self.c.types.source_record(*ty).is_some_and(|(s, _)| s == sid)) {
+            return self.root(SC_ROOT_PARAM, i as u32 + 1);
+        }
+        self.local(name)
+    }
+
     pub(in crate::check::scfg) fn receiver_binding(&self) -> bool {
         !self.bindings.iter().any(|(name, _)| *name == "self")
             && self.sig.is_some_and(|sig| sig.recv.is_some() || sig.recv_enum.is_some()

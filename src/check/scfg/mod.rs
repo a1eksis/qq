@@ -251,8 +251,8 @@ impl<'a> Walker<'a> {
                     let base = self.root(SC_ROOT_PARAM, 0);
                     self.project(base, SC_PROJ_FIELD, *f as u32, id)
                 }
-                Some(ExprRes::WithField(name, _, f)) => {
-                    let base = self.local(name);
+                Some(ExprRes::WithField(name, sid, f)) => {
+                    let base = self.with_field_base(name, *sid);
                     self.project(base, SC_PROJ_FIELD, *f as u32, id)
                 }
                 _ => self.root(SC_ROOT_TEMP, id.0),

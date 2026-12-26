@@ -136,8 +136,19 @@ f() uint:
     yield "sibling_copy_before_close", copied + " c.load()\n", ()
     retained = copied.replace(" c=r.count", " c=r.ptr")
     yield "pointer_copy_before_close", retained + " c.n\n", (("E130", 13),)
+    # The implicit field still belongs to the parameter inside a shadowing scope.
+    yield "shadowed_use_field", """struct Item: n uint
+Item.close(): n=0
+struct H: p *Item
+alias(use row *H,q *Item) uint:
+ p=q
+ if true:
+  defer { row uint=0; p.close() }
+ q.n
+""", (("E123", 8), ("E130", 8))
     fixtures = {c.name: c.code for c in build_cases()}
     for case, expected in (
+        ("defer_pointer_field_valid", ()),
         ("with_cleanup_replace", ()),
         ("drop_box_nested_reader", ()),
         ("drop_box_nested_close", (("E123", 8),)),

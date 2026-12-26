@@ -16,6 +16,7 @@ EXPECTED = Counter((SOURCE, name) for name in (
     "json obj_get_pair does not match escaped raw key spellings",
     "json obj_get_pair validates UTF-8 in short keys",
     "json obj_get_pair matches empty and six-byte keys before duplicates",
+    "json single-key lookup commits only after the last valid member",
 ))
 
 

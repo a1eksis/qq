@@ -224,3 +224,24 @@ static int64_t qq_capture_proc(uint64_t ptrs, uint64_t lens, uint64_t argc, uint
  return 0;
 }
 ";
+
+pub(super) const C11_CPU_COUNT: &str = r"#if defined(_WIN32)
+#include <windows.h>
+#elif defined(__linux__)
+#include <sched.h>
+#endif
+static uint64_t qq_cpu_count(void){
+#if defined(_WIN32)
+ DWORD n=GetActiveProcessorCount(0xffff);
+#elif defined(__linux__) && defined(CPU_COUNT_S)
+ cpu_set_t mask[64];
+ int n=0;
+ for(size_t len=sizeof(mask[0]);len<=sizeof(mask);len*=2){
+  if(sched_getaffinity(0,len,mask)==0){n=CPU_COUNT_S(len,mask);break;}
+ }
+#else
+ long n=sysconf(_SC_NPROCESSORS_ONLN);
+#endif
+ return n>0?(uint64_t)n:1ULL;
+}
+";

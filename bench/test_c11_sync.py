@@ -5,6 +5,7 @@ import argparse
 import os
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -83,6 +84,25 @@ def check(cc, compiler, tmp):
         print("PASS", compiler, label, "owner, condition and atomic operations")
 
 
+def affinity(cc, compiler, tmp):
+    if not sys.platform.startswith("linux") or not hasattr(os, "sched_getaffinity"):
+        return
+    src, out, exe = tmp / "cpus.qq", tmp / "cpus.c", tmp / "cpus"
+    src.write_text("main() uses io: print_u(cpu_count())\n")
+    subprocess.run([compiler, "build", "-t", "c11", "--release", "-o", out, src],
+                   env=dict(os.environ, QQ_STD=str(ROOT / "std")), check=True, timeout=60)
+    subprocess.run([cc, "-std=c11", "-O2", out, "-o", exe], check=True, timeout=30)
+    allowed = os.sched_getaffinity(0)
+    try:
+        for mask in ({max(allowed)}, {min(allowed), max(allowed)}):
+            os.sched_setaffinity(0, mask)
+            got = int(subprocess.check_output([exe], timeout=10))
+            assert got == len(mask), (compiler, mask, got)
+    finally:
+        os.sched_setaffinity(0, allowed)
+    print("PASS", compiler, "cpu_count follows Linux thread affinity")
+
+
 def main():
     p = argparse.ArgumentParser()
     p.add_argument("--qq", type=Path, default=ROOT / "bin/qq")
@@ -92,6 +112,7 @@ def main():
     with tempfile.TemporaryDirectory() as tmp:
         for compiler in (args.qq, args.qqc):
             check(args.cc, compiler.resolve(), Path(tmp))
+            affinity(args.cc, compiler.resolve(), Path(tmp))
 
 
 if __name__ == "__main__":

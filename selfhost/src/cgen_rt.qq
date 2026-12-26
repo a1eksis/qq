@@ -109,7 +109,26 @@ emit_sync_net(g *CGen, library bool) uses alloc mem:
   w(g, "static uint64_t qq_tspawn(uint64_t fn,uint64_t arg){if(!fn)return 0;qq_ta *b=(qq_ta*)malloc(sizeof(qq_ta));if(!b)return 0;b->fn=fn;b->arg=arg;pthread_t t;if(pthread_create(&t,NULL,qq_tramp,b)!=0){free(b);return 0;}return(uint64_t)(uintptr_t)t;}\n")
  if has(g, BI_TH_JOIN): w(g, "static int64_t qq_tjoin(uint64_t h){if(!h)return -1;return pthread_join((pthread_t)(uintptr_t)h,NULL)==0?0:-1;}\n")
  if has(g, BI_SLEEP_NS): w(g, "static void qq_sleep_ns(uint64_t ns){struct timespec ts={(time_t)(ns/1000000000ULL),(long)(ns%1000000000ULL)};while(nanosleep(&ts,&ts)<0&&errno==EINTR){}}\n")
- if has(g, BI_CPU_COUNT): w(g, "static uint64_t qq_cpu_count(void){long n=sysconf(_SC_NPROCESSORS_ONLN);return n>0?(uint64_t)n:1ULL;}\n")
+ if has(g, BI_CPU_COUNT): w(g, r"#if defined(_WIN32)
+#include <windows.h>
+#elif defined(__linux__)
+#include <sched.h>
+#endif
+static uint64_t qq_cpu_count(void){
+#if defined(_WIN32)
+ DWORD n=GetActiveProcessorCount(0xffff);
+#elif defined(__linux__) && defined(CPU_COUNT_S)
+ cpu_set_t mask[64];
+ int n=0;
+ for(size_t len=sizeof(mask[0]);len<=sizeof(mask);len*=2){
+  if(sched_getaffinity(0,len,mask)==0){n=CPU_COUNT_S(len,mask);break;}
+ }
+#else
+ long n=sysconf(_SC_NPROCESSORS_ONLN);
+#endif
+ return n>0?(uint64_t)n:1ULL;
+}
+")
  if mu:
   // One TLS identity across split units. Count condition waiters under their mutex.
   w(g, "#include <stdatomic.h>\n")

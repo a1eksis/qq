@@ -444,6 +444,50 @@ test "remaining length cannot change the view or survive a missing bound":
  assert(o.code[_find(&o,INDEX)].proof==CHECKED)
  _check_pair(&loop,&o,[_expect([0,0],0,BOUNDS),_expect([0,3],0)])
 
+test "remaining length covers both operand orders up to the last byte":
+ for guard in ["s.len-i<3","3>s.len-i","2>=s.len-i","s.len-i<=2"]:
+  use src=f"f(s str,i uint) uint:\n if i>s.len || {guard}: return 0\n s[i+2] as uint\n"
+  use m=_lower(src.as_str())
+  use o=_opt(&m)
+  idx=_find(&o,INDEX); add=o.code[idx].y
+  assert(o.code[idx].proof==GUARD)
+  _check_pair(&m,&o,[_expect([0,0],99),_expect([0,1],0),_expect([2,0],0),_expect([0,~0],0)])
+  a=o.code[add].x; b=o.code[add].y
+  o.code[add].x=b; o.code[add].y=a
+  assert(mir_replay.verify(&o)!=none)
+  lit=if o.code[a].op==LIT: a else: b
+  base=if lit==a: b else: a
+  o.code[base].offset_limit=3
+  assert(mir_replay.verify(&o)==none)
+  o.code[base].offset_limit=2
+  o.code[lit].x=3
+  assert(mir_replay.verify(&o)==none)
+ use wide=_lower("f(s str,i uint) uint:\n if i>s.len || s.len-i<~0: return 0\n s[i+0xffff_ffff] as uint\n")
+ use saturated=_opt(&wide)
+ assert(saturated.code[_find(&saturated,INDEX)].proof==GUARD)
+
+test "different views and back edges keep their shifted index checks":
+ use pair=_lower("f(s,t str,i uint) uint:\n if i>s.len || s.len-i<2: return 0\n (s[i+1] as uint)+(t[i+1] as uint)\n")
+ use o=_opt(&pair)
+ guards=0
+ for id..o.code.len:
+  v=o.code[id]
+  if v.op!=INDEX: continue
+  if v.proof==GUARD { guards++; continue }
+  o.code[id].proof=GUARD
+  assert(mir_replay.verify(&o)==none)
+  o.code[id].proof=CHECKED
+ assert(guards==1)
+ _check_pair(&pair,&o,[_expect([0,1,1],221),_expect([0,3,1],0,BOUNDS)])
+ use loop=_lower("f(s str,i uint) uint:\n if i>s.len || s.len-i<2: return 0\n a=0\n for k..2 { a+=s[i+1] as uint; i++ }; a\n")
+ use varied=_opt(&loop)
+ assert(varied.code[_find(&varied,INDEX)].proof==CHECKED)
+ _check_pair(&loop,&varied,[_expect([0,0],197),_expect([0,1],0,BOUNDS),_expect([0,~0],0)])
+ use split=_lower("f(s str,i uint,b bool) uint:\n if i>s.len: return 0\n if b { if s.len-i<3: return 0 } else { if s.len-i<2: return 0 }\n (s[i+1] as uint)+(s[i+2] as uint)\n")
+ use join=_opt(&split)
+ assert(join.code[_find(&join,INDEX)].proof==GUARD)
+ _check_pair(&split,&join,[_expect([0,0,1],197),_expect([0,1,1],0),_expect([0,1,0],0,BOUNDS)])
+
 test "a conditional cleanup consumes exactly one owner on both edges": mir_effects_test.conditional_cleanup()
 test "replacement, exclusive and shared loans preserve ordered volatile effects": mir_effects_test.ordered_effects()
 test "an edge cannot duplicate a token or omit a live owner": mir_effects_test.linear_edges()

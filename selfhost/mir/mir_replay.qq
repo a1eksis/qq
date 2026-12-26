@@ -15,12 +15,13 @@ _inst(m const *Mir,b Block,id uint) bool:
  v=m.code[id]
  if id-b.first<b.params:
   if v.op!=PARAM: return false
+  if v.offset_limit!=0 && v.y==0: return false
   if _has_claims(v):
    if id<m.blocks[0].params || v.ty!=NUM: return false
    if v.y!=0 && !_value(m,b,v.y-1,b.first+b.params,TEXT): return false
   if v.proof==CHECKED: return (v.ty in NUM,BIT,TEXT,OWN,PENDING,PORT) && v.x==0
   return (v.proof in LEN_OF,LE_LEN) && _value(m,b,v.x,b.first+b.params,TEXT)
- if v.nonzero: return false
+ if v.nonzero || v.offset_limit!=0: return false
  if effect(v.op): return mir_loans.typed(m,b,id,v)
  if v.op==LIT: return v.y==0 && (v.ty==NUM || (v.ty==BIT && v.x<=1))
  if immediate(v.op): return v.ty==NUM && 0<v.y<64 && _value(m,b,v.x,id,NUM)
@@ -71,32 +72,38 @@ _compare(c Inst,arm uint) uint:
  if arm==0: return op
  if op<=BO_NE: BO_EQ+BO_NE-op else: BO_LT+BO_GE-op
 
-_positive_remaining(m const *Mir,c Inst,op,index,view uint) bool:
- if !(op in BO_LT,BO_LE,BO_GT,BO_GE): return false
+_remaining_offset(m const *Mir,c Inst,op,index,view uint) ?word:
+ if !(op in BO_LT,BO_LE,BO_GT,BO_GE): return none
  swapped=op in BO_LT,BO_LE
  least=m.code[if swapped: c.x else: c.y]
- if least.op!=LIT || (least.x==0 && (op in BO_LE,BO_GE)): return false
+ if least.op!=LIT: return none
  delta=m.code[if swapped: c.y else: c.x]
- if delta.op!=BO_SUB || delta.y!=index: return false
+ if delta.op!=BO_SUB || delta.y!=index: return none
  len=m.code[delta.x]
- length(len) && len.x==view
+ if !length(len) || len.x!=view: return none
+ limit=least.x
+ if op in BO_LE,BO_GE:
+  if limit==0: return none
+  limit--
+ limit min=0xffff_ffff
+ limit as word
 
 // Return the source text (zero for a nonzero witness) and any parameter
-// used to transport the fact. A direct guard takes priority over an older
-// strict bound. Length equalities remain available independently.
-pkg evidence(m const *Mir,t Exit,arm,arg,proof uint) (uint,uint):
+// used to transport the fact. Only an exact remaining-length comparison
+// also proves a positive offset limit. Length equalities are independent.
+pkg evidence(m const *Mir,t Exit,arm,arg,proof uint) (uint,uint,word):
  v=m.code[arg]
  if proof in LEN_OF,LE_LEN:
-  if length(v) || (proof==LE_LEN && _bounded(v)): return (v.x,arg)
-  if proof==LEN_OF: return (ABSENT,ABSENT)
- if proof==NONZERO && v.op==LIT && v.x!=0: return (0,ABSENT)
+  if length(v) || (proof==LE_LEN && _bounded(v)): return (v.x,arg,0)
+  if proof==LEN_OF: return (ABSENT,ABSENT,0)
+ if proof==NONZERO && v.op==LIT && v.x!=0: return (0,ABSENT,0)
  if t.kind==BRANCH:
   c=m.code[t.value]; op=_compare(c,arm)
   if proof==NONZERO:
-   if (op==BO_GT && c.x==arg) || (op==BO_LT && c.y==arg): return (0,ABSENT)
+   if (op==BO_GT && c.x==arg) || (op==BO_LT && c.y==arg): return (0,ABSENT,0)
    if (op in BO_EQ,BO_NE) && (arg==c.x || arg==c.y):
     other=m.code[if arg==c.x: c.y else: c.x]
-    if other.op==LIT && (other.x==0)==(op==BO_NE): return (0,ABSENT)
+    if other.op==LIT && (other.x==0)==(op==BO_NE): return (0,ABSENT,0)
   else:
    bound=ABSENT
    if (op in BO_LT,BO_LE) && c.x==arg: bound=c.y
@@ -104,20 +111,20 @@ pkg evidence(m const *Mir,t Exit,arm,arg,proof uint) (uint,uint):
    if bound!=ABSENT:
     b=m.code[bound]
     if (proof==LE_LEN || (op in BO_LT,BO_GT)) && _bounded(b):
-     return (b.x,if proof==LE_LEN: bound else: ABSENT)
+     return (b.x,if proof==LE_LEN: bound else: ABSENT,0)
     if proof==LT_LEN:
      // Keep a bound the argument already carries. A new strict bound
      // depends on the compared value retaining its own strict witness.
      text=_below(m,v)
-     if text!=ABSENT: return (text,arg)
-     return (_below(m,b),bound)
+     if text!=ABSENT: return (text,arg,0)
+     return (_below(m,b),bound,0)
    // The settled weak bound makes the subtraction nonwrapping.
    if proof==LT_LEN && v.op==PARAM && v.proof==LE_LEN && (v.y==0 || v.y-1==v.x):
-    if _positive_remaining(m,c,op,arg,v.x): return (v.x,ABSENT)
+    if limit=_remaining_offset(m,c,op,arg,v.x): return (v.x,ABSENT,limit)
  if v.op==PARAM:
-  if proof==NONZERO && v.nonzero: return (0,arg)
- if proof==LT_LEN: return (_below(m,v),arg)
- (ABSENT,ABSENT)
+  if proof==NONZERO && v.nonzero: return (0,arg,0)
+ if proof==LT_LEN: return (_below(m,v),arg,0)
+ (ABSENT,ABSENT,0)
 
 pkg claim(v Inst,kind uint) uint:
  if kind==NONZERO: return if v.nonzero: NONZERO else: CHECKED
@@ -148,8 +155,9 @@ _incoming(m const *Mir) bool uses alloc:
      for kind in [LE_LEN,LT_LEN,NONZERO]:
       proof=claim(param,kind)
       if proof==CHECKED: continue
-      text,_=evidence(m,b.term,arm,arg,proof)
+      text,_,limit=evidence(m,b.term,arm,arg,proof)
       if !carries(m,e,dst,param,proof,text): return false
+      if kind==LT_LEN && param.offset_limit>limit: return false
    next+=e.count
    seen[e.target]=true
  next==m.args.len
@@ -245,7 +253,12 @@ pkg replay(m const *Mir,v Inst,rs const []Range) bool:
  if v.proof==GUARD:
   if !can_trap(v.op): return false
   y=m.code[v.y]
-  if v.op==INDEX: return _below(m,y)==v.x
+  if v.op==INDEX:
+   if _below(m,y)==v.x: return true
+   if y.op!=BO_ADD: return false
+   base=m.code[y.x]; offset=m.code[y.y]
+   if base.op==LIT { t=base; base=offset; offset=t }
+   return base.op==PARAM && base.y!=0 && base.y-1==v.x && offset.op==LIT && offset.x<=base.offset_limit as uint
   return y.op==PARAM && y.nonzero
  if v.proof!=RANGE: return false
  if v.op in BO_DIV,BO_REM: return rs[v.y].lo!=0

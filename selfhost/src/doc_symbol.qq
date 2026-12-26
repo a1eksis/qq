@@ -1,5 +1,5 @@
 /// Exact SDK documentation for one or more symbols.
-import ast.*; import cli_aux.*; import doc.*; import doc_record; import pool.*; import sigs.*
+import ast.*; import cli_aux.*; import doc.*; import doc_record; import mono; import pool.*; import sigs.*
 
 struct Selector: arg, recv, symbol str, root uint
 
@@ -181,6 +181,18 @@ _record_notes(sm *tys.Sema,mi uint,dl Decl,out *Buf) uses io alloc mem:
  if has_pkg: out.push("Some fields are visible only within the package.\n")
  if has_private: out.push("Some fields are private to this module.\n")
 
+_error_triggers(sm *tys.Sema,mi uint,fd FnDecl) Buf uses alloc mem io:
+ if fd.has_err:
+  use tags=mono.resolve_err_set(sm,mi,fd.ea_s,fd.ea_n,fd.es_s,fd.es_n)
+  return str.join(tags[..],", ")
+ if !fd.fallible: return Buf{}
+ // Only a concrete declaration has a single inferred set to report.
+ fid=sigs.lookup_fn_id(sm,mi,fd)
+ if fid==NO: return Buf{}
+ f=sm.fns[fid]
+ if f.err_n==0: return Buf{}
+ str.join(sm.strs[f.err_s..f.err_s+f.err_n],", ")
+
 _render(sm *tys.Sema,mi,di uint) uses io alloc mem:
  dl=sm.ctx.decls[di]
  sig=Buf{}; out=Buf{}; effects=Buf{}; errs=Buf{}
@@ -191,10 +203,7 @@ _render(sm *tys.Sema,mi,di uint) uses io alloc mem:
   declared=0
   for i..fd.eff_n: declared|=tys.eff_bit(sm.ctx.strs[fd.eff_s+i])
   sigs.push_eff(&effects,declared,' ')
-  for f in sm.fns:
-   if f.module!=mi||f.decl!=dl.a+1: continue
-   for ei..f.err_n { if ei>0: errs.push(", "); errs.push(sm.strs[f.err_s+ei]) }
-   break
+  errs=_error_triggers(sm,mi,fd)
  elif dl.kind==DK_STRUCT: _=sigs.fmt_ast_struct(sm.ctx,dl,true,true,&sig)
  elif dl.kind in DK_CONST,DK_GLOBAL: _=sigs.fmt_decl_sig_to(sm,mi,dl,true,true,&sig)
  else: _=doc.fmt_ast_decl_to(sm.ctx,dl,true,&sig)

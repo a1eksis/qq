@@ -110,6 +110,34 @@ def main():
         relocated_dir.mkdir(parents=True)
         relocated = tuple(shutil.copy2(binary, relocated_dir / f"qq-{i}{binary.suffix}")
                           for i, binary in enumerate(binaries))
+        (sdk / "factory.qq").write_text(
+            "make() (OwnedFn(uint) uint) uses alloc:\n offset=1\n move |x| { x+offset }\n"
+        )
+        factory_import = "import std/factory\n"
+        (folder / "factory_import_only.qq").write_text(factory_import)
+        (folder / "user_factory.qq").write_text(factory_import + "value() uint: 1\n")
+        # Load the SDK at the same position in both replays to preserve source indices.
+        (folder / "compiler_factory.qq").write_text(factory_import + imports + "main() uint: prs.value()\n")
+        factory = ["std/factory.qq"]
+        replay = ["compiler_factory.qq"]
+        factory_cases = (
+            (["factory_import_only.qq"], 0),
+            (["user_factory.qq"], 1),
+            (factory, 7),
+            (replay, 4),
+            (replay + factory, 11),
+        )
+        replay_groups = []
+        for files, expected in factory_cases:
+            pair = [check(binary, folder, files, expected, 0, bool(expected), trusted_sdk=True)
+                    for binary in binaries]
+            if expected:
+                compare(*pair)
+            else:
+                assert all(report["ops"] == 0 for report in pair), pair
+            if files[0] == replay[0]:
+                replay_groups.append(pair[0]["groups"])
+        assert replay_groups[0] == replay_groups[1], replay_groups
         for compilers, selections, trusted_sdk in ((binaries, cases, True), (relocated, fallback_cases, False)):
             for files, expected, globals_expected, should_ok in selections:
                 pair = [check(binary, folder, files, expected, globals_expected, should_ok, trusted_sdk=trusted_sdk)
@@ -121,6 +149,7 @@ def main():
         compare(*pair)
     print(f"PASS {len(cases)} paired shadow root selections")
     print(f"PASS {len(fallback_cases)} paired local SDK fallback selections")
+    print(f"PASS {len(factory_cases)} paired OwnedFn SDK selections")
     print("PASS 2 explicit standard-library roots")
 
 

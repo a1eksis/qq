@@ -73,6 +73,13 @@ _digest(c const *Scfg) uint:
 _is_replay_group(mn str) uint:
  if mn=="prs": 0 elif mn=="load": 1 elif mn=="lsp": 2 elif mn=="mem" || mn=="arena": 3 else: NO
 
+// Generated OwnedFn helpers retain a source file even when their module is synthetic.
+_shadow_module(ctx const *Ctx, f const *FnInfo) uint:
+ if !f.erased_helper || f.file>=ctx.files.len: return f.module
+ if f.file<ctx.mods.len && ctx.mods[f.file].file==f.file: return f.file
+ for mi,m in ctx.mods: if m.file==f.file: return mi
+ f.module
+
 /// Replay the four compiler groups on Selfhost, otherwise include explicit roots and user modules.
 shadow_run(sm *Sema, roots const *Vec<str>) ScfgShadowReport uses alloc mem io:
  t0=os.now_ns()
@@ -87,16 +94,20 @@ shadow_run(sm *Sema, roots const *Vec<str>) ScfgShadowReport uses alloc mem io:
  has_grp=vec.zeros<byte>(4)
  for fid in 0..sm.fns.len:
   f=sm.fns[fid]
-  if f.body_n==0 || f.module>=sm.ctx.mods.len: continue
-  g=_is_replay_group(sm.ctx.mods[f.module].name)
+  if f.body_n==0: continue
+  mi=_shadow_module(sm.ctx,&f)
+  if mi>=sm.ctx.mods.len: continue
+  g=_is_replay_group(sm.ctx.mods[mi].name)
   if g!=NO: has_grp[g]=1
  full_selfhost=has_grp[0]!=0 && has_grp[1]!=0 && has_grp[2]!=0 && has_grp[3]!=0
  use wanted=source_path.roots(&sm.ctx.sp,roots)
  seen=vec.zeros<byte>(4); replay_checked=0
  for fid in 0..sm.fns.len:
   f=sm.fns[fid]
-  if f.body_n==0 || f.module>=sm.ctx.mods.len: continue
-  m=sm.ctx.mods[f.module]
+  if f.body_n==0: continue
+  mi=_shadow_module(sm.ctx,&f)
+  if mi>=sm.ctx.mods.len: continue
+  m=sm.ctx.mods[mi]
   grp=_is_replay_group(m.name)
   explicit_sdk_root=(m.is_std || m.sdk_fallback) && m.file<sm.ctx.files.len && wanted.has(sm.ctx.files[m.file].path)
   if full_selfhost && grp==NO && !explicit_sdk_root: continue

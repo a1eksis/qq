@@ -117,6 +117,7 @@ _write(slot uint, rhs uint):
  a+b`)
   assert.match(mixed, [/a, b = \(a \+ 1, a\)/, /let b\s+;\[a, b\] = \[a \+ 1, a\]/, /a, b := a \+ 1, a/][style - 1])
 
+  require('./callback.test')(read, style)
   const lazyArm = project('f(a,b bool) uint:\n n=0\n if a && (if b: true else { mark(7); n=4; n>3 }): n++\n n')
   assert.match(lazyArm, style === 1 ? /a and \(True if b else \(mark\(7\), \(n := 4\), n > 3\)\[-1\]/ : style === 2 ? /a && \(b \? true : \(mark\(7\), n = 4, n > 3\)/ : /a && func\(\) bool \{ if b \{ return true \}; mark\(7\); n = 4; return n > 3/)
   const nestedArm = project('f(n uint,b bool) uint: one(match n { 0: if b: x() else: y(), _: z() })')

@@ -6,6 +6,12 @@ import view_go
 import view_names
 import view_place
 
+// Tuple destinations in a closure shadow captures after the inputs are evaluated.
+pkg target_known(use v *View,name str) bool:
+ if lang!=GO||callback_base==0||name=="self": return v.known(name)
+ for i in callback_base..names.len: if names[i].name==name: return true
+ false
+
 // A mixed destructuring assignment needs a separate declaration for new names.
 pkg bind_targets(use v *View,start,count uint,separate bool=true) bool uses alloc:
  with tree
@@ -13,7 +19,7 @@ pkg bind_targets(use v *View,start,count uint,separate bool=true) bool uses allo
  for j..count:
   name=strs[start+j]
   if name=="_": continue
-  if v.known(name):
+  if target_known(v,name):
    if lang==PY&&has_name(py_captures.as_slice(),name): py_nonlocals.push(name)
    continue
   if lang==JS&&separate {v.put(if fresh: ", " else: "let ");v.put(name)}
@@ -87,7 +93,9 @@ pkg declare_tuple_if(use v *View,start,count,targets,n uint) uses alloc:
  elif value.kind!=EK_STRUCT||value.a!=NO||!value.flag||value.c!=n {raw=true;return}
  for i..n:
   name=strs[targets+i]
-  if name=="_"||v.known(name): continue
+  if name=="_"||target_known(v,name): continue
+  // A declaration before the condition would hide a captured input too early.
+  if v.known(name) {raw=true;return}
   duplicate=false
   for j..i: if strs[targets+j]==name {duplicate=true;break}
   if duplicate: continue

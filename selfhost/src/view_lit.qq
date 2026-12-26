@@ -312,6 +312,7 @@ pkg inline_if(use v *View,b IfData,expected uint=NO) uses alloc:
 // A callback has its own infallible return context, even inside a fallible function.
 callback(use v *View,e Expr,sig uint=NO,elem uint=NO,comparator bool=false,task str="") uses alloc:
  with tree
+ if sig>=tys.len||!(tys[sig].kind in TE_FNPTR,TE_CLOSURE)||tys[sig].b!=e.b: sig=NO
  last=if e.d>0: stmts[ids[e.c+e.d-1]] else: Stmt{}
  result_ty=NO;result=!infer.void_tail(tree,e.c,e.d)||(last.kind==SK_RETURN&&last.a!=NO)
  // A parsed call alone does not tell us whether a Go result type is required.
@@ -331,13 +332,13 @@ callback(use v *View,e Expr,sig uint=NO,elem uint=NO,comparator bool=false,task 
  v.hint(view_layout.END);v.put(")")
  if lang==GO&&result:
   if comparator: v.put(" int")
-  elif result_ty==NO {raw=true;return}
-  else {v.put(" ");view_go.result_type(v,result_ty)}
+  elif result_ty!=NO {v.put(" ");view_go.result_type(v,result_ty)}
+  elif !view_go.callback_result(v,e,last) {raw=true;return}
  if lang==JS: v.put(" =>")
- fall=go_fallible;opt=optional_result;was_test=in_test;ret=return_ty
- go_fallible=false;optional_result=false;in_test=false;return_ty=result_ty
+ fall=go_fallible;opt=optional_result;was_test=in_test;ret=return_ty;base=callback_base
+ go_fallible=false;optional_result=false;in_test=false;return_ty=result_ty;callback_base=mark
  v.begin();view_block.render(v,e.c,e.d,result);v.end_block()
- go_fallible=fall;optional_result=opt;in_test=was_test;return_ty=ret
+ go_fallible=fall;optional_result=opt;in_test=was_test;return_ty=ret;callback_base=base
  names.truncate(mark)
  py_captures.truncate(capture)
 
@@ -397,9 +398,9 @@ _task(use v *View,id uint) uses alloc:
 
 moved(use v *View,id uint,e Expr) uses alloc:
  if in_string {raw=true;return}
- if lang!=GO: v.helper("move")
+ v.helper("move")
  if lang==PY: _task(v,id) elif lang==GO: callback(v,e,go_expected) else: callback(v,e)
- if lang!=GO: v.put(")")
+ v.put(")")
 
 // A scoped callback keeps its own parameters and does not transfer ownership.
 selector(use v *View,id uint,e Expr,outer uint) uses alloc:

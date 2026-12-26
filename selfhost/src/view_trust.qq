@@ -6,7 +6,12 @@ import view_block
 import view_layout
 import view_names
 
-struct _Scope: ctx const *Ctx, in_test bool
+struct _Scope: ctx const *Ctx, in_test,callback bool
+
+// A callback may return locally. Keep an untyped error or optional exit in qq.
+pkg callback_exits(ctx const *Ctx,e Expr) bool:
+ scope=_Scope{ctx callback=true}
+ scope.block(e.c,e.d,0)
 
 _Scope.expr(id uint) bool:
  if id==NO: return true
@@ -30,7 +35,7 @@ _Scope.expr(id uint) bool:
   return true
  if e.kind==EK_TRUST: return block(e.a,e.b,0)
  if e.kind==EK_CATCH:
-  if !expr(e.a): return false
+  if callback||!expr(e.a): return false
   for i..e.c:
    arm=ctx.carms[e.b+i]
    if arm.b_n==0||!handler(arm.b_s,arm.b_n): return false
@@ -48,7 +53,10 @@ pkg inline_value(ctx const *Ctx,e Expr,in_test bool) uint:
 _Scope.block(start,count,loops uint) bool:
  for i..count:
   st=ctx.stmts[ctx.ids[start+i]]
-  if st.kind in SK_RETURN,SK_FAIL,SK_WITH: return false
+  if st.kind==SK_RETURN:
+   if !callback||st.a==NO||!view_go.predicate(ctx.exprs[st.a])||!expr(st.a): return false
+   continue
+  if st.kind in SK_FAIL,SK_WITH: return false
   if st.kind==SK_BREAK||st.kind==SK_CONT:
    if loops==0: return false
   if st.kind in SK_EXPR,SK_INCDEC,SK_USE:
@@ -72,6 +80,7 @@ _Scope.block(start,count,loops uint) bool:
     arm=ctx.arms[st.b+j]
     if !block(arm.b_s,arm.b_n,loops): return false
   elif st.kind==SK_WHILE:
+   if callback&&st.f>0: return false
    if !expr(st.a)||!block(st.b,st.c,loops+1): return false
   elif st.kind in SK_FOR_RANGE,SK_FOR_ITER:
    if !expr(st.a)||!expr(st.b)||st.kind==SK_FOR_RANGE&&!expr(st.filter)||!block(st.c,st.d,loops+1): return false

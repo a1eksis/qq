@@ -98,9 +98,65 @@ def check_graph_root_stage_isolation(qq: Path, qqc: Path) -> None:
             assert ran.returncode == 0, (name, ran.returncode, ran.stderr)
 
 
+def non_link_outputs(qq: Path, qqc: Path) -> None:
+    cc = shutil.which("cc") or shutil.which("clang")
+    assert cc, "a C compiler is required for the archive consumer"
+    with tempfile.TemporaryDirectory(prefix="qq-bundle-non-link-") as tmp:
+        root = Path(tmp)
+        package, tools, trace = root / "package", root / "tools", root / "pkg-config.log"
+        package.mkdir()
+        tools.mkdir()
+        probe = tools / "pkg-config"
+        probe.write_text('#!/bin/sh\nprintf "%s\\n" "$*" > "$QQ_PKG_CONFIG_TRACE"\nexit 7\n')
+        probe.chmod(0o755)
+        env = dict(os.environ, QQ_HOME=str(root / "home"), QQ_CACHE=str(root / "cache"),
+                   QQ_STD=str(ROOT / "std"), QQ_PKG_CONFIG_TRACE=str(trace),
+                   PATH=f"{tools}{os.pathsep}{os.environ.get('PATH', '')}")
+        spec = ('name = "bundle-non-link"\nversion = "0.1.0"\n[link]\n'
+                'c_sources = ["bridge.c"]\npkg_config = ["bundle-probe"]\n')
+        manifest = package / "qq.toml"
+        (package / "bridge.c").write_text("int bridge_value(void) { return 42; }\n")
+        (package / "lib.qq").write_text('extern "bridge_value" bridge_value() i32 uses io\n'
+                                       'answer() i32 uses io mem: bridge_value()\n')
+
+        def build(tool, target, out, *flags):
+            return subprocess.run([str(tool), "build", "-t", target, *flags, "-o", out.name,
+                                   "lib.qq"], cwd=package, env=env, text=True,
+                                  capture_output=True, timeout=60)
+
+        for tool, name in ((qq, "selfhost"), (seed_copy(root, qqc, forward_to=qq), "stage0")):
+            manifest.write_text(spec)
+            emitted = package / f"{name}.c"
+            p = build(tool, "dll", emitted, "--emit-header", "--emit-def")
+            assert p.returncode == 0 and not trace.exists(), (name, p)
+            assert all(emitted.with_suffix(ext).is_file() for ext in (".c", ".h", ".def")), name
+            archive, consumer = package / f"lib-{name}.a", package / "consumer.c"
+            p = build(tool, "staticlib", archive, "--emit-header")
+            assert p.returncode == 0 and archive.is_file() and not trace.exists(), (name, p)
+            consumer.write_text(f'#include "{archive.with_suffix(".h").name}"\n'
+                                'int main(void) { return answer() == 42 ? 0 : 1; }\n')
+            exe = package / "consumer"
+            p = subprocess.run([cc, str(consumer), str(archive), "-lm", "-o", str(exe)],
+                               text=True, capture_output=True, timeout=60)
+            assert p.returncode == 0, (name, p)
+            assert subprocess.run([str(exe)], timeout=30).returncode == 0, name
+
+            dll = package / f"{name}.dll"
+            p = build(tool, "dll", dll)
+            assert p.returncode == 1 and "link_pkg_config_failed:bundle-probe" in p.stderr, (name, p)
+            assert not dll.exists() and trace.read_text() == "--libs bundle-probe\n", name
+            trace.unlink()
+            manifest.write_text(spec.replace('"bridge.c"', '"../bridge.c"'))
+            rejected = package / f"{name}-bad.c"
+            p = build(tool, "dll", rejected)
+            assert p.returncode == 1 and "link_bad_c_sources:../bridge.c" in p.stderr, (name, p)
+            assert not rejected.exists() and not trace.exists(), name
+
+
 def check(qq: Path, qqc: Path) -> None:
     if os.name == "nt":
         return
+    non_link_outputs(qq, qqc)
     for initial_tool, name in ((qq, "selfhost"), (None, "stage0")):
         with tempfile.TemporaryDirectory(prefix=f"qq-mingw-debug-{name}-") as tmp:
             root = Path(tmp)

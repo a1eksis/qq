@@ -114,18 +114,20 @@ _pkgconf_flags(sp *Pool,name str,err *str) str uses io alloc:
  buf=output.take_stdout(); flags=sp.take(&buf); output.close()
  flags
 
-_resolve_specs(sp *Pool, specs const *Vec<LinkSpec>, dirs, libs *Vec<str>, groups *Vec<SourceGroup>, err *str) bool uses io alloc mem:
+_resolve_specs(sp *Pool, specs const *Vec<LinkSpec>, dirs, libs *Vec<str>, groups *Vec<SourceGroup>, err *str, resolve_flags bool) bool uses io alloc mem:
  seen=map.str_new(); outputs=vec.new<str>()
  for i..specs.len:
-  spec=&specs[i]; dir=spec.dir
-  for search in spec.search:
-   p=if search[0]=='/'||source_path.volume(search)!=0: search else: pkg_cache.join_raw(sp,dir,search)
-   _push_unique(sp,dirs,if spec.name==".": p else: norm_path(sp,p))
+  spec=&specs[i]
   if spec.c_sources.len>0:
    group=new_source_group(sp.dup(spec.bundle_root))
    for path in spec.c_sources: group.sources.push(sp.dup(path))
    for path in spec.include_dirs: group.include_dirs.push(sp.dup(path))
    groups.push(group)
+  if !resolve_flags: continue
+  dir=spec.dir
+  for search in spec.search:
+   p=if search[0]=='/'||source_path.volume(search)!=0: search else: pkg_cache.join_raw(sp,dir,search)
+   _push_unique(sp,dirs,if spec.name==".": p else: norm_path(sp,p))
   for lib in spec.libs: libs.push(sp.dup(lib))
   for name in spec.pkg_config:
    flags=if idx=seen.get(name): outputs[idx] else:
@@ -243,9 +245,9 @@ _graph(sp *Pool,file str,include_dev bool,specs *Vec<LinkSpec>,err *str) bool us
   specs.push(spec)
  true
 
-pkg collect(sp *Pool,file str,include_dev bool,dirs,libs *Vec<str>,groups *Vec<SourceGroup>,stage_root *str) bool uses io alloc mem state:
+pkg collect(sp *Pool,file str,include_dev bool,dirs,libs *Vec<str>,groups *Vec<SourceGroup>,stage_root *str,resolve_flags bool=true) bool uses io alloc mem state:
  specs=vec.new<LinkSpec>(); err=""
- if _graph(sp,file,include_dev,&specs,&err)&&stage_specs(sp,&specs,stage_root,&err)&&_resolve_specs(sp,&specs,dirs,libs,groups,&err): return true
+ if _graph(sp,file,include_dev,&specs,&err)&&stage_specs(sp,&specs,stage_root,&err)&&_resolve_specs(sp,&specs,dirs,libs,groups,&err,resolve_flags): return true
  cleanup_stage(*stage_root); *stage_root=""
  io.eprint("qq link: "); io.eprint(file); io.eprint(": "); io.eprintln(err)
  false

@@ -48,6 +48,7 @@ _is_web(t str) bool: t in "web","wasm-web"
 _is_clib(t str) bool: t in "dylib","so","dll","staticlib"
 _is_clink(t str) bool: t in "native","dylib","so","dll"
 _has_c_inputs(t str) bool: _is_clink(t) || t == "staticlib"
+_dll_source(t, out str) bool: t == "dll" && str.ends_with(out, ".c")
 _is_run_tgt(t str) bool: _is_a64(t) || (t in "native","interp","x86_64-linux","x64-linux","aarch64-linux") || _is_wasm(t) || _is_web(t)
 
 _def_out(sp *Pool, t, src str) str:
@@ -154,13 +155,14 @@ _clib_output_key(sp *Pool, p str, win bool) str:
 
 _emit_clib(sp *Pool, sm *tys.Sema, fl *Flags, out str) int:
  is_dll = fl.target == "dll"
+ source_only = _dll_source(fl.target,out)
  win = _win_host()
  hdr_p = if !fl.emit_hdr: "" elif fl.hdr_out.len > 0: fl.hdr_out else: c_hdr.default_hdr_out(sp, out,win)
  def_p = if !is_dll: "" elif fl.def_out.len > 0: fl.def_out else: c_hdr.replace_ext(sp, out, ".def",win)
  if hdr_p.len > 0 && !valid_output(hdr_p, fs.path_kind(hdr_p)): return 1
  if def_p.len > 0 && !valid_output(def_p, fs.path_kind(def_p)): return 1
  fold = win || _mac_host()
- imp_p = if win && is_dll && !str.ends_with(out, ".c"): c_hdr.replace_ext(sp, out, ".lib",true) else: ""
+ imp_p = if win && is_dll && !source_only: c_hdr.replace_ext(sp, out, ".lib",true) else: ""
  if imp_p.len > 0 && !valid_output(imp_p, fs.path_kind(imp_p)): return 1
  dests str[4] = [out, hdr_p, def_p, imp_p]
  for i..dests.len:
@@ -173,7 +175,7 @@ _emit_clib(sp *Pool, sm *tys.Sema, fl *Flags, out str) int:
  if plan.fids.len == 0 { io.eprintln("qq build: no C-ABI exportable public functions found in root module"); return 1 }
  c_src = c_hdr.emit_shared_c(sm, &plan, fl.release, fl.unchecked)
  if c_src.len == 0 { io.eprintln("qq build: failed to generate C-ABI library source"); return 1 }
- if is_dll && str.ends_with(out, ".c"):
+ if source_only:
   if !write_file_out(out, c_src, false): return 1
  elif !c_link.compile_c(sp, c_src, out, fl.opt, fl.target, _mac_host(), _win_host(), fl.link_dirs[..], fl.link_libs[..], fl.link_groups[..], fl.link_stage_root, false, fl.debug): return 1
  if def_p.len > 0:
@@ -275,7 +277,9 @@ _compile(paths *Pool,fl *Flags,cmd,out str,runner ?*str=none) int:
   if ir.unsupported { io.eprintln("qq run: unsupported op in interp (use -t aarch64|native)"); return 2 }
   if ir.err_tag!=0 { io.eprintln(f"qq [interp]: returned error '{sm.tag_name(ir.err_tag)}' (0x{ir.err_tag:08x})"); return 1 }
   diff_trace.print_trap(&sm,&ir); return 1
- if _has_c_inputs(fl.target)&&!pkg_link.collect(paths,fl.files[0],false,&fl.link_dirs,&fl.link_libs,&fl.link_groups,&fl.link_stage_root): return 1
+ if _has_c_inputs(fl.target):
+  resolve_flags = _is_clink(fl.target) && !_dll_source(fl.target,out)
+  if !pkg_link.collect(paths,fl.files[0],false,&fl.link_dirs,&fl.link_libs,&fl.link_groups,&fl.link_stage_root,resolve_flags=resolve_flags): return 1
  rc=if cmd=="build" && (fl.verify_out || fl.receipt.len>0) && receipt.can_verify(fl.target):
   receipt.build_direct(paths,&sm,fl.files[..],fl.target,fl.release,fl.unchecked,fl.verify_out,fl.receipt,out,fl.exports[..],fl.simd,fl.debug)
  elif cmd=="build" && _is_web(fl.target):

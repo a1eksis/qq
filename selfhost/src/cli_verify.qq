@@ -1,0 +1,38 @@
+/// Load verifier inputs and select the diagnostic view.
+import cli_aux.*; import pool.*
+
+pkg run(st,n uint,brief bool) int uses io alloc mem:
+ opts=verify.VerOpts{=brief}; timings=false; root_only=false
+ use fsp=pool_new(); use files=vec.new<str>()
+ i = st
+ while i < n:
+  a = os.argv(i)
+  if a == "--brief" || a == "-b": opts.brief = true
+  elif a == "--root-only": root_only = true
+  elif a == "--no-tests": opts.no_tests = true
+  elif a == "--json": opts.json = true
+  elif a == "--timings": timings = true
+  elif a == "--smt-dir":
+   if i + 1 >= n: return check_usage(st,n,"qq verify: missing value for --smt-dir")
+   i++; opts.smt_dir = os.argv(i)
+  elif str.starts_with(a, "-"): return check_usage(st,n,join2(&fsp,"qq verify: unknown flag ",a))
+  else: files.push(a)
+  i++
+ t0 = os.now_ns()
+ ctx=ast.ctx_new(); defer close_ctx_srcs(&ctx)
+ rc=refs.load_cli(&fsp,&files,&ctx,opts.json)
+ if rc!=0: return rc
+ t1 = os.now_ns()
+ sm = chk.check(&ctx)
+ t2 = os.now_ns()
+ if ctx.errs>0: return check_failed(sm.ctx)
+ use selected=vec.new<bool>()
+ if root_only:
+  use roots=source_path.roots(&fsp,&files)
+  selected.reserve(ctx.files.len)
+  for src in ctx.files: selected.push(roots.has(src.path))
+ res = verify.run_verify(&sm,opts,report_files=if root_only: &selected else: none)
+ t3 = os.now_ns()
+ io.print(res.text)
+ if timings: print_timings(t1 - t0, t2 - t1, "verify", t3 - t2, t3 - t0)
+ if res.disproved > 0: 1 else: 0

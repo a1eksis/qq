@@ -1,0 +1,83 @@
+/// Render verification obligations with an optional filter over selected source files.
+import ast.*; import verify_smt.*
+
+struct RepStats: proved, disproved, unknown, assumed, elidable uint, cert str, brief, json bool
+struct _BG: st, kind uint, fn_name, det str, head, tail uint
+struct _Omitted: proved, disproved, unknown, assumed uint
+
+_is_boiler(d str) bool { d.len == 0 || d in "precondition assumed", "condition proved", "could not prove", "unreachable" }
+_ob_path(ctx const *Ctx,file uint) str: if file<ctx.files.len: source_path.diagnostic(ctx,file,none) else: ""
+
+_fmt_brief(obs *Vec<Ob>, ctx const *Ctx, sb *Buf) uses alloc:
+ gsp = pool.pool_new(); gmap = map.str_new(); grps = vec.new<_BG>(); nxt = vec.with_cap<uint>(obs.len)
+ for _..obs.len: nxt.push(NO)
+ kb = str.buf_with_cap(96)
+ for i..obs.len:
+  o = obs[i]; if !(o.status in ST_DISPROVED, ST_UNKNOWN): continue
+  det = if o.status == ST_DISPROVED && !_is_boiler(o.detail): o.detail else: ""
+  kb.clear(); kb.push_u64(o.file); kb.push_byte(1)
+  kb.push_byte(if o.status == ST_DISPROVED: '!' else: '?'); kb.push_byte(('0' as uint + o.kind) as byte); kb.push_byte(1); kb.push(o.fn_name)
+  if det.len > 0 { kb.push_byte(1); kb.push(det) }
+  if gi = gmap.get(kb.as_str()) { g = grps[gi]; nxt[g.tail] = i; g.tail = i; grps[gi] = g }
+  else { gi = grps.len; gmap.set(gsp.dup(kb.as_str()), gi); grps.push(_BG{=det st=o.status kind=o.kind fn_name=o.fn_name head=i tail=i}) }
+ lns = vec.new<uint>()
+ for g in grps:
+  lns.clear(); cur = g.head; while cur != NO { lns.push(obs[cur].line); cur = nxt[cur] }
+  lns.sort_by(|a, b| if *a < *b: -1 elif *a > *b: 1 else: 0)
+  sb.push_byte(if g.st == ST_DISPROVED: '!' else: '?'); sb.push(f" {g.fn_name} {kind_name(g.kind)}@")
+  path = _ob_path(ctx,obs[g.head].file)
+  if path.len>0 { sb.push(path); sb.push_byte(':') }
+  for k..lns.len { if k > 0 && lns[k] == lns[k - 1]: continue; if k > 0: sb.push_byte(','); sb.push_u64(lns[k]) }
+  if g.det.len > 0: sb.push(f" {g.det}")
+  sb.push_byte('\n')
+_render(obs *Vec<Ob>, st RepStats, ctx *Ctx, omitted ?_Omitted = none) str uses alloc:
+ sp = &ctx.sp
+ brief_count = if omitted != none: obs.len else: st.disproved + st.unknown
+ sb = str.buf_with_cap(if st.brief: 128 + brief_count * 16 else: 192 + obs.len * 64)
+ short = if st.cert.len > 12: st.cert[..12] else: st.cert
+ if st.json:
+  sb.push(f"{{\"proved\":{st.proved},\"disproved\":{st.disproved},\"unknown\":{st.unknown},\"assumed\":{st.assumed},\"elidable\":{st.elidable},\"cert\":\"{st.cert}\"")
+  if d = omitted:
+   sb.push(f",\"omitted\":{{\"proved\":{d.proved},\"disproved\":{d.disproved}")
+   sb.push(f",\"unknown\":{d.unknown},\"assumed\":{d.assumed}}}")
+  cnt = 0
+  for o in *obs:
+   if st.brief && (o.status in ST_PROVED, ST_ASSUMED): continue
+   sb.push(if cnt == 0: ",\"obligations\":[{\"fn\":" else: ",{\"fn\":")
+   sigs.push_jstr(&sb,o.fn_name); sb.push(",\"file\":")
+   path = _ob_path(ctx,o.file)
+   if path.len>0: sigs.push_jstr(&sb,path) else: sb.push("null")
+   sb.push(f",\"line\":{o.line},\"kind\":\"{kind_name(o.kind)}\",\"status\":\"{status_name(o.status)}\"")
+   if !_is_boiler(o.detail) { sb.push(",\"detail\":"); sigs.push_jstr(&sb,o.detail) }
+   sb.push_byte('}'); cnt++
+  if cnt > 0 { sb.push_byte(']') }
+  sb.push("}\n"); return sp.take(&sb)
+ if st.brief: _fmt_brief(obs,ctx,&sb)
+ else:
+  for o in *obs:
+   path = _ob_path(ctx,o.file)
+   sb.push(f"[{status_name(o.status)}] ")
+   if path.len>0: sb.push(f"{path}:{o.line} {o.fn_name}") else: sb.push(f"{o.fn_name}:{o.line}")
+   sb.push(f" {kind_name(o.kind)}")
+   if !_is_boiler(o.detail): sb.push(f": {o.detail}")
+   sb.push_byte('\n')
+ if d = omitted:
+  sb.push(f"root report omitted {d.proved} proved, {d.disproved} disproved, ")
+  sb.push(f"{d.unknown} unknown, {d.assumed} assumed obligations\n")
+ if st.brief { sb.push(f"ok={st.proved} fail={st.disproved} unk={st.unknown} asm={st.assumed} elidable={st.elidable} cert={short}\n") }
+ else { sb.push(f"verify: {st.proved} proved, {st.disproved} disproved, {st.unknown} unknown, {st.assumed} assumed ({st.elidable} elidable) cert={short}\n") }
+ sp.take(&sb)
+
+format(obs *Vec<Ob>, st RepStats, ctx *Ctx, files ?const *Vec<bool>) str uses alloc:
+ selected_files = files else return _render(obs,st,ctx)
+ use shown = vec.new<Ob>()
+ omitted = _Omitted{}
+ for o in *obs:
+  if st.brief && o.status in ST_PROVED, ST_ASSUMED: continue
+  // Keep obligations whose origin is unavailable.
+  if o.file >= selected_files.len || (*selected_files)[o.file]: shown.push(o)
+  elif o.status == ST_PROVED: omitted.proved++
+  elif o.status == ST_DISPROVED: omitted.disproved++
+  elif o.status == ST_UNKNOWN: omitted.unknown++
+  elif o.status == ST_ASSUMED: omitted.assumed++
+ _render(&shown,st,ctx,omitted)

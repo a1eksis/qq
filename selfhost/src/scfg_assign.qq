@@ -3,6 +3,16 @@ import scfg_sum_util; import safety_util; import ast.*; import tys.*; import scf
 
 pkg same_site(a,b ScfgSpan) bool: a.file==b.file && a.line==b.line && a.col==b.col
 
+// Rebinding a slice parameter leaves the caller's backing intact.
+// Keep invalidating loans when the descriptor's address was taken.
+_slice_rebind(sm *Sema, cfg const *Scfg, st *ScfgState, dst,target uint) bool:
+ if dst>=cfg.places.len: return false
+ p=cfg.places[dst]
+ if p.root_kind!=SC_ROOT_PARAM || p.projection_n!=0 || p.root==0 || st.is_addressed(target): return false
+ if p.root>param_count(sm,cfg.fn_id): return false
+ ty=sm.fparams[sm.fns[cfg.fn_id].par_s+p.root-1].ty
+ ty<sm.tys.len && sm.tys[ty].kind==K_SLICE
+
 // Clearing a receiver pointer preserves a direct copy of its value.
 // Keep the dependency so later writes and cleanup can still invalidate it.
 _saved_pointer(sm *Sema, cfg const *Scfg, st const *ScfgState, op ScfgOp, target uint) uint:
@@ -37,8 +47,48 @@ _saved_pointer(sm *Sema, cfg const *Scfg, st const *ScfgState, op ScfgOp, target
   return found
  NO
 
+// Indexed stores change entries. A direct copy of the table pointer stays live.
+_indexed_field(sm *Sema, cfg const *Scfg, st const *ScfgState, op ScfgOp, target uint) uint:
+ if key_root_only(target)!=((SC_ROOT_PARAM as uint)<<56) || (target & (1<<52))!=0 || op.dst>=cfg.places.len: return NO
+ p=cfg.places[op.dst]; start=p.projection_s
+ if p.projection_n!=3 || start+3>cfg.projections.len: return NO
+ field=cfg.projections[start]
+ if field.kind!=SC_PROJ_FIELD || cfg.projections[start+1].kind!=SC_PROJ_INDEX || cfg.projections[start+2].kind!=SC_PROJ_FIELD: return NO
+ if field.origin_expr>=sm.einfo.len: return NO
+ ty=sm.einfo[field.origin_expr].ty
+ if ty>=sm.tys.len || sm.tys[ty].kind!=K_PTR: return NO
+ saved=NO
+ for j..st.deps.len:
+  d=st.deps[j]; k=d.place
+  if key_root_kind(k)!=SC_ROOT_LOCAL || key_root_only(k)!=k || d.target!=target || d.kind>1: continue
+  if (d.flags & 2)!=0 || d.gen!=0 || !dep_physical(d) || d.storage_place!=0 || st.is_addressed(k): continue
+  unique=true
+  for n..st.deps.len { if n!=j && st.deps[n].place==k { unique=false; break } }
+  if !unique: continue
+  idx=NO
+  for i..cfg.ops.len:
+   o=cfg.ops[i]
+   if o.kind==SC_SWAP && (root_key(cfg,o.src)==k || root_key(cfg,o.place)==k): return NO
+   if root_key(cfg,o.dst)!=k || cfg.places[o.dst].projection_n!=0: continue
+   if idx!=NO: return NO
+   idx=i
+  if idx==NO || idx==0: continue
+  bind=cfg.ops[idx]
+  if bind.kind!=SC_ASSIGN || bind.subkind!=AO_SET: continue
+  src=bind.src; read=cfg.ops[idx-1]; eid=read.origin_expr
+  if read.kind==SC_ASSIGN && read.subkind==0 && read.dst==src && idx>=2 && eid<sm.ctx.exprs.len && sm.ctx.exprs[eid].kind==EK_CAST:
+   if eid<sm.einfo.len && sm.einfo[eid].ty<sm.tys.len && sm.tys[sm.einfo[eid].ty].kind==K_PTR:
+    src=read.src; read=cfg.ops[idx-2]
+  if read.kind!=SC_COPY || read.dst!=src || read.span!=d.origin || place_key(cfg,read.place)!=target: continue
+  if cfg.places[read.place].projection_n!=1 || read.origin_expr>=sm.einfo.len || sm.einfo[read.origin_expr].ty!=ty: continue
+  if saved!=NO: return NO
+  saved=k
+ saved
+
 pkg invalidate_store(sm *Sema, cfg const *Scfg, st *ScfgState, op ScfgOp, target uint) uses alloc:
+ if _slice_rebind(sm,cfg,st,op.dst,target): return
  saved=_saved_pointer(sm,cfg,st,op,target)
+ if saved==NO: saved=_indexed_field(sm,cfg,st,op,target)
  st.invalidate_deps_on_except(target,saved,op.span,false)
 
 // Keep address identity separate from loans carried by the stored value.

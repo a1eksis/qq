@@ -79,6 +79,15 @@ pub(super) fn anchor_external(c: &Checked, st: &mut State, dst: u64, src: u64, o
     let _ = add_dep(st, Dep { place: dst, target: src, origin: op.span, kind, address: kind == 1, ..Dep::default() });
 }
 
+// A slice parameter anchors the caller's backing. Rebinding its local
+// descriptor can invalidate a loan of the slot only if its address was taken.
+pub(super) fn slice_rebind(c: &Checked, cfg: &Scfg, st: &State, dst: u32, target: u64) -> bool {
+    let Some(p) = cfg.places.get(dst as usize) else { return false };
+    if p.root_kind != SC_ROOT_PARAM || p.projection_len != 0 || p.root == 0 || st.is_addressed(target) { return false; }
+    cfg.function(c).and_then(|f| f.params.get(p.root as usize - 1))
+        .is_some_and(|param| matches!(c.types.get(param.1), Ty::Slice { .. }))
+}
+
 // A trusted cast of an unchanged incoming address borrows the caller's storage.
 // Keep the ordinary fallback for computed, rebound or address-taken values.
 fn slice_anchor(c: &Checked, cfg: &Scfg, st: &State, expr: Option<&Expr>, fallback: u64) -> u64 {

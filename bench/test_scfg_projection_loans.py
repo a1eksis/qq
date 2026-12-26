@@ -11,6 +11,11 @@ from safety_cfg_parity import ROOT, compare, run
 
 
 def cases():
+    # Swapping descriptors keeps the backing loans. Taking a slot address still borrows it.
+    slices = "f(a,b []uint,n uint) uint:\n"
+    yield "slice_swap", False, slices + " for i..n { t=a; a=b; b=t }\n a.len+b.len\n"
+    yield "slice_slot", True, slices + " p=&a\n if n>0: a=b\n (*p).len\n"
+    yield "slice_backing", True, slices + " x uint[3]\n a=x[..]\n t=a; a=b; b=t\n x[0]=9\n b.len\n"
     for side in "ab":
         # A copied scalar pointer survives a pointee write. An explicit loan does not.
         for name, source in (("copy", "a"), ("borrow", "&*a")):
@@ -186,6 +191,23 @@ run(o,m *P,c bool):
  h=&(*p).a
  {root}.{field}=7
  _=*h
+""", expected
+
+    # Entry writes preserve the table pointer. Loans of the entry and later table replacements still matter.
+    for name, init, after, read, expected in (
+        ("cast", "e=ents as *uint", "", "e[(i<<2)+3]=7", []),
+        ("typed", "e=ents", "", "e[i].hash=7", []),
+        ("entry", "e=ents as *uint; loan=&ents[i]", "", "_=e[0]; _=loan.key", [("E130", (6, 12), (4, 24), (5, 2))]),
+        ("payload", "e=ents[i].key", "", "_=e.len", [("E130", (6, 4), (4, 4), (5, 2))]),
+        ("join", "e=ents; if b: e=&ents[i]", "", "_=e.key", [("E130", (6, 4), (4, 18), (5, 2))]),
+        ("replace", "e=ents as *uint", "; ents=other", "_=e[0]", [("E130", (6, 4), (4, 4), (5, 17))]),
+    ):
+        yield "indexed_" + name, f"""struct Slot: key str, value,hash uint
+struct Table: ents *Slot
+Table.fill(i uint,k str,other *Slot,b bool) uses mem:
+ {init}
+ ents[i].key=k{after}
+ {read}
 """, expected
 
 

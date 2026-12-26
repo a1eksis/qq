@@ -19,8 +19,51 @@ pub(super) fn pure_value(c: &Checked, cfg: &Scfg, facts: &Facts, op: ScfgOp) -> 
 }
 
 pub(super) fn invalidate_store(c: &Checked, cfg: &Scfg, st: &mut State, op: ScfgOp, target: u64) {
-    let except = saved_pointer(c, cfg, st, op, target).unwrap_or(u64::MAX);
+    if projection::slice_rebind(c, cfg, st, op.dst, target) { return; }
+    let except = saved_pointer(c, cfg, st, op, target)
+        .or_else(|| indexed_field(c, cfg, st, op, target)).unwrap_or(u64::MAX);
     st.inval_except(target, except, op.span, false);
+}
+
+// An indexed field store leaves the table pointer intact.
+// Only spare a local defined by a direct load, possibly cast to another pointer.
+fn indexed_field(c: &Checked, cfg: &Scfg, st: &State, op: ScfgOp, target: u64) -> Option<u64> {
+    if root_only(target) != (SC_ROOT_PARAM as u64) << 56 || target & (1 << 52) != 0 { return None; }
+    let p = cfg.places.get(op.dst as usize)?;
+    if p.projection_len != 3 { return None; }
+    let start = p.projection_start as usize;
+    let [field, index, tail] = cfg.projections.get(start..start + 3)? else { return None };
+    if (field.kind, index.kind, tail.kind) != (SC_PROJ_FIELD, SC_PROJ_INDEX, SC_PROJ_FIELD) { return None; }
+    let ty = expr_ty(c, field.origin_expr)?;
+    if !matches!(c.types.get(ty), Ty::Ptr { .. }) { return None; }
+    let mut saved = None;
+    for d in &st.deps {
+        let key = d.place;
+        if root_kind(key) != SC_ROOT_LOCAL || root_only(key) != key || d.target != target || d.kind > 1
+            || d.conditional || d.generation != 0 || !d.physical() || d.storage.is_some() || st.is_addressed(key)
+            || st.deps.iter().any(|other| other.place == key && other != d) { continue; }
+        let mut def = None;
+        for (i, o) in cfg.ops.iter().enumerate() {
+            if o.kind == SC_SWAP && (root_key(cfg, o.src) == key || root_key(cfg, o.place) == key) { return None; }
+            if root_key(cfg, o.dst) != key || cfg.places[o.dst as usize].projection_len != 0 { continue; }
+            if def.replace(i).is_some() { return None; }
+        }
+        let Some(i) = def else { continue };
+        let set = cfg.ops[i];
+        if set.kind != SC_ASSIGN || set.subkind != 1 || i == 0 { continue; }
+        let mut src = set.src;
+        let mut load = cfg.ops[i - 1];
+        if load.kind == SC_ASSIGN && load.subkind == 0 && load.dst == src && i >= 2
+            && matches!(c.program.arena.exprs.get(load.origin_expr as usize), Some((Expr::Cast { .. }, _)))
+            && expr_ty(c, load.origin_expr).is_some_and(|t| matches!(c.types.get(t), Ty::Ptr { .. })) {
+            src = load.src;
+            load = cfg.ops[i - 2];
+        }
+        if load.kind != SC_COPY || load.dst != src || load.span != d.origin || place_key(cfg, load.place) != target
+            || cfg.places[load.place as usize].projection_len != 1 || expr_ty(c, load.origin_expr) != Some(ty) { continue; }
+        if saved.replace(key).is_some() { return None; }
+    }
+    saved
 }
 
 // Clearing a receiver pointer leaves the value just copied out of that slot

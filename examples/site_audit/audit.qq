@@ -143,6 +143,7 @@ parse_sitemap(xml_src str) vec.Vec<SitemapEntry>!bad_sitemap uses alloc:
  entries = vec.new<SitemapEntry>()
  loc_buf = str.buf_new()
  prio_buf = str.buf_new()
+ path_buf = str.buf_new()
  saw_urlset = false; in_urlset = false; in_url = false; in_loc = false; in_prio = false
  while true:
   tok = sc.next() !bad_xml: fail bad_sitemap
@@ -167,7 +168,7 @@ parse_sitemap(xml_src str) vec.Vec<SitemapEntry>!bad_sitemap uses alloc:
     raw_loc = str.trim(loc_buf)
     if raw_loc.len == 0: fail bad_sitemap
     parsed = url.parse(raw_loc) !badurl: fail bad_sitemap
-    entries.push(SitemapEntry{loc=str.buf_from(raw_loc) path=str.buf_from(_norm_path(parsed.path)) priority_x10=_parse_priority_x10(prio_buf)})
+    entries.push(SitemapEntry{loc=str.buf_from(raw_loc) path=str.buf_from(_link_target(parsed.path, &path_buf)) priority_x10=_parse_priority_x10(prio_buf)})
    elif tok.name == "urlset": in_urlset = false
  if !saw_urlset: fail bad_sitemap
  entries
@@ -469,12 +470,12 @@ test "HTML auditing, sitemap cross-checking, and metric percentiles":
 
 test "resolve links from the page path and check the policy host offline":
  policy = "site:\n  domain: t.example\n"
- sitemap = "<urlset><url><loc>https://t.example/docs/guide</loc></url></urlset>"
+ sitemap = "<urlset><url><loc>https://t.example/retired/%2e%2E/docs/guide</loc></url></urlset>"
  markup = "<title>Guide</title><a href='../docs/guide#top'>Top</a><a href='%2e%2E/a%2Fb'>Path</a><a href='/a%2Fb'>Same</a><a href='https://other.example/out'>Away</a><a href='?view=2'>Tab</a><a href='intro?q=1'>Sibling</a><a href='//T.EXAMPLE/gone'>Old</a><a href='https://t.example/lost'>Missing</a>"
  pages = [page_input("/docs/guide", markup, 10), page_input("/a%2Fb", "<title>Path</title>", 10)]
  empty_dns str[0] = []
  s = run_audit(policy, sitemap, pages[..], empty_dns[..])?
- assert(s.pages[0].broken_links == 3 && s.error_count == 3)
+ assert(s.pages[0].in_sitemap && s.pages[0].broken_links == 3 && s.error_count == 3)
  for i, target in ["/docs/intro", "/gone", "/lost"]:
   assert(str.ends_with(s.findings[i].detail, target))
 

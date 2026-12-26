@@ -1,0 +1,69 @@
+/// RV64IM leaf functions. The allocator gets a4 through a7 and t3 through
+/// t6. Keep t0 through t2 free for spilled operands and address arithmetic.
+import ast; import rv_common.*; import mir_ir.*; import mir_native; import std/str
+
+struct Emit: a Asm, frame uint
+Emit.close() uses alloc { a.words.close(); a.fixups.close() }
+Emit.reg(i uint) uint: if i<4: A4+i else: T3+i-4
+Emit.tmp(i uint) uint: T0+i
+Emit.reload(r,off uint) uses alloc: a.ld(r,SP,off as int)
+Emit.spill(r,off uint) uses alloc: a.sd(r,SP,off as int)
+Emit.copy(dst,src uint) uses alloc: a.mv(dst,src)
+Emit.pos() uint: a.pos()
+Emit.literal(dst,n uint) uses alloc: a.li(dst,n)
+
+// The long form of b_fwd inverts the short condition and reserves a JAL.
+// Every displacement is in bytes relative to the jump itself.
+Emit.jump() uint uses alloc: a.j_fwd()
+Emit.if_zero(r uint) uint uses alloc: a.b_fwd(BR_EQ,r,ZERO)
+Emit.patch(off,target uint) bool:
+ d=(target as int)-(off as int)
+ if d< -262144 || d>=262144: return false
+ a.words[off]=enc_j(ZERO,d*4) as word
+ true
+
+Emit.binary_op(op,dst,x,y uint) uint uses alloc:
+ match op:
+  ast.BO_EQ { a.xor_(dst,x,y); a.seqz(dst,dst) }
+  ast.BO_NE { a.xor_(dst,x,y); a.snez(dst,dst) }
+  ast.BO_LT: a.sltu(dst,x,y)
+  ast.BO_GT: a.sltu(dst,y,x)
+  ast.BO_LE { a.sltu(dst,y,x); a.xori(dst,dst,1) }
+  ast.BO_GE { a.sltu(dst,x,y); a.xori(dst,dst,1) }
+  ast.BO_ADD: a.add(dst,x,y)
+  ast.BO_SUB: a.sub(dst,x,y)
+  ast.BO_MUL: a.mul(dst,x,y)
+  ast.BO_DIV: a.divu(dst,x,y)
+  ast.BO_REM: a.remu(dst,x,y)
+  ast.BO_AND: a.and_(dst,x,y)
+  ast.BO_OR: a.or_(dst,x,y)
+  ast.BO_XOR: a.xor_(dst,x,y)
+  ast.BO_SHL: a.sll(dst,x,y)
+  ast.BO_SHR: a.srl(dst,x,y)
+  _: return ABSENT
+ dst
+
+Emit.view(x uint) uses alloc { a.slli(T0,x,4); a.add(T0,A2,T0) }
+Emit.length(dst uint) uses alloc: a.ld(dst,T0,8)
+Emit.outside(y uint) uint uses alloc { length(T2); a.b_fwd(BR_GEU,y,T2) }
+Emit.index_byte(dst,y uint) uses alloc { a.ld(T0,T0,0); a.add(T0,T0,y); a.lbu(dst,T0,0) }
+
+Emit.start(regs,slots,count uint) bool uses alloc:
+ // Include the parallel-copy temporary and the aligned positive restore.
+ if regs>8 || slots>253 || count>256: return false
+ frame=((slots+2)&~1)*8
+ a.addi(SP,SP,-(frame as int))
+ true
+Emit.argument(i,ty uint) uint uses alloc:
+ a.ld(T0,A1,(i*8) as int)
+ if ty==BIT { a.sltiu(T1,T0,2); return if_zero(T1) }
+ if ty==TEXT: return a.b_fwd(BR_GEU,T0,A3)
+ ABSENT
+Emit.begin_body() {}
+Emit.output(x uint) uses alloc: a.sd(x,A0,0)
+Emit.status(code uint) uses alloc: a.li(A0,code)
+Emit.finish(regs uint) bool uses alloc { a.addi(SP,SP,frame as int); a.ret(); !a.overflow }
+Emit.assembly(out *str.Buf) uses alloc: mir_native.words(out,a.words[..])
+
+_new() Emit uses alloc: Emit{a=asm_new(true,128)}
+main() int uses io alloc mem: mir_native.driver<Emit>(8,_new)

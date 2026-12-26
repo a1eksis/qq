@@ -1,0 +1,74 @@
+/// AAPCS64 leaf functions. Use x4 through x15 for allocated values.
+/// x16 and x17 hold spill operands. After argument checks x1 is scratch.
+import ast; import a64_asm.*; import mir_ir.*; import mir_native; import std/str
+
+ARGS=1; VIEWS=2; COUNT=3; TMP=16
+struct Emit: a Asm, frame uint
+Emit.close() uses alloc: a.close()
+Emit.reg(i uint) uint: i+4
+Emit.tmp(i uint) uint: i+TMP
+Emit.reload(r,off uint) uses alloc: a.ldr_uoff(r,SP,8,off)
+Emit.spill(r,off uint) uses alloc: a.str_uoff(r,SP,8,off)
+Emit.copy(dst,src uint) uses alloc: a.mov_reg(dst,src)
+Emit.pos() uint: a.pos()
+Emit.literal(dst,n uint) uses alloc: a.mov_imm64(dst,n)
+
+// Offsets are word indices. Keep the condition in the placeholder and
+// decline a displacement that cannot be encoded by the original branch.
+Emit.jump() uint uses alloc { at=a.pos(); a.b(0); at }
+Emit.if_zero(r uint) uint uses alloc { at=a.pos(); a.cbz(r,0); at }
+Emit.when(cc uint) uint uses alloc { at=a.pos(); a.b_cc(cc,0); at }
+Emit.patch(off,target uint) bool:
+ d=(target as int)-(off as int)
+ w=a.words[off]; u=w as uint
+ if w==encode_b(0):
+  if !fits26(d): return false
+  a.words[off]=encode_b(d)
+ elif d< -262144 || d>=262144: return false
+ elif w==encode_b_cond(u&15,0): a.words[off]=encode_b_cond(u&15,d)
+ elif w==encode_cbz(u&31,0): a.words[off]=encode_cbz(u&31,d)
+ else: return false
+ true
+
+Emit.binary_op(op,dst,x,y uint) uint uses alloc:
+ if ast.is_cmp(op):
+  codes=[CC_EQ,CC_NE,CC_LO,CC_LS,CC_HI,CC_HS]
+  a.cmp(x,y); a.cset(dst,codes[op-ast.BO_EQ])
+ else:
+  match op:
+   ast.BO_ADD: a.add(dst,x,y)
+   ast.BO_SUB: a.sub(dst,x,y)
+   ast.BO_MUL: a.mul(dst,x,y)
+   ast.BO_DIV: a.udiv(dst,x,y)
+   ast.BO_REM { a.udiv(ARGS,x,y); a.msub(dst,ARGS,y,x) }
+   ast.BO_AND: a.and_(dst,x,y)
+   ast.BO_OR: a.orr(dst,x,y)
+   ast.BO_XOR: a.eor(dst,x,y)
+   ast.BO_SHL: a.lslv(dst,x,y)
+   ast.BO_SHR: a.lsrv(dst,x,y)
+   _: return ABSENT
+ dst
+
+Emit.view(x uint) uses alloc: a.add_lsl(TMP,VIEWS,x,4)
+Emit.length(dst uint) uses alloc: a.ldr_uoff(dst,TMP,8,8)
+Emit.outside(y uint) uint uses alloc { length(ARGS); a.cmp(y,ARGS); when(CC_HS) }
+Emit.index_byte(dst,y uint) uses alloc { a.ldr_uoff(TMP,TMP,8,0); a.ldr_reg(dst,TMP,y,1) }
+
+Emit.start(regs,slots,count uint) bool uses alloc:
+ if regs>12 || slots>=480 || count>4096: return false
+ frame=((slots+2)&~1)*8
+ a.sub_imm(SP,SP,frame)
+ true
+Emit.argument(i,ty uint) uint uses alloc:
+ a.ldr_uoff(TMP,ARGS,8,i*8)
+ if ty==BIT { a.cmp_imm(TMP,1); return when(CC_HI) }
+ if ty==TEXT { a.cmp(TMP,COUNT); return when(CC_HS) }
+ ABSENT
+Emit.begin_body() {}
+Emit.output(x uint) uses alloc: a.str_uoff(x,X0,8,0)
+Emit.status(code uint) uses alloc: a.movz(X0,code,0)
+Emit.finish(regs uint) bool uses alloc { a.add_imm(SP,SP,frame); a.ret(); !a.overflow }
+Emit.assembly(out *str.Buf) uses alloc: mir_native.words(out,a.words[..])
+
+_new() Emit uses alloc: Emit{a=asm_with_cap(128)}
+main() int uses io alloc mem: mir_native.driver<Emit>(12,_new)

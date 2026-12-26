@@ -1,11 +1,57 @@
 #!/usr/bin/env python3
-"""Link verified scalar MIR plans as System V functions with the C11 comparison harness."""
+"""Link direct scalar MIR plans with the C11 comparison harness."""
 import argparse
 from pathlib import Path
+import shutil
 import tempfile
 
 from direct_host import direct_runner
 from test_shared_mir import ROOT, SOURCE, harness, run, vectors
+
+# The cross-target harness needs only a Linux exit call. No target libc or
+# sysroot is needed. The ABI passes the return status to exit in x0 or a0.
+TARGETS = (
+    ("x64", "x86_64", 9, 479, "", ()),
+    ("a64", "aarch64", 12, 479, "bl main\nmov x8,#93\nsvc #0", ()),
+    ("rv64", "riscv64", 8, 253, "call main\nli a7,93\necall", ("-march=rv64im", "-mabi=lp64")),
+)
+
+
+def check_frame(driver, src, slots):
+    # Force every parameter to spill. When the second frame exceeds the
+    # target limit, the driver must also withhold the first function.
+    for n in (slots, slots + 1):
+        args = ",".join(f"p{i}" for i in range(n))
+        src.write_text(f"head(v uint) uint: v\npressure({args} uint) uint: p{n-1}\n")
+        code = run(driver, src, 0, status=int(n > slots))
+        if (n == slots and code.count(".globl f") != 2) or (n > slots and code):
+            raise ValueError(f"{driver.name} emitted an incomplete module at {n} slots")
+
+
+def check(compiler, tmp, src, c, count, functions, name, arch, limit, slots, entry, flags):
+    runner = direct_runner(arch + "-linux", ROOT)
+    driver, asm, exe = (tmp / (name + suffix) for suffix in ("-driver", ".s", "-test"))
+    run(compiler, "build", "--release", "--verify-output", "-t", "x86_64-linux",
+        "-o", driver, f"selfhost/mir/mir_{name}.qq")
+    check_frame(driver, tmp / "pressure.qq", slots)
+    if run(driver, src, limit + 1, status=2):
+        raise ValueError("invalid register file emitted output")
+    if entry:
+        flags = (*flags, f"--target={arch}-linux-gnu", "-ffreestanding", "-nostdlib", "-static", "-fuse-ld=lld")
+        entry = f".text\n.globl _start\n_start:\n{entry}\n"
+    execute = runner is not None and (not entry or shutil.which("ld.lld"))
+    for regs in range(limit + 1):
+        code = run(driver, src, regs)
+        if code.count(".globl f") != functions:
+            raise ValueError(f"{arch} incomplete module")
+        if execute:
+            asm.write_text(entry + code)
+            run("clang", "-O2", "-std=c11", *flags, c, asm, "-o", exe)
+            run(*runner, exe)
+    if execute:
+        print(f"{arch} passed {count * (limit + 1)} comparisons at 0 through {limit} registers")
+    else:
+        print(f"{arch} emission only, execution needs a target runner and ld.lld")
 
 
 def main():
@@ -13,26 +59,20 @@ def main():
     parser.add_argument("--qq", type=Path, default=ROOT / "bin/qq")
     args = parser.parse_args()
     if direct_runner("x86_64-linux", ROOT) != ():
-        print("System V ABI test requires a native x86_64 Linux host")
+        print("Direct MIR drivers require a native x86_64 Linux host")
         return
     with tempfile.TemporaryDirectory(prefix="qq_mir_abi_") as td:
         tmp = Path(td)
-        driver, src, asm, c, exe = (tmp / file for file in ("driver", "scalar.qq", "out.s", "test.c", "out"))
-        run(args.qq.resolve(), "build", "--release", "--verify-output", "-t", "x86_64-linux",
-            "-o", driver, "selfhost/mir/mir_x64.qq")
+        src, c = tmp / "scalar.qq", tmp / "test.c"
         body, count = harness()
         src.write_text(SOURCE)
         decls = ["#include <stdint.h>", "typedef struct {const unsigned char *data; uint64_t len;} View;"]
-        for fid in sorted({fid for fid, _, _ in vectors()}):
+        functions = sorted({fid for fid, _, _ in vectors()})
+        for fid in functions:
             decls.append(f"extern int f{fid}(uint64_t*,const uint64_t*,const View*,uint64_t);")
         c.write_text("\n".join(decls) + body)
-        for regs in range(10):
-            asm.write_text(run(driver, src, regs))
-            run("clang", "-O2", "-std=c11", c, asm, "-o", exe)
-            run(exe)
-            print(f"{regs} registers passed {count} x86-64 comparisons")
-        if run(driver, src, 10, status=2):
-            raise ValueError("invalid register file emitted output")
+        for target in TARGETS:
+            check(args.qq.resolve(), tmp, src, c, count, len(functions), *target)
 
 
 if __name__ == "__main__":

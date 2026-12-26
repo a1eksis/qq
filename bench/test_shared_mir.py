@@ -51,6 +51,7 @@ change(s,t str) uint:
   s=t
  a
 divide(s str,i,d uint) uint: (i/d)+(s[i] as uint)
+choose(b bool,v uint) uint: if b: v else: ~v
 """
 
 
@@ -98,6 +99,11 @@ def vectors():
     yield 8, (0, 0), sum(DATA)
     yield 8, (0, 1), None
     yield 8, (1, 0), 0
+    yield 8, (2, 0), None
+    yield 10, (1, MASK), MASK
+    yield 10, (0, 1), MASK - 1
+    yield 10, (2, 7), None
+    yield 10, (MASK, 7), None
 
 
 def harness():
@@ -105,12 +111,17 @@ def harness():
     for fid, args, result in vectors():
         fields = ",".join(f"UINT64_C({arg})" for arg in args)
         status = 0
-        if result is None:
+        if result is None and (fid == 10 or (fid == 8 and args[0] >= 2)):
+            status = 3
+        elif result is None:
             # f3 indexes before dividing, f9 divides before indexing.
             status = 1 if fid == 8 or (fid == 3 and args[1] >= len(DATA)) or args[2] else 2
         rows.append(f"{{f{fid},{{{fields}}},{status},UINT64_C({(result or 0) & MASK})}}")
     body = """
+#include <stddef.h>
+#if __STDC_HOSTED__
 #include <stdio.h>
+#endif
 typedef int (*Fn)(uint64_t*,const uint64_t*,const View*,uint64_t);
 static const struct {Fn f; uint64_t args[4]; int status; uint64_t result;} cases[] = {
 """ + ",\n".join(rows) + """
@@ -119,10 +130,12 @@ int main(void) {
  const unsigned char bytes[]={""" + ",".join(map(str, DATA)) + """};
  const View views[]={{bytes,sizeof bytes},{NULL,0}};
  for(size_t i=0;i<sizeof cases/sizeof cases[0];i++) {
-  uint64_t got=0;
+  uint64_t got=UINT64_C(92837);
   int status=cases[i].f(&got,cases[i].args,views,2);
-  if(status!=cases[i].status || (!status && got!=cases[i].result)) {
+  if(status!=cases[i].status || got!=(status ? UINT64_C(92837) : cases[i].result)) {
+#if __STDC_HOSTED__
    fprintf(stderr,"mismatch at case %zu\\n",i);
+#endif
    return 1;
   }
  }

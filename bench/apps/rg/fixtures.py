@@ -174,6 +174,9 @@ def controls(folder):
         "deep/regex-prefix": b"E" * (3 * 65536 - 7) + b"EXPORT_SYMBOL(_a1)\n",
         "deep/regex-suffix": b"x" * (3 * 65536 - 14) + b"EXPORT_SYMBOL(foo)\n",
         "deep/regex-reject": b"x" * (3 * 65536) + b"EXPORT_SYMBOL!(foo)\n",
+        "deep/pike-word-hit": b"x" * (3 * 65536 - 4) + b"\xffEXPORT_SYMBOL(" + b"f" * 65
+                             + b")\nignore\nEXPORT_SYMBOL(" + b"g" * 65 + b")\nnot_a_match\n",
+        "deep/pike-word-miss": b"x" * (3 * 65536 - 3) + b"EXPORT_SYMBOL(" + b"f" * 65 + b")\n",
         "main.c": b"spin_lock spin_lock\r\n\nEXPORT_SYMBOL_GPL(fun)\nstart_kernel(void)",
         "other.h": b"abc\r\nabc\n\n\n\xffspin_lock\nliteral.*\n",
         "utf8/\u03bb": "caf\u00e9 spin_lock\n".encode(),

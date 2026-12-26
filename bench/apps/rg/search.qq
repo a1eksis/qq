@@ -15,7 +15,7 @@ struct Search:
 
 // Each input ends at a line boundary. A required prefix lets us skip whole
 // stretches of lines, but the expression still sees the entire candidate line.
-Query.count(data str) uint uses alloc:
+Query.count(data str,wide *WideMatch) uint uses alloc:
  key=needle.as_str()
  pos=0
  hits=0
@@ -28,7 +28,7 @@ Query.count(data str) uint uses alloc:
     if prev=str.last_index_of_byte(data[start..pos],'\n'): start+=prev+1
    if fixed: pos+=key.len
   end=if n=str.index_of_byte(data[pos..],'\n'): pos+n else: data.len
-  if fixed||re.is_match(data[start..end]): hits++
+  if fixed||(if re.has_bm_match: re.is_match(data[start..end]) else: wide.match_line(&re,data[start..end])): hits++
   pos=end+1
  hits
 
@@ -89,12 +89,99 @@ StreamMatch.finish(r const *regex.Regex) bool:
  mode=if !r.has_anchor: 0 elif started: 128 else: 192
  (_mask_closure(r.eps.as_const_slice(),mode,last)&r.match_bit)!=0
 
+struct WideMatch:
+ states vec.Vec<uint>
+ head,live,epoch uint
+ before byte
+ started,found bool
+
+wide_match(n uint) WideMatch uses alloc: WideMatch{states=vec.zeros<uint>(n*3)}
+
+WideMatch.reset():
+ head=0;live=0;started=false;found=false
+ // Reclaim generations before the counter can wrap on a long record.
+ if epoch>=1<<63:
+  seen=states.len/3*2
+  marks=states.as_slice()[seen..]
+  for i..marks.len: marks[i]=0
+  epoch=0
+
+WideMatch.match_line(r const *regex.Regex,s str) bool:
+ reset()
+ feed(r,s)
+ finish(r)
+
+// Each instruction enters the current list at most once at this boundary.
+_pike_push(a []uint,base,seen,used,pc,epoch uint) uint:
+ if a[seen+pc]==epoch: return used
+ a[seen+pc]=epoch;a[base+used]=pc
+ used+1
+
+WideMatch._step(r const *regex.Regex,c byte,ended bool):
+ ops=r.ops.as_const_slice();n=ops.len
+ a=states.as_slice();seen=n*2
+ epoch++;used=live
+ for j..live: a[seen+a[head+j]]=epoch
+ first=ops[0]
+ if !started||first.kind!=re.OP_BOL||first.a!=0&&before=='\n':
+  used=_pike_push(a,head,seen,used,0,epoch)
+ next=n-head;saved=0;i=0
+ at_bol=!started||before=='\n'
+ at_eol=ended||c=='\n'
+ at_word=(started&&re.is_word(before))!=(!ended&&re.is_word(c))
+ ch=c as uint
+ while i<used:
+  pc=a[head+i];o=ops[pc];i++
+  k=o.kind
+  if k==re.OP_MATCH {found=true;return}
+  if k==re.OP_JMP: used=_pike_push(a,head,seen,used,o.a,epoch)
+  elif k==re.OP_SPLIT:
+   used=_pike_push(a,head,seen,used,o.a,epoch)
+   used=_pike_push(a,head,seen,used,o.b,epoch)
+  elif k==re.OP_SAVE||k==re.OP_BOL&&(if o.a==0: !started else: at_bol)||k==re.OP_EOL&&(if o.a==0: ended else: at_eol)||k==re.OP_WB&&at_word||k==re.OP_NWB&&!at_word:
+   used=_pike_push(a,head,seen,used,pc+1,epoch)
+  elif !ended:
+   take=if k==re.OP_CHAR: (if o.b!=0: re.lower_ascii(ch) else: ch)==o.a
+   elif k==re.OP_ANY: o.a!=0||c!='\n'
+   elif k==re.OP_CLASS: re.cls_has(&r.classes,o.a,ch)
+   else: false
+   if take {a[next+saved]=pc+1;saved++}
+ head=next;live=saved;started=true;before=c
+
+WideMatch.feed(r const *regex.Regex,s str):
+ if found||s.len==0: return
+ prefix=r.pfx[..r.pfx_len] as str
+ first=r.ops[0]
+ i=0
+ while i<s.len:
+  if live==0&&started&&first.kind==re.OP_BOL:
+   if first.a==0: return
+   if before!='\n':
+    if off=str.index_of_byte(s[i..],'\n') {i+=off+1;before='\n'}
+    else {before=s[s.len-1];return}
+    if i==s.len: return
+  if live==0&&prefix.len>0&&s.len-i>=prefix.len:
+   start=i
+   if off=str.find(s[i..],prefix): i+=off else: i=s.len-prefix.len+1
+   if i>start {started=true;before=s[i-1]}
+   if i==s.len: return
+  _step(r,s[i],false)
+  if found: return
+  i++
+
+WideMatch.finish(r const *regex.Regex) bool:
+ if !found: _step(r,0,true)
+ found
+
 // Drain a long record while keeping the carry state local to this path.
 // An absent result means a later block marked the file as binary.
-Search._long_record(file *fs.File,block bytes,n uint) ?(uint,uint,bool)!io uses io alloc:
+Search._long_record(file *fs.File,block bytes,n uint,wide *WideMatch) ?(uint,uint,bool)!io uses io alloc:
  literal=query.fixed||query.re.pfx_exact
  stream=StreamMatch{}
- if !literal {stream.feed(&query.re,tail.as_str());tail.clear()}
+ if !literal:
+  if query.re.has_bm_match: stream.feed(&query.re,tail.as_str())
+  else {wide.reset();wide.feed(&query.re,tail.as_str())}
+  tail.clear()
  matched=false;first=n
  while true:
   if literal:
@@ -103,7 +190,8 @@ Search._long_record(file *fs.File,block bytes,n uint) ?(uint,uint,bool)!io uses 
     matched=str.find(tail.as_str(),query.needle.as_str())!=none
     if matched: tail.clear()
     elif tail.len>=query.needle.len: tail.drain_prefix(tail.len-query.needle.len+1)
-  else: stream.feed(&query.re,block[..first] as str)
+  elif query.re.has_bm_match: stream.feed(&query.re,block[..first] as str)
+  else: wide.feed(&query.re,block[..first] as str)
   if first<n: break
   n=file.read_into(block) !_: fail io
   if n==0: break
@@ -111,9 +199,9 @@ Search._long_record(file *fs.File,block bytes,n uint) ?(uint,uint,bool)!io uses 
   if str.index_of_byte(data,0)!=none: return none
   first=str.index_of_byte(data,'\n')??n
  next=if n!=0: first+1 else: 0
- (n,next,if literal: matched else: stream.finish(&query.re))
+ (n,next,if literal: matched elif query.re.has_bm_match: stream.finish(&query.re) else: wide.finish(&query.re))
 
-Search.scan(path str,block bytes)!io uses io alloc:
+Search.scan(path str,block bytes,wide *WideMatch)!io uses io alloc:
  file=fs.open(path) !_: fail io
  tail.clear()
  hits=0
@@ -126,22 +214,22 @@ Search.scan(path str,block bytes)!io uses io alloc:
   if tail.len!=0:
    first=str.index_of_byte(data,'\n')??n
    if first==n:
-    if tail.len<block.len||(!query.fixed&&!query.re.has_bm_match):
+    if tail.len<block.len:
      tail.push(data)
      continue
-    size,offset,matched=_long_record(&file,block,n)? else return
+    size,offset,matched=_long_record(&file,block,n,wide)? else return
     hits+=matched as uint;tail.clear()
     if size==0: break
     data=block[..size] as str;start=offset
    else:
     tail.push(data[..first+1])
-    hits+=query.count(tail.as_str())
+    hits+=query.count(tail.as_str(),wide)
     tail.clear();start=first+1
   if last=str.last_index_of_byte(data[start..],'\n'):
-   hits+=query.count(data[start..start+last+1])
+   hits+=query.count(data[start..start+last+1],wide)
    start+=last+1
   tail.push(data[start..])
- hits+=query.count(tail.as_str())
+ hits+=query.count(tail.as_str(),wide)
  if hits!=0:
   output.push(path)
   output.push_byte(0)
@@ -235,14 +323,14 @@ Worker.needs_work() bool uses sync:
  w=guard.as_mut()
  w.pending<w.stacks.len*2
 
-Worker.visit(task Job,block bytes)!io uses io alloc sync:
+Worker.visit(task Job,block bytes,wide *WideMatch)!io uses io alloc sync:
  match task:
-  .Directory(folder): directory(folder,block)?
+  .Directory(folder): directory(folder,block,wide)?
   .Files(paths):
    for path in str.split_by(paths.as_str(),0):
-    if path.len!=0: search.scan(path,block)?
+    if path.len!=0: search.scan(path,block,wide)?
 
-Worker.directory(folder Folder,block bytes)!io uses io alloc sync:
+Worker.directory(folder Folder,block bytes,pike *WideMatch)!io uses io alloc sync:
  entries=fs.list_dir(folder.name) !_: fail io
  path=str.buf_from(folder.name)
  path.push_byte('/')
@@ -281,15 +369,16 @@ Worker.directory(folder Folder,block bytes)!io uses io alloc sync:
       children.push(Job.Files(files.take()))
       publish(&children)
      continue
-   search.scan(path,block)?
+   search.scan(path,block,pike)?
   elif k==fs.PK_MISSING: fail io
  if files.len!=0: children.push(Job.Files(files.take()))
  publish(&children)
 
 run(job Worker) Report uses io alloc sync:
  block=vec.zeros<byte>(65536)
+ wide=if job.search.query.fixed||job.search.query.re.has_bm_match: WideMatch{} else: wide_match(job.search.query.re.ops.len)
  while job.next() as task:
-  job.visit(task,block.as_slice()) !io:
+  job.visit(task,block.as_slice(),&wide) !io:
    guard=job.work.lock()
    w=guard.as_mut()
    w.failed=true

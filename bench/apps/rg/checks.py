@@ -20,6 +20,7 @@ PATTERNS = {
     "optional": ("regex", "x?"),
     "absent": ("fixed", "not present"),
     "end_boundary": ("regex", "^a+c$"),
+    "pike_word": ("regex", r"\bEXPORT_SYMBOL\([a-z]{65,}\)\B$"),
 }
 INVALID = [
     [], ["1", "fixed"], ["1", "bad", "x"], ["1", "fixed", ""],

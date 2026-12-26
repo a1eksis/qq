@@ -187,6 +187,20 @@ def controls(root):
         with (folder / name).open("ab") as stream:
             stream.write(b"\r\n".join(rows))
     yield folder, reference(folder)
+    # Put the CR of an exact-limit record at the end of a read buffer.
+    # A zero-padded CSV number permits a valid record this long.
+    folder = root / "record-cap"
+    small(folder, POLICY, [], [])
+    csv_exact = b"3,eu,503,0,17,edge".rjust(8192, b"0")
+    json_exact = json_ok.ljust(8192)
+    for name, exact, over, tail in (
+        (INPUTS[1], csv_exact, b"0" + csv_exact, csv_ok),
+        (INPUTS[2], json_exact, json_exact + b" ", json_ok),
+    ):
+        with (folder / name).open("ab") as stream:
+            padding = b"x" * (65536 - stream.tell() - len(exact) - 2)
+            stream.write(padding + b"\n" + exact + b"\r\n" + over + b"\r\n" + tail)
+    yield folder, reference(folder)
     # Reject duplicate names after unescaping. Leave literal backslashes intact.
     folder = root / "escapes"
     small(folder, POLICY, [], [

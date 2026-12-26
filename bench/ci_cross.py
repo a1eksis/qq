@@ -311,7 +311,11 @@ def cmd_build(qq_path: Path, out_dir: Path) -> int:
 
         build_jobs: list[tuple[str, str, Path, list[str], Path, list[Path]]] = []
         for target, subdir, ext, collector in specs:
-            for name, src in programs:
+            target_programs = programs
+            if target == "x86_64-windows":
+                # The Linux differential job cannot exercise Windows separators.
+                target_programs = [*programs, ("fs_mkdir_all_paths", ROOT / "tests/qq/fs_mkdir_all_paths.qq")]
+            for name, src in target_programs:
                 out_bin = subdir / f"{name}{ext}"
                 cmd = [str(qq), "build", "-t", target, "--release", "--verify-output", str(src), "-o", str(out_bin)]
                 build_jobs.append((target, name, out_bin, cmd, src, collector))
@@ -434,6 +438,8 @@ def _verify_native_dir(bin_dir: Path, *, ext: str, label: str) -> int:
         raise AssertionError(f"{label}/trap_oob: expected bounds trap 5, got rc={trap.returncode} {combined!r}")
     print(f"  PASS  {label}/trap_oob: {combined}")
     check_stdout("backend_interactions", "backend-interactions:ok\n")
+    if ext == ".exe":
+        check_stdout("fs_mkdir_all_paths", "")
 
     print(f"OK: all {label} native execution checks passed!")
     return 0

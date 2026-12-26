@@ -99,16 +99,10 @@ _call_setup(vm *Vm, fid, self_v, arg_s, arg_n, self_prov, oas uint, is_tc bool, 
  (op, osa)
 
 _call_finish(vm *Vm, fid, self_v, sret, rs, ocb, op, osa uint, is_tail bool, f const *tys.FnInfo) uses alloc mem io sync net:
- sm = vm.sm; rline = if vm.flow == FL_NONE && !is_tail: f.line else: vm.cur_line
- // A contract can propagate an error or return none, just like the body.
- if vm.flow == FL_NONE || vm.flow == FL_RET:
-  vm.flow = FL_NONE
-  for i..f.ens_n:
-   vm.cur_line = sm.ctx.exprs[sm.ctx.ids[f.ens_s + i]].line
-   msp = vm.sp; v = eval_val(vm, sm.ctx.ids[f.ens_s + i], NO); vm.sp = msp
-   if vm.flow != FL_NONE: break
-   if v == 0 { interp_rt.trap(vm, TRAP_ENS); break }
+ rline = if vm.flow == FL_NONE && !is_tail: f.line else: vm.cur_line
+ if vm.flow == FL_NONE && f.ens_n != 0: interp_ops.eval_postconditions(vm, f)
  if vm.flow == FL_FAIL:
+  rline = vm.cur_line
   vm.tr_trap_fn = fid; vm.tr_trap_line = rline
   _exec_cleanups(vm, ocb, NO)
   if vm.trace != 0 && vm.flow == FL_FAIL: diff_trace.vm_fail(vm, fid, rline, vm.err_tag)
@@ -255,19 +249,25 @@ exec_block_val(vm *Vm, s, n, rslot, rty uint, bbase uint = NO, tail bool = false
  _exec_cleanups(vm, base, sk)
  if !_has_temp_clean(vm, base): vm.sp = bsp
 
+_finish_explicit_return(vm *Vm, f const *tys.FnInfo):
+ if vm.flow != FL_NONE: return
+ // The result is ready and the returning scopes are still live.
+ if f.ens_n != 0: interp_ops.eval_postconditions(vm, f)
+ if vm.flow == FL_NONE: vm.flow = FL_RET
+
 _exec_return(vm *Vm, eid uint):
  sm = vm.sm; f = &sm.fns[vm.cur_fn]; tk = vm.tail_osp != 0 && vm.clean.len == vm.tail_cb
  if eid != NO && f.ret != tys.T_VOID:
   rs = _ret_slot_addr(vm, f); vm.tail_ok = tk; eval_into(vm, eid, f.ret, rs); vm.tail_ok = false
   if vm.flow == FL_NONE: vm.ret_skip_lid = drop_plan.ret_skip_lid(vm.sm, vm.cur_fn, eid)
  elif eid != NO { vm.tail_ok = tk; _=eval_val(vm, eid, NO); vm.tail_ok = false }
- if vm.flow == FL_NONE: vm.flow = FL_RET
+ _finish_explicit_return(vm, f)
 
-exec_opt_none_ret(vm *Vm) uses alloc mem:
+exec_opt_none_ret(vm *Vm) uses alloc mem io sync net:
  sm = vm.sm; f = &sm.fns[vm.cur_fn]; vm.ret_skip_lid = NO
  if f.is_test { vm.flow = FL_FAIL; vm.err_tag = pool.fnv1a_32("none"); return }
  if f.ret != tys.T_VOID: mem_zero(vm, _ret_slot_addr(vm, f), vm.sm.ty_size(f.ret))
- vm.flow = FL_RET
+ _finish_explicit_return(vm, f)
 
 _exec_invs(vm *Vm, st const *Stmt):
  if vm.release: return

@@ -1,0 +1,59 @@
+_stamp(p *uint, d uint) bool:
+ *p=*p*10+d
+ true
+
+_exit_order(p *uint, early bool) void ens _stamp(p,1):
+ defer: _=_stamp(p,3)
+ if *p==0:
+  defer: _=_stamp(p,2)
+  if early: return
+
+test "postcondition precedes cleanup on explicit return":
+ order uint=0
+ _exit_order(&order,false)
+ assert(order==213)
+ order=0
+ _exit_order(&order,true)
+ assert(order==123)
+
+_fill(p *uint, result *?uint) bool:
+ if *result==none: *result=7
+ _stamp(p,1)
+
+_optional_order(p *uint, value ?uint) ?uint ens _fill(p,&ret):
+ defer: _=_stamp(p,3)
+ if *p==0:
+  defer: _=_stamp(p,2)
+  return value?
+ value
+
+test "optional early return checks its prepared result before cleanup":
+ order uint=0
+ assert((_optional_order(&order,none) ?? 0)==7)
+ assert(order==123)
+ order=0
+ assert((_optional_order(&order,8) ?? 0)==8)
+ assert(order==123)
+
+_reject(p *uint) bool!aborted:
+ _=_stamp(p,1)
+ fail aborted
+
+_failure_order(p *uint, mode uint) uint!aborted ens _reject(p)? ens _stamp(p,9):
+ defer: _=_stamp(p,3)
+ if *p==0:
+  defer: _=_stamp(p,2)
+  if mode==1: return 42
+  if mode==0: fail aborted
+ 42
+
+test "postcondition error runs the pending cleanups and stops later checks":
+ order uint=0
+ assert((_failure_order(&order,1) !aborted: 77)==77)
+ assert(order==123)
+ order=0
+ assert((_failure_order(&order,0) !aborted: 77)==77)
+ assert(order==23)
+ order=0
+ assert((_failure_order(&order,2) !aborted: 77)==77)
+ assert(order==213)

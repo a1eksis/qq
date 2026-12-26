@@ -80,12 +80,16 @@ _best<H>(s str,base,pos,lim,v,ml,key uint,head,prev const []u32,chain uint) (uin
   local=cand-base
   // cand precedes pos, so its prefix has a fourth byte available.
   if (ml==0||bytes.read_u32_le(s,local+ml-3)==end)&&(bytes.read_u32_le(s,local)&0xffffff)==key:
+   // Only the final zero to seven bytes need individual comparisons.
+   word_end=lim-((lim-3)&7)
    k=3
-   while lim-k>=8:
-    d=bytes.read_u64_le(s,local+k)^bytes.read_u64_le(s,pos+k)
-    if d!=0: { k+=ctz(d)>>3; break }
-    k+=8
-   while k<lim&&s[local+k]==s[pos+k]: k++
+   while k<lim:
+    if k<word_end:
+     d=bytes.read_u64_le(s,local+k)^bytes.read_u64_le(s,pos+k)
+     if d!=0: { k+=ctz(d)>>3; break }
+     k+=8
+    elif s[local+k]==s[pos+k]: k++
+    else: break
    if k>ml:
     ml=k; dist=absolute-cand
     if k==lim: break
@@ -362,6 +366,27 @@ test "full-window suffix lookup finds runs hidden by repeated prefixes":
   key=_hash_key(s,_WSIZE)
   ml,dist=_best<u32[_HSIZE]>(s,0,_WSIZE,6,head[_hash_slot<u32[_HSIZE]>(key)] as uint,0,key,head[..],prev[..],chain)
   assert(ml==6&&dist==_WSIZE)
+
+test "gzip match length covers each byte around word boundaries":
+ use heads = vec.zeros<u32>(_HSIZE)
+ use links = vec.zeros<u32>(_WSIZE)
+ use raw = str.buf_new()
+ head = heads.as_slice()
+ prev = links.as_slice()
+ for limit in [3, 4, 9, 10, 11, 12, 18, 19, 20, 57, 257, 258]:
+  for mismatch in 3..limit + 1:
+   raw.clear()
+   for i..limit: raw.push_byte((65 + 29 * i) as byte)
+   for i..limit:
+    b = (65 + 29 * i) as byte
+    raw.push_byte(if i == mismatch: b ^ 128 else: b)
+   s = raw.as_str()
+   key = _hash_key(s, limit)
+   ml, dist = _best<u32[_HSIZE]>(s, 0, limit, limit, 1, 0, key, head, prev, _CHAIN_FAST)
+   assert(ml == mismatch && dist == limit)
+   if mismatch > 3 && mismatch < limit:
+    ml, dist = _best<u32[_HSIZE]>(s, 0, limit, limit, 1, mismatch, key, head, prev, _CHAIN_FAST)
+    assert(ml == mismatch && dist == 0)
 
 test "gzip rare position rebase keeps active and stale hash references valid":
  use raw=str.repeat("C",_WSIZE+6); s=raw.as_str(); use table=_window(_CHUNK,_STREAM_HSIZE)

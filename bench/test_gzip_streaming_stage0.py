@@ -35,6 +35,7 @@ EXPECTED = Counter({
     ("tests/qq/gzip_verify.qq", "gzip verifier retains all 32768 history bytes across stored and fixed blocks"): 1,
     ("tests/qq/gzip_verify.qq", "gzip verifier resumes inside one dynamic block through multiple output flushes"): 1,
     ("tests/qq/gzip_verify.qq", "gzip verifier preserves partial literal bits at input refill and then aligns a stored block"): 1,
+    ("std/_gzip_dynamic.qq", "gzip match length covers each byte around word boundaries"): 1,
 })
 
 

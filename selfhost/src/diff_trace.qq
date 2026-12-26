@@ -174,14 +174,20 @@ trap_name(c uint) str:
   0x28: "uninit"
   _: "trap"
 
-format_fail(sm const *Sema, r const *interp.RunRes, b *Buf) uses alloc:
+failure_location(sm const *Sema,r const *interp.RunRes) SourceLoc:
+ if r.unsupported || (r.ok && r.code==0) || r.fail_fn>=sm.fns.len || r.fail_line==0: return SourceLoc{}
+ file=sm.fns[r.fail_fn].file
+ if file>=sm.ctx.files.len: return SourceLoc{}
+ SourceLoc{=file line=r.fail_line}
+
+format_fail(sm const *Sema, r const *interp.RunRes, b *Buf, with_location bool=true) uses alloc:
  if r.err_tag != 0 { b.push("err="); b.push(sm.tag_name(r.err_tag)) }
  elif !r.ok:
   if r.code == interp_rt.TRAP_ASSERT: b.push("assert failed")
   else { b.push("trap "); b.push(trap_name(r.code)); b.push(f" (0x{r.code:x})") }
  elif r.code != 0 { b.push("exit="); b.push_u64(r.code) }
  else: return
- if r.fail_fn != NO && r.fail_line > 0 { b.push(" at "); push_loc(sm, r.fail_fn, r.fail_line, b) }
+ if with_location && r.fail_fn != NO && r.fail_line > 0 { b.push(" at "); push_loc(sm, r.fail_fn, r.fail_line, b) }
 
 print_trap(sm const *Sema, r const *interp.RunRes) uses alloc io:
  use b = str.buf_with_cap(256)

@@ -3,7 +3,7 @@
 import cli_aux.*; import doc_compact; import pkg_link; import pkg_link_stage.*; import pool.*
 struct Flags:
  target, opt, out, hdr_out, def_out, filter, affected, receipt str
- release, unchecked, debug, has_out, emit_hdr, emit_def, timings, fail_only, as_json, diff, trace, has_tgt, warn_leaks, freestanding, has_sl, strict_borrows, verify_out, simd, no_cache, workspace bool
+ release, unchecked, debug, has_out, emit_hdr, emit_def, timings, fail_only, as_json, diff, trace, has_tgt, warn_leaks, freestanding, has_sl, strict_borrows, verify_out, simd, no_cache, workspace, doc_tests bool
  stack_limit, interleave uint
  files, pargs, exports, link_dirs, link_libs Vec<str>
  link_groups Vec<SourceGroup>
@@ -124,6 +124,7 @@ _parse_flags(sub str, st, n uint, allow_out, is_test bool) Flags:
   elif a == "--timings": fl.timings = true
   elif is_test && a == "--no-cache": fl.no_cache = true
   elif is_test && a == "--workspace": fl.workspace = true
+  elif is_test && a == "--doc": fl.doc_tests = true
   elif interp_dpor.parse_interleave(a, &fl.interleave): if fl.interleave == ast.NO { io.eprintln("qq: invalid --interleave value"); fl.target = "ERR"; return fl }
   elif a == "--strict-borrows": fl.strict_borrows = true
   elif is_test && a == "--fail-only": fl.fail_only = true
@@ -336,13 +337,6 @@ _exec_test_idx(wasm,redirect bool,runner,bin,js_p,idx_s str) int:
  if runner.len>0 { av str[3] = [runner, bin, idx_s]; return interp_rt.exec_child(av,redirect) }
  av str[2] = [bin, idx_s]; interp_rt.exec_child(av,redirect)
 
-_push_jcase(jb *Buf, cnt *uint, fpath,tname str,ok,skipped bool):
- if *cnt > 0: jb.push_byte(',')
- *cnt = *cnt + 1
- jb.push("{\"file\":"); sigs.push_jstr(jb, fpath); jb.push(",\"name\":"); sigs.push_jstr(jb, tname)
- if skipped: jb.push(",\"skipped\":true")
- jb.push(if ok&&!skipped: ",\"ok\":true}" else: ",\"ok\":false}")
-
 _test_path(sm const *tys.Sema,fid uint,root str) str: if sm.fns[fid].module==0: root else: sm.ctx.files[sm.fns[fid].file].path
 
 _cmd_test(st,n uint,cmd str) int:
@@ -353,6 +347,7 @@ _cmd_test(st,n uint,cmd str) int:
  if cmd=="d": fl.diff=true
  if fl.affected.len>0 && fl.files.len>1 { io.eprintln("qq test --affected: specify one root file"); return 2 }
  if fl.target=="ERR": return 2
+ if fl.doc_tests && !cli_doc_test.valid_flags(&fl): return 2
  if fl.trace && (!fl.has_tgt || fl.target == "interp"): fl.target = "native"
  if !_is_run_tgt(fl.target) { io.eprint("qq test: unsupported target "); io.eprintln(fl.target); return 2 }
  if fl.trace && !diff_trace.trace_target_ok(fl.target) { io.eprint("qq test --trace: unsupported target "); io.eprintln(fl.target); return 2 }
@@ -367,6 +362,7 @@ _cmd_test(st,n uint,cmd str) int:
   if fl.affected.len>0 { io.eprintln("qq test --affected: specify one root file"); return 2 }
   if !cli_test_paths.expand_paths(&paths,&fl.files,&selected,i): return 2
  test_files=if first_dir!=none: &selected else: &fl.files
+ if fl.doc_tests: return cli_doc_test.run(test_files,&fl)
  wasm = _is_wasm(fl.target) || _is_web(fl.target)
  use_interp = fl.target == "interp"
  runner = if wasm || use_interp: "" else: source_path.linux_cross_runner(&paths,fl.target,_mac_host(),_win_host())
@@ -386,13 +382,13 @@ _cmd_test(st,n uint,cmd str) int:
   lok = load.load_files(&ctx, &one, true); one.close()
   if !lok:
    total++; failed++
-   if fl.as_json: _push_jcase(&jb, &jcnt, fpath, "<parse>", false,false)
+   if fl.as_json: cli_test_output.push_case(&jb, &jcnt, fpath, "<parse>", false,false)
    else { io.print("  FAIL  "); io.print(fpath); io.println("  [parse error]") }
    continue
   sm = chk.check_ex(&ctx, fl.warn_leaks, fl.freestanding, fl.has_sl, fl.stack_limit)
   if !_can_emit(&sm):
    total++; failed++
-   if fl.as_json: _push_jcase(&jb, &jcnt, fpath, if ctx.errs > 0: "<check>" else: "<compile>", false, false)
+   if fl.as_json: cli_test_output.push_case(&jb, &jcnt, fpath, if ctx.errs > 0: "<check>" else: "<compile>", false, false)
    else { io.print("  FAIL  "); io.print(fpath); io.println(if ctx.errs > 0: "  [check error]" else: "  [compile error]") }
    continue
   // Diagnose the symbol even on an empty selection. Build the graph at the first candidate.
@@ -404,7 +400,7 @@ _cmd_test(st,n uint,cmd str) int:
    if msg.len>0:
     total++; failed++
     _=query_error(fl.affected,msg,false)
-    if fl.as_json: _push_jcase(&jb,&jcnt,fpath,"<affected>",false,false)
+    if fl.as_json: cli_test_output.push_case(&jb,&jcnt,fpath,"<affected>",false,false)
     if ws.issue.len>0: break
     continue
   // Only --affected follows imports. The drivers number retained tests in order.
@@ -431,7 +427,7 @@ _cmd_test(st,n uint,cmd str) int:
    dirs.extend_slice(fl.link_dirs[..]); libs.extend_slice(fl.link_libs[..])
    if !pkg_link.collect(&sp,fpath,true,ctx.grants[..],&dirs,&libs,&groups,&stage_root):
     total++; failed++
-    if fl.as_json: _push_jcase(&jb,&jcnt,fpath,"<link>",false,false)
+    if fl.as_json: cli_test_output.push_case(&jb,&jcnt,fpath,"<link>",false,false)
     else { io.print("  FAIL  "); io.print(fpath); io.println("  [link error]") }
     continue
   if !run_main: test_hooks.install(&sm,!wasm)
@@ -446,7 +442,7 @@ _cmd_test(st,n uint,cmd str) int:
   if !bok:
    total += cases.len; failed += cases.len
    for ti..cases.len:
-    if fl.as_json: _push_jcase(&jb, &jcnt, _test_path(&sm,cases[ti],fpath), sm.fns[cases[ti]].name, false,false)
+    if fl.as_json: cli_test_output.push_case(&jb, &jcnt, _test_path(&sm,cases[ti],fpath), sm.fns[cases[ti]].name, false,false)
     elif ti == 0 { io.print("  FAIL  "); io.print(fpath); io.println("  [compile error]") }
    if !use_interp { _ = remove_file(bin) }; if js_p.len > 0 { _ = remove_file(js_p) }; if dbin.len > 0 { _ = remove_file(dbin) }; if tr_p.len > 0 { _ = remove_file(tr_p) }
    pkg_link.cleanup_stage(stage_root)
@@ -479,17 +475,5 @@ _cmd_test(st,n uint,cmd str) int:
  if fl.workspace && fl.affected.len>0 && !matched && failed==0:
   total++; failed++
   _=query_error(fl.affected,"function not found",false)
-  if fl.as_json: _push_jcase(&jb,&jcnt,fl.files[0],"<affected>",false,false)
- passed=total-failed-skips
- use sb=str.buf_with_cap(128)
- if fl.as_json:
-  sb.push("{\"total\":"); sb.push_u64(total); sb.push(",\"passed\":"); sb.push_u64(passed); sb.push(",\"failed\":"); sb.push_u64(failed)
-  if skips>0 { sb.push(",\"skipped\":"); sb.push_u64(skips) }
-  if jb.len>0 { sb.push(",\"cases\":["); io.print(sb.as_str()); io.print(jb.as_str()); sb.clear(); sb.push_byte(']') }
-  sb.push_byte('}')
- else:
-  if failed==0&&fl.fail_only { sb.push("ok "); sb.push_u64(passed) }
-  else { sb.push_u64(total); sb.push(" tests, "); sb.push_u64(passed); sb.push(" passed, "); sb.push_u64(failed); sb.push(" failed") }
-  if skips>0 { sb.push(", "); sb.push_u64(skips); sb.push(" skipped") }
- io.println(sb.as_str())
- if failed > 0: 1 else: 0
+  if fl.as_json: cli_test_output.push_case(&jb,&jcnt,fl.files[0],"<affected>",false,false)
+ cli_test_output.finish(&jb,total,failed,skips,fl.as_json,fl.fail_only)

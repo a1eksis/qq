@@ -124,7 +124,7 @@ pub(super) fn should_delegate(args: &[String]) -> bool {
     let mut flags = args.iter().map(String::as_str);
     while let Some(arg) = flags.next() {
         match arg {
-            "--workspace" | "--affected" | "--trace" | "--strict-borrows" | "--interleave" => return true,
+            "--workspace" | "--affected" | "--trace" | "--strict-borrows" | "--interleave" | "--doc" => return true,
             s if s.starts_with("--interleave=") => return true,
             "--" => break,
             "-k" | "--filter" => {
@@ -150,6 +150,15 @@ pub(super) fn should_delegate(args: &[String]) -> bool {
         }
     }
     false
+}
+
+#[test]
+fn delegate_documentation_tests() {
+    assert!(should_delegate(&["--doc".into()]));
+    assert!(should_delegate(&["src/main.qq".into(), "--doc".into()]));
+    for flag in ["-k", "--filter", "-t", "--target", "--"] {
+        assert!(!should_delegate(&[flag.into(), "--doc".into()]), "{flag}");
+    }
 }
 
 #[test]

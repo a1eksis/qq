@@ -44,42 +44,57 @@ Cache.column(src str,fi,ln,col uint) uint uses alloc:
  if p<src.len && _cont(src[p]): return col
  col-(_extra_before(idx,src,p)-_extra_before(idx,src,start))
 
-_character_column(c *Cache,files const *Vec<File>,loc SourceLoc) uint uses alloc:
- if loc.file>=files.len: return loc.col
- c.column(files[loc.file].src,loc.file,loc.line,loc.col)
+struct DisplayLoc: path str, line,col uint
 
-_push_location(files const *Vec<File>,sb *Buf,loc SourceLoc) uses alloc:
- pool.push_term_esc(sb,if loc.file<files.len: files[loc.file].path else: "<input>")
+/// Resolve a site against the compiler snapshot for ordinary terminal output.
+display_location(ctx *Ctx,loc SourceLoc,characters bool=true) DisplayLoc uses alloc:
+ if loc.file>=ctx.files.len: return DisplayLoc{path="<input>" line=loc.line col=loc.col}
+ path=ctx.files[loc.file].path
+ col=if characters: ctx.terminal_columns.column(ctx.files[loc.file].src,loc.file,loc.line,loc.col) else: loc.col
+ DisplayLoc{=path line=loc.line =col}
+
+_push_location(sb *Buf,loc DisplayLoc) uses alloc:
+ pool.push_term_esc(sb,loc.path)
  sb.push_byte(':'); sb.push_u64(loc.line); sb.push_byte(':'); sb.push_u64(loc.col)
 
 print_warning(ctx *Ctx,i uint,characters bool=true) uses io alloc mem:
  loc=SourceLoc{ctx.warnings[i].file ctx.warnings[i].line ctx.warnings[i].col}
- if characters: loc.col=_character_column(&ctx.terminal_columns,&ctx.files,loc)
+ site=display_location(ctx,loc,characters)
+ print_warning_at(ctx,i,site)
+
+print_warning_at(ctx const *Ctx,i uint,site DisplayLoc) uses io alloc mem:
  d=ctx.warnings[i]
  use sb=str.buf_with_cap(d.msg.len+64)
- _push_location(&ctx.files,&sb,loc)
+ _push_location(&sb,site)
  sb.push(": warning["); sb.push(d.code); sb.push("]: "); pool.push_term_esc(&sb,d.msg); io.eprintln(sb.as_str())
 
+/// Sites are ordered as the primary error, mutation, binding and origin.
+error_sites(d const *Diag) SourceLoc[4]:
+ [SourceLoc{d.file d.line d.col},d.mutation,d.binding,d.origin]
+
 print_error(ctx *Ctx,i uint) uses alloc mem io:
- first=ctx.diags[i]
- sites=[SourceLoc{first.file first.line first.col},first.mutation,first.binding,first.origin]
- for j..sites.len: sites[j].col=_character_column(&ctx.terminal_columns,&ctx.files,sites[j])
+ locs=error_sites(&ctx.diags[i]); sites DisplayLoc[4]
+ for j..locs.len: sites[j]=display_location(ctx,locs[j])
+ print_error_at(ctx,i,&sites)
+
+/// Render a diagnostic with caller-supplied display sites, keeping the stored spans.
+print_error_at(ctx const *Ctx,i uint,sites const *DisplayLoc[4]) uses alloc mem io:
  d=ctx.diags[i]
  use sb = str.buf_with_cap(d.msg.len + 64)
- _push_location(&ctx.files,&sb,sites[0])
+ _push_location(&sb,(*sites)[0])
  if d.code.len > 0 { sb.push(": error["); sb.push(d.code); sb.push("]: ") }
  else: sb.push(": error: ")
  pool.push_term_esc(&sb, d.msg); io.eprintln(sb.as_str())
- for i,m in [sites[1],sites[2]]:
+ for i,m in [d.mutation,d.binding]:
   if m.line==0 || m.file>=ctx.files.len: continue
-  sb.clear(); _push_location(&ctx.files,&sb,m)
+  sb.clear(); _push_location(&sb,(*sites)[i+1])
   if d.code=="E105":
    sb.push(": note: protected length access requires mem here")
    if d.origin_cn>1 { sb.push(" (via "); for j..d.origin_cn { if j>0: sb.push(" -> "); pool.push_term_esc(&sb, ctx.strs[d.origin_cs+j]) }; sb.push_byte(')') }
   else: sb.push(if i==0: ": note: borrow invalidated here" else: ": note: view declared here")
   io.eprintln(sb.as_str())
  if d.mutation.line==0 && d.origin.line!=0 && d.origin.file<ctx.files.len:
-  sb.clear(); _push_location(&ctx.files,&sb,sites[3])
+  sb.clear(); _push_location(&sb,(*sites)[3])
   sb.push(": note: "); pool.push_term_esc(&sb, d.origin_reason)
   if d.origin_cn>1 { sb.push(" (via "); for j..d.origin_cn { if j>0: sb.push(" -> "); pool.push_term_esc(&sb, ctx.strs[d.origin_cs+j]) }; sb.push_byte(')') }
   io.eprintln(sb.as_str())

@@ -1,0 +1,53 @@
+/// Source and byte positions for opt-in fenced examples.
+import doc; import doc_comments; import doc_fence; import sigs
+
+pkg struct Position: line,col uint
+struct Row: pos Position, pad uint
+
+pkg struct Block:
+ source Buf
+ rows Vec<Row>
+ opening,closing Position
+
+Block.close() uses alloc:
+ source.close();rows.close()
+
+// Generated indentation may include spaces expanded from one source tab.
+Block.original(line,col uint) Position:
+ if line==0: return opening
+ if line>rows.len: return if closing.line==0: opening else: closing
+ row=rows[line-1]
+ if col==0: return Position{line=row.pos.line}
+ if col<=row.pad: return Position{line=row.pos.line col=row.pos.col-1}
+ Position{line=row.pos.line col=row.pos.col+col-row.pad-1}
+
+Block._append(raw,body str,ln uint,fence const *doc_fence.Fence) uses alloc:
+ code,pad=fence.content(body)
+ rows.push(Row{pos=Position{line=ln col=raw.len-code.len+1} =pad})
+ for _i..pad: source.push_byte(' ')
+ source.push(code);source.push_byte('\n')
+
+_marker(raw,body str,ln uint) Position:
+ Position{line=ln col=raw.len-str.trim_left(body).len+1}
+
+pkg collect(src str) Vec<Block> uses alloc mem io:
+ blocks=vec.new<Block>()
+ if !str.contains(src,"qq test"): return blocks
+ use lines=sigs.build_lines(src)
+ use comments=doc_comments.Index{}
+ fence=doc_fence.Fence{}
+ selected=false
+ for ln in 1..=lines.nlines:
+  raw=comments.doc_line(src,&lines,ln) else { fence.width=0;selected=false;continue }
+  body=doc.doc_body(raw)
+  if fence.width==0:
+   marker=doc_fence.opening(body) else continue
+   fence=marker
+   selected=fence.info=="qq test"
+   if selected: blocks.push(Block{opening=_marker(raw,body,ln)})
+  elif fence.closes(body):
+   if selected: blocks[blocks.len-1].closing=_marker(raw,body,ln)
+   fence.width=0
+  elif selected:
+   blocks[blocks.len-1]._append(raw,body,ln,&fence)
+ blocks

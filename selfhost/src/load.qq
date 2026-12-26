@@ -348,10 +348,9 @@ _check_fields(cfg ScopeCfg, sc *Scope, ra *query_cache.RefAcc, m Mod, first peer
 struct Edit: path,before,after Buf
 Edit.close() uses alloc { path.close(); before.close(); after.close() }
 load_files(ctx *Ctx, files *Vec<str>,include_dev bool=false) bool uses alloc mem io: load_edits(ctx,files,[],include_dev)
-load_edits(ctx *Ctx,files *Vec<str>,edits const []Edit,include_dev bool=false) bool uses alloc mem io:
+load_edits(ctx *Ctx,files *Vec<str>,edits const []Edit,include_dev bool=false,test_source ?str=none) bool uses alloc mem io:
  plan=query_cache.new(false)
- _load(ctx,files,edits,&plan,[],none,include_dev=include_dev)
-
+ _load(ctx,files,edits,&plan,[],none,include_dev=include_dev,test_source=test_source)
 /// Replay the same path, package and trust checks. Reuse only identical module inputs.
 load_plan(ctx *Ctx,files *Vec<str>,edits const []Edit,plan *query_cache.Plan,fresh ?const *Manifest=none) bool uses alloc mem io:
  _load(ctx,files,edits,plan,[],none,fresh)
@@ -361,7 +360,7 @@ editor(ctx *Ctx,files *Vec<str>,docs const []load_overlay.Source,peers ?*Vec<str
  budget=load_overlay.editor_budget()
  _load(ctx,files,[],&plan,docs,peers,none,&budget)
 
-_load(ctx *Ctx,files *Vec<str>,edits const []Edit,plan *query_cache.Plan,docs const []load_overlay.Source,peers ?*Vec<str>,fresh ?const *Manifest=none,budget ?*load_overlay.Budget=none,include_dev bool=false) bool uses alloc mem io:
+_load(ctx *Ctx,files *Vec<str>,edits const []Edit,plan *query_cache.Plan,docs const []load_overlay.Source,peers ?*Vec<str>,fresh ?const *Manifest=none,budget ?*load_overlay.Budget=none,include_dev bool=false,test_source ?str=none) bool uses alloc mem io:
  count=0; plan.changed=false
  lsp = pool_new()
  dc = _dc_new()
@@ -406,15 +405,16 @@ _load(ctx *Ctx,files *Vec<str>,edits const []Edit,plan *query_cache.Plan,docs co
  qi = 0
  while qi < q.len && ok:
   refs.clear(); cur = q[qi]; qi++; np = cur.path
-  if sc.seen.has(np): continue
-  canon = cur.canon
-  if prev=sc.seen.get(canon) { sc.seen.set(np,prev); continue }
-  sc.seen.set(np,count); sc.seen.set(canon,count)
+  generated=test_source!=none && qi==1; canon=cur.canon
+  if !generated:
+   if sc.seen.has(np): continue
+   if prev=sc.seen.get(canon) { sc.seen.set(np,prev); continue }
+   sc.seen.set(np,count); sc.seen.set(canon,count)
   // An SDK module reached through a project path still resolves its own dependencies in the SDK.
   if !cur.in_std && cur.pkg_idx == NO: cur.in_std = path_within(canon, sdir_c)
   logical = if win: source_path.logical(&lsp,np,true) else: np
   cdir = source_path.parent(logical,win)
-  mnm = if cur.forced.len > 0: cur.forced else: str.path_stem(logical)
+  mnm = if generated: "<doc:example>" elif cur.forced.len > 0: cur.forced else: str.path_stem(logical)
   suffix=count
   if seen_n.has(mnm):
    prefix=if cur.in_std: "std" else: path_base(cdir)
@@ -425,10 +425,10 @@ _load(ctx *Ctx,files *Vec<str>,edits const []Edit,plan *query_cache.Plan,docs co
    while seen_n.has(mnm) { mnm=join_u(&lsp,join2(&lsp,base,"_"),suffix); suffix++ }
   seen_n.set(mnm, 1)
   slot=if docs.len>0 && (count==0 || (!cur.in_std && (cur.pkg_idx==NO || opened.live(&ps,cur.pkg_idx)))): opened.names.get(logical) ?? NO else: NO
-  src=load_overlay.read(np,edits,docs,slot,budget) !limit { ok=load_error(ctx,join2(&lsp,"qqc: editor analysis limit exceeded: ",np)); break; "" } !_ { ok=load_error(ctx,join2(&lsp,"qqc: cannot read ",np)); break; "" }
+  src=if generated: load_test_source.copy(test_source ?? "") else: load_overlay.read(np,edits,docs,slot,budget) !limit { ok=load_error(ctx,join2(&lsp,"qqc: editor analysis limit exceeded: ",np)); break; "" } !_ { ok=load_error(ctx,join2(&lsp,"qqc: cannot read ",np)); break; "" }
   mid=count; count++
-  trusted=cur.pkg_idx==NO && path_within(canon,tstd_c) && (slot==NO || (mid==0 && load_overlay.matches_disk(canon,src)))
-  fallback=cur.in_std && tstd.len==0
+  trusted=!generated && cur.pkg_idx==NO && path_within(canon,tstd_c) && (slot==NO || (mid==0 && load_overlay.matches_disk(canon,src)))
+  fallback=!generated && cur.in_std && tstd.len==0
   replay=mid<plan.edges.len
   sdk=source_path.sdk_name(&lsp,&cur,sdir_c,trusted || fallback)
   // Later modules still see the numbered name reserved above. Only lookup uses the prelude key.
@@ -492,7 +492,7 @@ _load(ctx *Ctx,files *Vec<str>,edits const []Edit,plan *query_cache.Plan,docs co
    target=sc.seen.get(b.path) ?? NO
    if ctx.imports[b.slot].target!=target { ctx.imports[b.slot].target=target; plan.changed=true }
    elif target==NO && str.starts_with(ctx.imports[b.slot].path,"std/"): plan.changed=true
- if ok && (ctx.errs==0 || docs.len>0): source_path.assign_origins(ctx,&lsp,&q,&seen_p,tstd_c,plan)
+ if ok && (ctx.errs==0 || docs.len>0): source_path.assign_origins(ctx,&lsp,&q,&seen_p,tstd_c,plan,test_source!=none)
  if ok && ctx.errs==0: pkg_policy.bind(ctx,&ps,plan)
  if docs.len>0 && ps.deps.len>0: pkg_resolve.editor_roots(ctx,&ps)
  if out=peers: opened.publish(&ctx.sp,out)

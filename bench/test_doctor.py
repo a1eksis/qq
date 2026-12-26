@@ -20,11 +20,17 @@ def check(qq: Path, path: Path) -> None:
         assert "extra output" not in result.stdout and (code == 2 or not result.stderr), result
         return result.stdout
 
-    def tool(name: str, banner: str, code: int = 0) -> None:
+    def tool(name: str, banner: str, code: int = 0, plan: int = 0) -> None:
         args = ["-q", "--version"] if name == "curl" else ["--version"]
+        link = (
+            "if sys.argv[1:] == ['-###', '-std=c11', '-x', 'c', '-']:\n"
+            "    print('extra output', file=sys.stderr)\n"
+            f"    sys.exit({plan})\n"
+            if name == "clang" else ""
+        )
         exe = path / name
         exe.write_text(
-            f"#!{sys.executable} -I\nimport sys\n"
+            f"#!{sys.executable} -I\nimport sys\n{link}"
             f"assert sys.argv[1:] == {args!r}\n"
             f"print({banner!r})\nprint('extra output', file=sys.stderr)\n"
             f"sys.exit({code})\n"
@@ -50,6 +56,20 @@ def check(qq: Path, path: Path) -> None:
     plain = run("doctor")
     for name, item in tools.items():
         assert item["status"] == "ok" and item["feature"] in plain and name in plain, plain
+        assert "hint" not in item, item
+
+    tool("clang", "clang version 18.1.3", plan=1)
+    broken = json.loads(run("doctor", "--json", code=1))
+    clang = broken["tools"]["clang"]
+    assert broken["ok"] is False and clang["status"] == "link_plan_failed" and clang["version"] == "18.1.3", broken
+    assert "clang -###" in clang["hint"] and "qq run -t interp" in clang["hint"], broken
+    assert all(row["status"] == "ok" for name, row in broken["tools"].items() if name != "clang"), broken
+    assert clang["hint"] in run("doctor", code=1)
+
+    (path / "clang").unlink()
+    missing = json.loads(run("doctor", "--json", code=1))["tools"]["clang"]
+    assert missing["status"] == "unavailable" and "qq run -t interp" in missing["hint"], missing
+    tool("clang", "clang version 18.1.3")
 
     tool("curl", "curl 8.7.1\nProtocols: file http https-alt shttps")
     no_https = json.loads(run("doctor", "--json", code=1))

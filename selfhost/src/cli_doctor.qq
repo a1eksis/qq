@@ -40,6 +40,10 @@ _probe(sp *pool.Pool,name str,win bool,version *Buf) str uses io alloc mem:
  banner=result.stdout.as_str()
  version.push(_version(name,banner))
  if version.len==0: return "invalid_version"
+ if name=="clang":
+  // Ask the driver to plan a C11 link without compiling or writing output files.
+  plan=os.capture([exe,"-###","-std=c11","-x","c","-"],65536) !_: return "link_plan_failed"
+  if !plan.ok(): return "link_plan_failed"
  if name=="curl":
   if !pkg_fetch.curl_ver_ok(banner): return "unsupported_version"
   lines=str.lines(banner)
@@ -53,6 +57,13 @@ _probe(sp *pool.Pool,name str,win bool,version *Buf) str uses io alloc mem:
     if line[start..i]=="https": return "ok"
    return "missing_https"
  "ok"
+
+_clang_hint(status str) str:
+ match status:
+  "ok": ""
+  "unavailable": "Install Clang for native builds. For programs supported by the interpreter, try qq run -t interp <file>."
+  "link_plan_failed": "Run clang -### -std=c11 -x c - to check the driver configuration. For programs supported by the interpreter, try qq run -t interp <file>."
+  _: "Check the Clang on PATH. For programs supported by the interpreter, try qq run -t interp <file>."
 
 run(st,n uint) int uses io alloc mem:
  as_json=n>st&&os.argv(st)=="--json"
@@ -71,6 +82,7 @@ run(st,n uint) int uses io alloc mem:
  if as_json: out.push("{\"tools\":{")
  for i,t in tools:
   status=_probe(&sp,t.name,win,&version)
+  hint=if t.name=="clang": _clang_hint(status) else: ""
   if status!="ok": ok=false
   if as_json:
    if i>0: out.push_byte(',')
@@ -78,11 +90,15 @@ run(st,n uint) int uses io alloc mem:
    json.push_str(&out,version)
    out.push(",\"feature\":")
    json.push_str(&out,t.feature)
+   if hint.len>0:
+    out.push(",\"hint\":")
+    json.push_str(&out,hint)
    out.push_byte('}')
   else:
    out.push(f"{t.name} {status}")
    if version.len>0: out.push(f" {version.as_str()}")
    out.push(f"  {t.feature}\n")
+   if hint.len>0: out.push(f"  {hint}\n")
  if as_json: out.push(f"}},\"ok\":{ok}}}\n")
  io.print(out.as_str())
  if ok: 0 else: 1

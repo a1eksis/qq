@@ -95,13 +95,19 @@ impl Checker<'_> {
         };
         let Some((sid, false)) = self.types.source_record(st) else {
             let untyped = ty.is_none() && expected.is_none();
-            let scope = ctx.report && untyped && stmt && self.scope_error(span, fields);
+            // A binding parses as a field, so explain it before any unresolved uses.
+            let scope = ctx.report && untyped && stmt && fields.iter().any(|f| f.name.is_some());
+            if scope { self.scope_error(span); }
             // Keep checking field values without reporting a missing context at every nested literal.
             let before = self.diags.items.len();
             for lf in fields { self.check_expr(arena, ctx, lf.value, Some(self.types.error)); }
             if ctx.report && !scope && (st != self.types.error || untyped) {
-                if untyped && before == self.diags.items.len() && self.if_block_error(arena, id, fields) {
-                    return self.types.error;
+                if untyped && before == self.diags.items.len() {
+                    if self.if_block_error(arena, id, fields) { return self.types.error; }
+                    if stmt && self.call_only_scope(arena, span, fields) {
+                        self.scope_error(span);
+                        return self.types.error;
+                    }
                 }
                 if ty.is_none() && let Ty::Array { inner, .. } = *self.types.get(st) {
                     let array = self.types.display(st);

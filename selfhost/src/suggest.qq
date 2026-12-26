@@ -18,12 +18,19 @@ pkg unresolved_ident(fc *chk.FnCtx,id uint,ex Expr,ein uint,as_cal bool) uint us
 scope_error(ctx *Ctx,ex Expr) bool uses alloc mem io:
  for i..ex.c:
   if ctx.lfields[ex.b+i].has_name:
-   err_code(ctx,"E116",ex.file,ex.line,ex.col,"bare `{ ... }` is a struct literal. Use `if true { ... }` for a local scope")
+   _scope_hint(ctx,ex)
    return true
  false
 
-literal_error(sm *Sema,id uint,ex Expr,st uint,check_if bool) uses alloc mem io:
- if check_if && _if_block_error(sm,id,ex): return
+_scope_hint(ctx *Ctx,ex Expr) uses alloc mem io:
+ err_code(ctx,"E116",ex.file,ex.line,ex.col,"bare `{ ... }` is a struct literal. Use `if true { ... }` for a local scope")
+
+literal_error(sm *Sema,id uint,ex Expr,st uint,check_block,stmt bool) uses alloc mem io:
+ if check_block:
+  if _if_block_error(sm,id,ex): return
+  if stmt && _call_only_scope(sm,ex):
+   _scope_hint(sm.ctx,ex)
+   return
  if ex.a==NO && st!=NO && sm.tys[st].kind==K_ARRAY:
   inner=sm.tys[st].a; array=sm.fmt_ty(st)
   msg=if ex.c==0 && (sm.is_int(inner)||sm.is_float(inner)):
@@ -32,6 +39,31 @@ literal_error(sm *Sema,id uint,ex Expr,st uint,check_if bool) uses alloc mem io:
   err_code(sm.ctx,"E116",ex.file,ex.line,ex.col,sm.ctx.sp.take(&msg))
   return
  err_code(sm.ctx,"E116",ex.file,ex.line,ex.col,"struct literal requires a struct type")
+
+_call_only_scope(sm *Sema,ex Expr) bool:
+ ctx=sm.ctx
+ if ex.c==0 || ex.file>=ctx.files.len: return false
+ raw=ctx.files[ex.file].src
+ for i..ex.c:
+  id=ctx.lfields[ex.b+i].val; call=ctx.exprs[id]
+  if call.kind!=EK_CALL || sm.einfo[id].ty!=T_VOID || call.file!=ex.file: return false
+  callee=ctx.exprs[call.a]
+  if callee.kind==EK_IDENT && callee.s=="with": return false
+  end=call.end as uint
+  if end==0 || end>=raw.len || raw[end-1]!=')' || !_scope_call_tail(raw[end..]): return false
+ true
+
+// A comma between fields would still be invalid between statements.
+_scope_call_tail(tail str) bool:
+ i=0
+ while i<tail.len:
+  b=tail[i]
+  if b in ' ','\t','\r','\n',')' { i++; continue }
+  if b=='/' && i+1<tail.len && tail[i+1]=='/':
+   if n=str.index_of_byte(tail[i+2..],'\n') { i+=n+3; continue }
+   return false
+  return b!=','
+ false
 
 // Void calls separated by statement boundaries cannot be record fields.
 _if_block_error(sm *Sema,id uint,ex Expr) bool uses alloc mem io:

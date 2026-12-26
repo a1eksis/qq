@@ -148,11 +148,30 @@ impl Checker<'_> {
         })
     }
 
-    // A binding in a bare block parses as a named field. Explain it before any unresolved uses.
-    pub(super) fn scope_error(&mut self, span: Span, fields: &[LitField]) -> bool {
-        if !fields.iter().any(|f| f.name.is_some()) { return false; }
+    pub(super) fn scope_error(&mut self, span: Span) {
         self.diags.error("E116", span, "bare `{ ... }` is a struct literal. Use `if true { ... }` for a local scope");
-        true
+    }
+
+    pub(super) fn call_only_scope(&self, arena: &Arena, span: Span, fields: &[LitField]) -> bool {
+        let Some(file) = self.sm.files.get(span.file.0 as usize) else { return false };
+        !fields.is_empty() && fields.iter().all(|field| {
+            let (Expr::Call { callee, .. }, call) = arena.get_expr(field.value) else { return false };
+            if self.expr_ty[field.value.0 as usize] != self.types.void || call.file != span.file
+                || matches!(arena.get_expr(*callee).0, Expr::Ident(name) if name == "with") { return false; }
+            let end = call.end as usize;
+            end > 0 && file.src.as_bytes().get(end - 1) == Some(&b')')
+                && file.src.get(end..).is_some_and(Self::scope_call_tail)
+        })
+    }
+
+    // A comma between fields would still be invalid between statements.
+    fn scope_call_tail(mut tail: &str) -> bool {
+        loop {
+            tail = tail.trim_start_matches([' ', '\t', '\r', '\n', ')']);
+            let Some(comment) = tail.strip_prefix("//") else { return !tail.is_empty() && !tail.starts_with(',') };
+            let Some((_, rest)) = comment.split_once('\n') else { return false };
+            tail = rest;
+        }
     }
 
     // Void calls separated by statement boundaries cannot be record fields.

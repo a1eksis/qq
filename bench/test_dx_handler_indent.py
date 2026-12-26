@@ -91,6 +91,43 @@ lines" 3)
 """
 
 
+def check_call_only_scope(run, driver):
+    outer = "main() int:\n assert(true)\n @\n 0\n"
+    handler = "load() int!bad: fail bad\nmain() int:\n load() !_: {\n  @\n  0\n }\n"
+    hint = "bare `{ ... }` is a struct literal. Use `if true { ... }` for a local scope"
+    generic = "struct literal requires a struct type"
+
+    def rejects(source, expected):
+        result = run(source, "check", "--json", "--no-cache")
+        assert result.returncode == 1, (driver, source, result)
+        errors = json.loads(result.stdout)["errors"]
+        actual = [(e["code"], e["line"], e["col"], e["msg"]) for e in errors]
+        assert actual == expected, (driver, source, actual)
+
+    for snippet, block, line, col in (
+        (outer, "{ assert(true) }", 3, 2),
+        (handler, "{ assert(true in (true,false)) // validate\n   assert(true) }", 4, 3),
+    ):
+        rejects(snippet.replace("@", block), [("E116", line, col, hint)])
+        result = run(snippet.replace("@", "if true " + block), "check", "--json", "--no-cache")
+        assert result.returncode == 0, (driver, result)
+
+    for prefix, block, line, col in (
+        ("", "{}", 3, 2),
+        ("", "_={ assert(true) }", 3, 4),
+        ("", "{ assert(true), assert(true) }", 3, 2),
+        ("", "{ (assert(true)), }", 3, 2),
+        ("number() int: 1\n", "{ assert(true); number() }", 4, 2),
+        ("with(x int): assert(x==0)\n", "{ with(0) }", 4, 2),
+    ):
+        rejects(prefix + outer.replace("@", block), [("E116", line, col, generic)])
+    rejects(outer.replace("@", "{ n=1 }"), [("E116", 3, 2, hint)])
+    rejects(outer.replace("@", "{ assert() }"), [
+        ("E111", 3, 4, "'assert' expects 1 argument(s), got 0"),
+        ("E116", 3, 2, generic),
+    ])
+
+
 def check(driver, folder):
     def run(source, *args):
         (folder / "main.qq").write_text(source, encoding="utf-8")
@@ -129,6 +166,7 @@ def check(driver, folder):
     assert not result.returncode, (driver, result.stdout, result.stderr)
     result = run(CONTROLS, "run", "-t", "interp")
     assert not result.returncode, (driver, result.returncode, result.stdout, result.stderr)
+    check_call_only_scope(run, driver)
 
 
 def main():

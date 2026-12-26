@@ -84,6 +84,7 @@ impl Checker<'_> {
         };
         // Only the final specialization wave needs whole-program summaries.
         let inputs = if owners.is_empty() {
+            checked.expr_err = self.expr_err.iter().map(|(&id, tags)| (id, tags.clone())).collect();
             let sums = scfg::summary::build_summaries(&checked, self.sm, &scfg_facts);
             CutoverInputs::Ready(from_scfg(checked.types.tys.len(), &scfg_facts, &sums))
         } else { CutoverInputs::Resolve(owners) };

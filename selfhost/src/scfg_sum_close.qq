@@ -1,5 +1,5 @@
 /// Definite closes must occur on every branch and before every exit.
-import ast.*; import tys.*; import scfg_ir.*; import scfg_sum_util.*; import scfg_sum_path.*; import scfg_slots.*; import std/vec
+import ast.*; import tys.*; import scfg_ir.*; import scfg_sum_util.*; import scfg_sum_path.*; import scfg_slots.*; import std/vec; import drop_live
 
 pkg common_closes(w *SumWalk, prior Closed) Closed uses alloc:
  Closed{low=prior.low & w.closed.low high=intersect_sources(&w.origins,prior.high,w.closed.high)}
@@ -26,6 +26,129 @@ pkg guard_locals(w *SumWalk, guarded bool) Vec<SumMask> uses alloc:
 
 _record_exit(w *SumWalk) uses alloc:
  w.exits=_closes_at_exit(w); w.had_exit=true
+
+pkg propagate_exit(w *SumWalk, eid, inner uint, caught bool=false) uses alloc:
+ if (if caught: w.sm.einfo[eid].r3!=0 else: drop_live.try_can_exit(w.sm,eid,inner)): _record_exit(w)
+
+CATCH_PROOF_BUDGET = 128
+
+_proof_step(budget *uint) bool:
+ if *budget==0: return false
+ *budget-=1
+ true
+
+_simple_value(ctx const *Ctx, id uint, budget *uint) bool:
+ if id>=ctx.exprs.len || !_proof_step(budget): return false
+ ex=ctx.exprs[id]; k=ex.kind
+ if k>=EK_INT && k<=EK_DOTIDENT: return true
+ if k in EK_UNARY,EK_CAST: return _simple_value(ctx,ex.b,budget)
+ if k in EK_DEREF,EK_ADDROF,EK_FIELD,EK_GENERIC_REF: return _simple_value(ctx,ex.a,budget)
+ if k==EK_BINARY: return _simple_value(ctx,ex.b,budget) && _simple_value(ctx,ex.c,budget)
+ if k==EK_STRUCT:
+  for i..ex.c:
+   if !_simple_value(ctx,ctx.lfields[ex.b+i].val,budget): return false
+  return true
+ false
+
+_simple_call(sm const *Sema, id uint, budget *uint) uint:
+ if id>=sm.einfo.len: return NO
+ ex=sm.ctx.exprs[id]
+ if ex.kind!=EK_CALL || ex.a>=sm.einfo.len || (sm.einfo[id].rk in RK_PUSH_FSTR,RK_IFACE_CALL): return NO
+ ce=sm.einfo[ex.a]
+ if !(ce.rk in RK_FN,RK_METHOD) || ce.r1>=sm.fns.len: return NO
+ // Match the resolved receiver visit in Stage 0, including generic calls.
+ operand=ex.a
+ if ce.rk==RK_METHOD:
+  operand=call_callee_expr(sm,id)
+  if sm.ctx.exprs[operand].kind==EK_FIELD: operand=sm.ctx.exprs[operand].a
+ // A default operand may itself carry control flow in the caller.
+ if sm.ctx.explicit_args(&ex)!=sm.fns[ce.r1].par_n || !_simple_value(sm.ctx,operand,budget): return NO
+ for i..ex.ival:
+  if !_simple_value(sm.ctx,sm.ctx.cargs[ex.d+i].val,budget): return NO
+ ce.r1
+
+// None leaves the proof open. False permits the sequence to continue.
+// Check every branch before allowing a later explicit failure to certify the body.
+_failing_body(ctx const *Ctx, start,n uint, budget *uint) ?bool:
+ for i..n:
+  if !_proof_step(budget): return none
+  st=ctx.stmts[ctx.ids[start+i]]
+  if st.kind==SK_FAIL:
+   if st.a==NO || _simple_value(ctx,st.a,budget): return true
+   return none
+  if st.kind==SK_IF:
+   d=ctx.ifs[st.a]
+   if !_simple_value(ctx,d.cond,budget): return none
+   all_fail=_failing_body(ctx,d.th_s,d.th_n,budget) else return none
+   for j..d.el_n:
+    el=ctx.elifs[d.el_s+j]
+    if !_simple_value(ctx,el.cond,budget): return none
+    branch=_failing_body(ctx,el.b_s,el.b_n,budget) else return none
+    all_fail=all_fail && branch
+   tail=_failing_body(ctx,d.eb_s,d.eb_n,budget) else return none
+   if all_fail && tail: return true
+  elif st.kind==SK_EXPR:
+   if !_simple_value(ctx,st.a,budget): return none
+  elif st.kind==SK_DECL:
+   if st.b!=NO && !_simple_value(ctx,st.b,budget): return none
+  elif st.kind==SK_ASSIGN:
+   if !_simple_value(ctx,st.a,budget) || !_simple_value(ctx,st.c,budget): return none
+  else: return none
+ false
+
+// Only ordinary straight-line handler operations establish a definite close here.
+_linear_handler(sm const *Sema, start,n uint, budget *uint) bool:
+ for i..n:
+  st=sm.ctx.stmts[sm.ctx.ids[start+i]]
+  if st.kind!=SK_EXPR: return false
+  if _simple_value(sm.ctx,st.a,budget): continue
+  if st.a>=sm.einfo.len || sm.einfo[st.a].fallible: return false
+  fid=_simple_call(sm,st.a,budget)
+  if fid==NO || sm.fns[fid].req_n!=0 || sm.fns[fid].ens_n!=0: return false
+ true
+
+// A bounded source proof avoids scanning unrelated bodies in the summary builder.
+pkg catch_can_succeed(w *SumWalk, eid,inner uint) bool:
+ sm=w.sm; budget=CATCH_PROOF_BUDGET
+ if inner>=sm.einfo.len || !sm.einfo[inner].fallible: return true
+ fid=_simple_call(sm,inner,&budget)
+ if fid>=sm.fns.len: return true
+ f=sm.fns[fid]
+ if !f.fallible || f.req_n!=0 || f.ens_n!=0: return true
+ if !(_failing_body(sm.ctx,f.body_s,f.body_n,&budget) ?? false): return true
+ ex=sm.ctx.exprs[eid]
+ for i..ex.c:
+  ar=sm.ctx.carms[ex.b+i]
+  if !_linear_handler(sm,ar.b_s,ar.b_n,&budget): return true
+ false
+
+_requirement_value(sm const *Sema, eid uint, budget *uint) bool:
+ _simple_value(sm.ctx,eid,budget) || (eid<sm.einfo.len && !sm.einfo[eid].fallible && _simple_call(sm,eid,budget)!=NO)
+
+_requirement_body(sm const *Sema, s,n uint, budget *uint) bool:
+ for i..n:
+  if !_proof_step(budget): return false
+  st=sm.ctx.stmts[sm.ctx.ids[s+i]]
+  if st.kind==SK_RETURN && st.a==NO: continue
+  if !(st.kind in SK_EXPR,SK_RETURN) || !_requirement_value(sm,st.a,budget): return false
+ true
+
+_requirement_shape(sm const *Sema, eid uint) bool:
+ budget=CATCH_PROOF_BUDGET
+ if _requirement_value(sm,eid,&budget): return true
+ if eid>=sm.ctx.exprs.len || sm.ctx.exprs[eid].kind!=EK_IF: return false
+ d=sm.ctx.ifs[sm.ctx.exprs[eid].a]
+ if d.has_bind || !_requirement_value(sm,d.cond,&budget) || !_requirement_body(sm,d.th_s,d.th_n,&budget): return false
+ for i..d.el_n:
+  el=sm.ctx.elifs[d.el_s+i]
+  if el.has_bind || !_requirement_value(sm,el.cond,&budget) || !_requirement_body(sm,el.b_s,el.b_n,&budget): return false
+ _requirement_body(sm,d.eb_s,d.eb_n,&budget)
+
+// Requirement exits count even though an unchecked build can skip the condition.
+pkg requirement_supported(w *SumWalk, eid uint) bool uses alloc:
+ if _requirement_shape(w.sm,eid): return true
+ _record_exit(w)
+ false
 
 pkg record_guard_exit(w *SumWalk, before Closed, saved const *Vec<SumMask>) uses alloc:
  _record_exit(w)
@@ -58,11 +181,17 @@ pkg cleanup_field(w *SumWalk, field uint):
  if is_close_fn(w.sm.fns[w.fid]): w.cur.cleanup_reads|=1<<(if field<63: field else: 63)
 
 // Resolve projected closes at the caller, including the selected callback.
+pkg union_closes(w *SumWalk, a,b Closed) Closed uses alloc:
+ Closed{low=a.low | b.low high=join_sources(&w.origins,a.high,b.high)}
+
 pkg close_path(w *SumWalk, eid uint, source, invoked SumMask, arg uint, definite bool) uses alloc:
- sm=w.sm
- if eid>=sm.einfo.len: return
+ effect=close_path_effect(w,eid,source,invoked,arg,definite); w.closed=union_closes(w,w.closed,effect)
+
+pkg close_path_effect(w *SumWalk, eid uint, source, invoked SumMask, arg uint, definite bool) Closed uses alloc:
+ sm=w.sm; closed=Closed{}
+ if eid>=sm.einfo.len: return closed
  ty=sm.einfo[eid].ty
- if ty>=sm.tys.len || sm.tys[ty].kind!=K_PTR: return
+ if ty>=sm.tys.len || sm.tys[ty].kind!=K_PTR: return closed
  callback=0
  if invoked.b!=0 && invoked.b<(1<<63) && (invoked.b & (invoked.b-1))==0:
   callback=ctz(invoked.b)
@@ -72,14 +201,15 @@ pkg close_path(w *SumWalk, eid uint, source, invoked SumMask, arg uint, definite
   if slot==0 || slot>f.par_n || (src.flags & SLOT_ARENA)!=0: continue
   path=store_path(w,eid,slot)
   if path==0 && definite:
-   if slot<63: w.closed.low|=1<<slot
+   if slot<63: closed.low|=1<<slot
    else:
     one=param_source(&w.origins,slot)
-    w.closed.high=join_sources(&w.origins,w.closed.high,one)
+    closed.high=join_sources(&w.origins,closed.high,one)
   if path==NO:
    if sm.ctx.exprs[eid].kind!=EK_IDENT || sm.fparams[f.par_s+slot-1].ty!=ty: continue
    path=0
   _add(w,ScfgClosePath{=slot path callback arg})
+ closed
 
 // A conversion can be the only use of an environment. Check both concrete methods.
 pkg erased_findings(sm *Sema, sum const *ScfgSum, out *Vec<ScfgDiag>, limit uint) uses alloc:

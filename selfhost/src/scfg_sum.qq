@@ -59,22 +59,20 @@ _expr_masks(w *SumWalk, eid uint, next_pos uint=NO) SumMask uses alloc:
   val=_expr_masks(w, ex.a); val.sa=0
   if (val.b & 2)!=0: val.p0f=1<<63
   return val
- if k in EK_TRY,EK_UNARY: return _expr_masks(w, if k==EK_UNARY: ex.b else: ex.a)
+ if k in EK_TRY,EK_UNARY { val=_expr_masks(w,if k==EK_UNARY: ex.b else: ex.a); if k==EK_TRY { propagate_exit(w,eid,ex.a) }; return val }
  if k==EK_CAST: return _payload_masks(w, ex.b, cast_payload_type(sm,ex.b,ei.ty))
  if k==EK_INDEX:
-  _=_expr_masks(w, ex.b); val=_expr_masks(w, ex.a); val.sa=0
+  val=_expr_masks(w, ex.a); _=_expr_masks(w, ex.b); val.sa=0
   if (val.b & 2)!=0: val.p0f=1<<63
   return val
  if k==EK_SLICE:
-  if ex.b!=NO { _=_expr_masks(w, ex.b) }
-  if ex.c!=NO { _=_expr_masks(w, ex.c) }
-  val=_expr_masks(w, ex.a)
+  val=_expr_masks(w, ex.a); if ex.b!=NO { _=_expr_masks(w, ex.b) }; if ex.c!=NO { _=_expr_masks(w, ex.c) }
   if ex.a<sm.einfo.len && sm.einfo[ex.a].ty<sm.tys.len && sm.tys[sm.einfo[ex.a].ty].kind==K_ARRAY:
    return anchor_receiver(w, ex.a, val, false)
   return val
  if k==EK_BINARY || k==EK_COALESCE:
-  left=_expr_masks(w, if k==EK_BINARY: ex.b else: ex.a)
-  right=_expr_masks(w, if k==EK_BINARY: ex.c else: ex.b)
+  left=_expr_masks(w, if k==EK_BINARY: ex.b else: ex.a); skipped=w.closed
+  right=_expr_masks(w, if k==EK_BINARY: ex.c else: ex.b); if k==EK_COALESCE || (ex.a in BO_LAND,BO_LOR) { w.closed=skipped }
   // Keep possible uint addresses and unknown origins when computing a displacement.
   if k==EK_BINARY && (ex.a in BO_ADD,BO_SUB) && ex.b<sm.einfo.len && ex.c<sm.einfo.len:
    lt=sm.einfo[ex.b].ty; rt=sm.einfo[ex.c].ty
@@ -102,17 +100,16 @@ _expr_masks(w *SumWalk, eid uint, next_pos uint=NO) SumMask uses alloc:
   for i..ex.c { ar=sm.ctx.arms[ex.b+i]; item=_stmts_scan(w, ar.b_s, ar.b_n, ei.ty); out=sum_join(w,out,item) }
   return out
  if k==EK_CATCH:
-  out=_expr_masks(w, ex.a)
-  for i..ex.c { ar=sm.ctx.carms[ex.b+i]; item=_stmts_scan(w, ar.b_s, ar.b_n, ei.ty); out=sum_join(w,out,item) }
-  return out
+  out=_expr_masks(w, ex.a); entry=w.closed; common=entry; propagate_exit(w,eid,ex.a,true); success=catch_can_succeed(w,eid,ex.a)
+  for i..ex.c { w.closed=entry; ar=sm.ctx.carms[ex.b+i]; item=_stmts_scan(w, ar.b_s, ar.b_n, ei.ty); out=sum_join(w,out,item); common=if i==0 && !success: w.closed else: common_closes(w,common) }
+  w.closed=common; return out
  if k==EK_TRUST: return _stmts_scan(w, ex.a, ex.b, ei.ty)
  if k==EK_FSTR:
   for i..ex.c { pe=sm.ctx.ids[ex.a+i]; if pe!=NO: _=_expr_masks(w, pe) }
   return SumMask{}
  SumMask{}
-
 _call_masks(w *SumWalk, eid, next_pos uint) SumMask uses alloc:
- sm=w.sm; ex=sm.ctx.exprs[eid]; ce_id=call_callee_expr(sm, eid); ce=sm.ctx.exprs[ce_id]
+ sm=w.sm; ex=sm.ctx.exprs[eid]; ce_id=call_callee_expr(sm, eid); ce=sm.ctx.exprs[ce_id]; pending=Closed{}
  cei0=sm.einfo[ex.a]
  indirect=cei0.ty<sm.tys.len && (sm.tys[cei0.ty].kind in K_FNPTR,K_CLOSURE)
  invoked=if indirect: _expr_masks(w,ce_id) else: SumMask{}
@@ -121,6 +118,7 @@ _call_masks(w *SumWalk, eid, next_pos uint) SumMask uses alloc:
  if cei0.rk==RK_BUILTIN && (cei0.r1==BI_STORE || cei0.r1==BI_MEMCPY) && ex.ival>=2:
   a0=sm.ctx.cargs[ex.d].val; a1=sm.ctx.cargs[ex.d+1].val
   dm=_expr_masks(w, a0); sm0=_expr_masks(w, a1)
+  for i in 2..ex.ival: _=_expr_masks(w,sm.ctx.cargs[ex.d+i].val)
   if cei0.r1==BI_STORE:
    g=global_root_bit(sm, a0); w.cur.glob_mut|=g
    if g!=0: mark_effect(w, sm0, SLOT_GLOBAL)
@@ -141,7 +139,7 @@ _call_masks(w *SumWalk, eid, next_pos uint) SumMask uses alloc:
  if ce.kind==EK_FIELD && ce.a<sm.einfo.len:
   // A computed receiver can have a type without its own name resolution.
   rk=sm.einfo[ce.a].rk
-  projected=(sm.ctx.exprs[ce.a].kind in EK_DEREF,EK_ADDROF,EK_CALL) && sm.einfo[ce.a].ty<sm.tys.len
+  projected=(sm.ctx.exprs[ce.a].kind in EK_DEREF,EK_ADDROF,EK_CALL,EK_TRY,EK_CATCH) && sm.einfo[ce.a].ty<sm.tys.len
   if projected || !(rk in RK_NONE,RK_FN,RK_METHOD,RK_BUILTIN,RK_EXTERN,RK_ENUM_VAL,RK_CONST,RK_CONST_STR,RK_CONST_ARR):
    recv=_expr_masks(w, ce.a); recv_glob=global_root_bit(sm, ce.a); recv_base=ce.a
  impl_recv=ce.kind==EK_IDENT && efid!=NO && efid<sm.fns.len && sm.fns[efid].recv!=NO
@@ -185,7 +183,7 @@ _call_masks(w *SumWalk, eid, next_pos uint) SumMask uses alloc:
     else: mark_self_scalar(w, ce.a)
    else: w.cur.scalar_self_fmask|=cs.scalar_self_fmask
  if (cs.close_p & 1)!=0:
-  close_path(w,recv_base,recv,SumMask{},0,(cs.must_close&1)!=0); if recv_param: mark_effect(w, recv, SLOT_CLOSE, recv_base)
+  pending=close_path_effect(w,recv_base,recv,SumMask{},0,(cs.must_close&1)!=0); if recv_param: mark_effect(w, recv, SLOT_CLOSE, recv_base)
   mark_effect(w, recv, SLOT_MUTATE, recv_base); w.cur.glob_mut|=recv_glob
   if (rm&1)!=0:
    if ce.kind==EK_FIELD: mark_self_mut(w, ce.a)
@@ -232,7 +230,7 @@ _call_masks(w *SumWalk, eid, next_pos uint) SumMask uses alloc:
    if (au&1)!=0: mark_self_scalar(w, av)
   if effect.close_p:
    scfg_drop_mut.close_borrow(w,m,av)
-   close_path(w,av,m,invoked,slot,efid!=NO && slot_must_close(w.sum,efid,slot))
+   closed=close_path_effect(w,av,m,invoked,slot,efid!=NO && slot_must_close(w.sum,efid,slot)); pending=union_closes(w,pending,closed)
    if is_direct_param(w, av): mark_effect(w, m, SLOT_CLOSE, av)
    mark_effect(w, m, SLOT_MUTATE, av); w.cur.glob_mut|=g
    if (au&1)!=0: mark_self_mut(w, av)
@@ -250,6 +248,7 @@ _call_masks(w *SumWalk, eid, next_pos uint) SumMask uses alloc:
    for fsi..w.sum.fnptr_stores.len:
     fe=w.sum.fnptr_stores[fsi]
     if fe.fid==cei0.ty && fe.dst_slot==0 && fe.src_slot==slot { add_store_edges(w, callee_m, m, NO, NO, NO, NO, false); break }
+ w.closed=union_closes(w,w.closed,pending)
  if invoked.lambdas.end>0: scfg_nested.invoke_stores(w, invoked.lambdas, &act_sl, &act_m)
  for ri..inherited_n:
   edge=call_invoke_arg(sm,w.sum,eid,ri)
@@ -462,6 +461,7 @@ build_summaries(sm *Sema, const_validation bool=false) ScfgSum uses alloc mem:
     if pi<f.par_n { m=param_mask(&w,pi+1); w.loc.push(m) }
     else: w.loc.push(SumMask{})
    scfg_drop_mut.effects(&w)
+   for i..f.req_n { eid=sm.ctx.ids[f.req_s+i]; if requirement_supported(&w,eid) { _=_expr_masks(&w,eid) }; w.closed=Closed{} }
    tm=_stmts_scan(&w, f.body_s, f.body_n, f.ret)
    if is_close_fn(f): scfg_drop_mut.finish_close(&w,f)
    finish_closes(&w)

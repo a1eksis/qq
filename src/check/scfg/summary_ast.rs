@@ -222,23 +222,24 @@ impl Walk<'_> {
                 if value.0 & 2 != 0 { value.4 = 1 << 63; }
                 value
             }
-            Expr::Try(base) | Expr::Unary { inner: base, .. } => self.expr(base),
+            Expr::Try(base) => self.try_operand(id, base),
+            Expr::Unary { inner: base, .. } => self.expr(base),
             Expr::Cast { inner, .. } => self.payload(inner, Some(self.cast_payload_type(id, inner))),
             Expr::Index { base, idx, .. } => {
-                let _ = self.expr(idx);
                 let mut value = self.expr(base);
+                let _ = self.expr(idx);
                 value.3 = 0;
                 if value.0 & 2 != 0 { value.4 = 1 << 63; }
                 value
             }
             Expr::Slice { base, start, end } => {
+                let value = self.expr(base);
                 if let Some(v) = start {
                     let _ = self.expr(v);
                 }
                 if let Some(v) = end {
                     let _ = self.expr(v);
                 }
-                let value = self.expr(base);
                 if matches!(self.c.types.get(self.c.ty_of(base)), Ty::Array { .. }) {
                     self.anchor_receiver(base, value, false)
                 } else { value }
@@ -254,7 +255,8 @@ impl Walk<'_> {
                 }
                 if bits | n.1 == 0 && n.5 == NONE && n.6 == NONE && n.7 == NONE { base } else { join(base, n, &mut self.origins) }
             }
-            Expr::Binary { lhs, rhs, .. } | Expr::Coalesce { lhs, rhs } => join(self.expr(lhs), self.expr(rhs), &mut self.origins),
+            Expr::Binary { lhs, rhs, op } => self.binary_masks(lhs, rhs, matches!(op, crate::ast::BinOp::LogAnd | crate::ast::BinOp::LogOr)),
+            Expr::Coalesce { lhs, rhs } => self.binary_masks(lhs, rhs, true),
             Expr::ArrayLit(ref vals) => {
                 let elem = match self.c.types.get(self.c.ty_of(id)) { Ty::Array { inner, .. } | Ty::Slice { inner, .. } => Some(*inner), _ => None };
                 vals.iter().copied().fold(EMPTY, |m, v| join(m, self.payload(v, elem), &mut self.origins))
@@ -280,13 +282,7 @@ impl Walk<'_> {
                 }
                 m
             }
-            Expr::Catch { inner, ref arms, .. } => {
-                let mut m = self.expr(inner);
-                for arm in arms {
-                    m = join(m, self.scoped(&arm.body, Some(c.ty_of(id)), arm.bind.iter().cloned(), EMPTY), &mut self.origins);
-                }
-                m
-            }
+            Expr::Catch { inner, ref arms, propagate } => self.caught(id, inner, arms, propagate),
             Expr::Trust { ref body, .. } => self.stmts(body, Some(c.ty_of(id))),
             Expr::FStr(ref parts) => {
                 for p in parts {
@@ -462,6 +458,7 @@ pub(super) fn scan_ast(c: &Checked, sum: &mut Summary, facts: &super::Facts, sig
         w.has_calls = true;
         w.cur.glob_mut |= mask;
     }
+    w.requirements();
     let m = w.stmts(body, Some(sig.ret));
     w.finish_closes();
     if facts.escape(sig.ret) || facts.owns(sig.ret) {

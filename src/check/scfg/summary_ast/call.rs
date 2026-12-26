@@ -163,7 +163,7 @@ impl Walk<'_> {
         let mut recv = EMPTY;
         // A computed receiver can have a type without its own name resolution.
         if let Expr::Field { base, .. } = ce
-            && ((matches!(c.program.arena.get_expr(*base).0, Expr::Deref(_) | Expr::AddrOf(_) | Expr::Call { .. })
+            && ((matches!(c.program.arena.get_expr(*base).0, Expr::Deref(_) | Expr::AddrOf(_) | Expr::Call { .. } | Expr::Try(_) | Expr::Catch { .. })
                 && c.ty_of(*base) != c.types.error)
                 || !matches!(c.expr_res.get(base), None | Some(ExprRes::Fn(..) | ExprRes::FnVal(..)
                     | ExprRes::MethodCall { .. } | ExprRes::Builtin(..) | ExprRes::ExternFn(..)
@@ -230,6 +230,7 @@ impl Walk<'_> {
         if matches!(builtin, Some(ExprRes::Builtin(Builtin::Store | Builtin::MemCopy))) && args.len() >= 2 {
             let d = self.expr(args[0].value);
             let s = self.expr(args[1].value);
+            for arg in &args[2..] { self.expr(arg.value); }
             if matches!(builtin, Some(ExprRes::Builtin(Builtin::Store))) {
                 let global = self.global_root(args[0].value);
                 self.cur.glob_mut |= global;
@@ -245,6 +246,7 @@ impl Walk<'_> {
             return EMPTY;
         }
         let rm = recv.0 | recv.1;
+        let mut pending = close::Closed::default();
         if rm & 1 != 0 && recv.2 & (1 << 63) != 0 { self.cur.close_borrow |= cs.close_borrow; }
         if cs.reset_p & 1 != 0 { self.mark_at(recv, RESET, recv_expr, false); }
         if cs.mut_p & 1 != 0 {
@@ -270,7 +272,7 @@ impl Walk<'_> {
         }
         if cs.close_p & 1 != 0 {
             if recv_param { self.mark_at(recv, CLOSE, recv_expr, false); }
-            if let Some(base) = recv_expr { self.close_path(base, recv, EMPTY, 0, cs.must_close & 1 != 0); }
+            if let Some(base) = recv_expr { pending = self.close_path_effect(base, recv, EMPTY, 0, cs.must_close & 1 != 0); }
             self.mark_at(recv, MUTATE, recv_expr, false);
             self.cur.glob_mut |= recv_global;
             if rm & 1 != 0 {
@@ -337,7 +339,8 @@ impl Walk<'_> {
                 self.close_borrow(m, a.expr);
                 if self.direct_param(a.expr) { self.mark_at(m, CLOSE, Some(a.expr), false); }
                 let definite = close_fid.is_some_and(|fid| self.sum.must_close(fid, slot as u32));
-                self.close_path(a.expr, m, invoked, slot as u32, definite);
+                let closed = self.close_path_effect(a.expr, m, invoked, slot as u32, definite);
+                pending.accumulate(closed, &mut self.origins);
                 self.mark_at(m, MUTATE, Some(a.expr), false);
                 self.cur.glob_mut |= global;
                 if (m.0 | m.1) & 1 != 0 { self.mark_self_mut(a.expr); }
@@ -362,6 +365,8 @@ impl Walk<'_> {
                 }
             }
         }
+        // An operand can return before the enclosing call executes.
+        self.close.current.accumulate(pending, &mut self.origins);
         if invoked.6 != NONE { self.nested_stores(invoked.6, &actuals); }
         for edge in inherited_invokes {
             let (callback, callback_expr) = if edge.callback_slot == 0 { (recv, recv_expr) }

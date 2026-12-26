@@ -227,14 +227,15 @@ impl Checker<'_> {
             if let Some(gs) = st.glob_alias.get(&vid) {
                 for &g in gs { let (k, nm) = self.glob_alias_entry(g); out.push((k, nm, String::new(), mut_t.into())); }
             }
-            return;
+        } else {
+            for o in self.expr_owners(arena, arg, sum, sc, st).0 {
+                out.push((super::super::safety::globals::owner_key(o), sc.name_of(o).to_string(), String::new(), mut_t.into()));
+            }
+            let mut gs = FxSet::default();
+            self.expr_globals(arena, arg, sc, st, &mut gs);
+            for g in gs { let (k, nm) = self.glob_alias_entry(g); out.push((k, nm, String::new(), mut_t.into())); }
         }
-        for o in self.expr_owners(arena, arg, sum, sc, st).0 {
-            out.push((super::super::safety::globals::owner_key(o), sc.name_of(o).to_string(), String::new(), mut_t.into()));
-        }
-        let mut gs = FxSet::default();
-        self.expr_globals(arena, arg, sc, st, &mut gs);
-        for g in gs { let (k, nm) = self.glob_alias_entry(g); out.push((k, nm, String::new(), mut_t.into())); }
+        self.push_ptr_field_borrows((arena, sum, st), arg, mut_t, sc, out);
     }
 
     // The receiver stays exclusive. Its stored views can only read their backing data.

@@ -191,6 +191,40 @@ f4(a,b *vec.Vec<uint>) uint:
         selfhost_strict=True,
     ),
     Case(
+        "e132_projected_index_nested_write", "temporal", "check", "err:E132",
+        """import std/vec
+struct Holder: first,second *vec.Vec<uint>
+write(xs *vec.Vec<uint>) uint uses alloc { xs.push(2); xs.len }
+add(a,b uint) uint: a+b
+direct(h *Holder) uint uses alloc: add(h.first[0],write(h.first))
+cast(h *Holder) uint uses alloc: add(write(h.first as *vec.Vec<uint>),h.first[0])
+copied(h *Holder) uint uses alloc:
+ xs=h.first
+ add(h.first[0],write(xs))
+""",
+        min_count=3,
+        selfhost_strict=True,
+    ),
+    Case(
+        "e132_projected_index_disjoint_and_detached", "temporal", "run", "pass",
+        """import std/vec
+struct Holder: first,second *vec.Vec<uint>
+write(xs *vec.Vec<uint>) uint uses alloc { xs.push(2); xs.len }
+len(xs *vec.Vec<uint>) uint: xs.len
+add(a,b uint) uint: a+b
+main() uses alloc panic:
+ use xs=vec.filled<uint>(1,4)
+ use ys=vec.filled<uint>(1,7)
+ h=Holder{&xs,&ys}
+ assert(add(h.first[0],write(h.second))==6)
+ assert(add(h.first[0],len(h.first))==5)
+ n=h.first[0]
+ assert(add(n,write(h.first))==6)
+""",
+        profiles=ALL_RT_INTERP_PROFILES,
+        selfhost_strict=True,
+    ),
+    Case(
         "sha_alias_err", "temporal", "check", "err:E132",
         """f() uses mem { st word[16]; sha256_block(&st[0], &st[0] as const *byte) }
 """,

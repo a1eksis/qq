@@ -1,0 +1,102 @@
+/// Select and report the E132 conflict already found among sibling operands.
+import ast.*; import safety_state.*; import tys.*
+
+// Addresses through the same descriptor already have precise index paths.
+// A different descriptor need not start at the same backing offset.
+_ap_overlap(sc *SCtx, a, b uint) bool:
+ if ((a|b)&SLICE_PARAM)!=0: return a!=b
+ a == 0 || b == 0 || paths_overlap(sc.al_paths[a - 1], sc.al_paths[b - 1])
+
+struct Hit:
+ owner,first,second,kind uint
+ ambiguous bool
+
+DIRECT = 0
+ARENA = 1
+NESTED = 2
+
+_before(first,second,i,j uint) bool:
+ first<i || (first==i && second<j)
+
+_direct(sc *SCtx,a,b PlaceBorrow,overlap_copy bool) bool:
+ if a.grp==b.grp || !(a.is_mut || b.is_mut): return false
+ if (a.transfer && b.transfer) || (overlap_copy && a.grp==0 && b.grp==1): return false
+ safety_glob.rk_matches(a.rk,b.rk) && _ap_overlap(sc,a.pid,b.pid)
+
+// Keep the existing result if a direct pair could precede or tie the replacement.
+// Split checking can record proof usage, so this check only reads the rows.
+_could_be_direct(sc *SCtx,gm,gn uint,best Hit) bool:
+ for i in gm..gn:
+  a=sc.al_grps[i]
+  for j in (i+1)..gn:
+   b=sc.al_grps[j]
+   if !_before(best.first,best.second,a.grp,b.grp) && _direct(sc,a,b,false): return true
+ false
+
+_rank_call(sc *SCtx,id,gn uint) bool:
+ sm=sc.sm; ctx=sm.ctx; ex=&ctx.exprs[id]
+ if ex.kind!=EK_CALL || sm.einfo[id].rk==RK_PUSH_FSTR || sm.einfo[ex.a].rk!=RK_FN: return false
+ !sc.al_grps[gn-1].call_global && ctx.explicit_args(ex)==ex.ival
+
+_consider(best *Hit, rank bool, owner,first,second,kind uint) bool:
+ if !rank { best.owner=owner; return true }
+ if owner==NO: return false
+ same=first==best.first && second==best.second
+ if _before(first,second,best.first,best.second) || (same && kind<best.kind):
+  *best=Hit{owner=owner first=first second=second kind=kind}
+ elif same && kind==best.kind && owner!=best.owner: best.ambiguous=true
+ false
+
+pkg aliasing(sc *SCtx, st *State, id, gm, mm, rm, am, amask uint, arena_slot *Vec<byte>, check_pairs, overlap_copy bool, fi, ln, col uint) uses alloc mem io:
+ gn=sc.al_grps.len; mn=sc.al_muts.len; rn=sc.al_reads.len; an=sc.al_arena.len
+ if gn==gm && mn==mm: return
+ best=Hit{owner=NO first=NO second=NO kind=DIRECT}
+ if check_pairs && gn>gm:
+  chain=NO
+  for i in gm..gn:
+   a=sc.al_grps[i]
+   for j in (i+1)..gn:
+    b=sc.al_grps[j]
+    // Two transfers report E123. Only memcpy allows overlapping source and destination.
+    if _direct(sc,a,b,overlap_copy) && !safety_split.sibling_args(sc,st,id,a.grp,b.grp,&chain):
+     best.owner=if a.rk==safety_glob.RK_GLOB_ANY: b.rk else: safety_alias_name.stable_owner(sc,st,gm,gn,a,b)
+     if best.owner!=NO { best.first=a.grp; best.second=b.grp }
+     break
+   if best.owner!=NO: break
+ direct=best
+ rank=direct.owner!=NO && (an>am || mn>mm) && _rank_call(sc,id,gn)
+ if (best.owner==NO || rank) && check_pairs && gn>gm && an>am:
+  for i in am..an:
+   a=sc.al_arena[i]
+   for j in gm..gn:
+    b=sc.al_grps[j]
+    arena=if b.grp<64: (amask & (1 << b.grp))!=0 else: b.grp<arena_slot.len && arena_slot[b.grp]!=0
+    if a.grp!=b.grp && b.is_mut && !arena && safety_glob.rk_matches(a.rk,b.rk) && _ap_overlap(sc,a.pid,b.pid):
+     owner=if a.rk==safety_glob.RK_GLOB_ANY: b.rk else: a.rk
+     if _consider(&best,rank,owner,a.grp,b.grp,ARENA): break
+   if best.owner!=NO && !rank: break
+ if best.owner==NO || rank:
+  for i in mm..mn:
+   m=sc.al_muts[i]
+   for j in gm..gn:
+    a=sc.al_grps[j]
+    if m.grp!=a.grp && !a.call_global && safety_glob.rk_matches(m.rk,a.rk) && _ap_overlap(sc,m.pid,a.pid) && !reserve.allows(sc,st,id,a.grp,m.grp):
+     owner=if m.rk==safety_glob.RK_GLOB_ANY: a.rk else: m.rk
+     if _consider(&best,rank,owner,a.grp,m.grp,NESTED): break
+   if best.owner!=NO && !rank: break
+   for j in rm..rn:
+    r=sc.al_reads[j]
+    if m.grp!=r.grp && safety_glob.rk_matches(m.rk,r.rk) && _ap_overlap(sc,m.pid,r.pid):
+     owner=if m.rk==safety_glob.RK_GLOB_ANY: r.rk else: m.rk
+     if _consider(&best,rank,owner,r.grp,m.grp,NESTED): break
+   if best.owner!=NO && !rank: break
+   for j in am..an:
+    a=sc.al_arena[j]
+    if m.grp!=a.grp && safety_glob.rk_matches(m.rk,a.rk) && _ap_overlap(sc,m.pid,a.pid):
+     owner=if m.rk==safety_glob.RK_GLOB_ANY: a.rk else: m.rk
+     if _consider(&best,rank,owner,a.grp,m.grp,NESTED): break
+   if best.owner!=NO && !rank: break
+ if rank && best.kind!=DIRECT:
+  if best.ambiguous || _could_be_direct(sc,gm,gn,best): best=direct
+  else { best.first=NO; best.second=NO }
+ if best.owner!=NO: safety_alias_loc.emit(sc,id,gm,SourceLoc{fi ln col},best.owner,best.first,best.second)

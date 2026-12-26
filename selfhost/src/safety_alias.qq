@@ -9,11 +9,6 @@ _vid_rk(v uint) uint: if v == NO: RK_TAG_SELF else: v
 _push_pb(sc *SCtx, to_mut bool, pb PlaceBorrow) uses alloc { if to_mut: sc.al_muts.push(pb) else: sc.al_grps.push(pb) }
 _push_pk(sc *SCtx, to_ar bool, pk PlaceKey) uses alloc { if to_ar: sc.al_arena.push(pk) else: sc.al_reads.push(pk) }
 _add_ap(sc *SCtx, p str) uint uses alloc { if p.len == 0 { return 0 }; sc.al_paths.push(p); sc.al_paths.len }
-// Addresses through the same descriptor already have precise index paths.
-// A different descriptor need not start at the same backing offset.
-_ap_overlap(sc *SCtx, a, b uint) bool:
- if ((a|b)&SLICE_PARAM)!=0: return a!=b
- a == 0 || b == 0 || paths_overlap(sc.al_paths[a - 1], sc.al_paths[b - 1])
 
 _join_al_path(sc *SCtx, start uint) uint uses alloc:
  n = sc.c_segs.len
@@ -285,49 +280,6 @@ _arg_can_mut(sm *Sema, eid uint, pmut bool) bool:
   return !_is_no_mut(sm, cur, 0, indexed=true)
  true
 
-report_aliasing(sc *SCtx, st *State, id, gm, mm, rm, am, amask uint, arena_slot *Vec<byte>, check_pairs, overlap_copy bool, fi, ln, col uint) uses alloc mem io:
- gn = sc.al_grps.len; mn = sc.al_muts.len; rn = sc.al_reads.len; an = sc.al_arena.len
- if gn == gm && mn == mm: return
- hit = NO; first=NO; second=NO
- if check_pairs && gn > gm:
-  chain=NO
-  for i in gm..gn:
-   a = sc.al_grps[i]
-   for j in (i + 1)..gn:
-    b = sc.al_grps[j]
-    if a.grp != b.grp && (a.is_mut || b.is_mut) && safety_glob.rk_matches(a.rk, b.rk) && _ap_overlap(sc, a.pid, b.pid):
-     // Two transfers report E123. Only memcpy allows overlapping source and destination.
-     if (a.transfer && b.transfer) || (overlap_copy && a.grp==0 && b.grp==1): continue
-     if !safety_split.sibling_args(sc,st,id,a.grp,b.grp,&chain):
-      hit=if a.rk==safety_glob.RK_GLOB_ANY: b.rk else: safety_alias_name.stable_owner(sc,st,gm,gn,a,b)
-      if hit!=NO { first=a.grp; second=b.grp }
-      break
-   if hit != NO: break
-  if hit == NO && an > am:
-   for i in am..an:
-    a = sc.al_arena[i]
-    for j in gm..gn:
-     b = sc.al_grps[j]
-     as_ = if b.grp < 64: (amask & (1 << b.grp)) != 0 else: b.grp < arena_slot.len && arena_slot[b.grp] != 0
-     if a.grp != b.grp && b.is_mut && !as_ && safety_glob.rk_matches(a.rk, b.rk) && _ap_overlap(sc, a.pid, b.pid) { hit = if a.rk==safety_glob.RK_GLOB_ANY: b.rk else: a.rk; break }
-    if hit != NO: break
- if hit == NO:
-  for i in mm..mn:
-   m = sc.al_muts[i]
-   for j in gm..gn:
-    a = sc.al_grps[j]
-    if m.grp != a.grp && !a.call_global && safety_glob.rk_matches(m.rk, a.rk) && _ap_overlap(sc, m.pid, a.pid) && !reserve.allows(sc, st, id, a.grp, m.grp) { hit = if m.rk==safety_glob.RK_GLOB_ANY: a.rk else: m.rk; break }
-   if hit != NO: break
-   for j in rm..rn:
-    r = sc.al_reads[j]
-    if m.grp != r.grp && safety_glob.rk_matches(m.rk, r.rk) && _ap_overlap(sc, m.pid, r.pid) { hit = if m.rk==safety_glob.RK_GLOB_ANY: r.rk else: m.rk; break }
-   if hit != NO: break
-   for j in am..an:
-    a = sc.al_arena[j]
-    if m.grp != a.grp && safety_glob.rk_matches(m.rk, a.rk) && _ap_overlap(sc, m.pid, a.pid) { hit = if m.rk==safety_glob.RK_GLOB_ANY: a.rk else: m.rk; break }
-   if hit != NO: break
- if hit != NO: safety_alias_loc.emit(sc, id, gm, SourceLoc{fi ln col}, hit, first, second)
-
 check_sibling_list_aliasing(sc *SCtx, id uint, is_st bool, st *State) uses alloc mem io:
  if sc.in_trust: return
  sm = sc.sm; ctx = sm.ctx; ex = &ctx.exprs[id]; n = if is_st: ex.c else: ex.b
@@ -342,7 +294,7 @@ check_sibling_list_aliasing(sc *SCtx, id uint, is_st bool, st *State) uses alloc
   safety_projection.push_elem(sc,i,e,false,st,false,safety_projection.literal_type(sm,id,i))
   if ek != EK_IDENT: safety_mut.expr(sc, i, e, st)
   _push_arena_own(sc, i, e, st)
- report_aliasing(sc, st, id, gm, mm, rm, am, 0, &slots, true, false, fi, ln, col)
+ safety_alias_report.aliasing(sc, st, id, gm, mm, rm, am, 0, &slots, true, false, fi, ln, col)
  sc.al_grps.truncate(gm); sc.al_muts.truncate(mm); sc.al_reads.truncate(rm); sc.al_arena.truncate(am); sc.al_paths.truncate(pm); slots.close()
 
 _unedged_vid(sc *SCtx, st *State, id uint) uint:
@@ -448,7 +400,7 @@ check_call_aliasing(sc *SCtx, id uint, st *State) uses alloc mem io:
    if ar_a && gg < 64: amask |= 1 << gg
    if ng > 64: slots.push(if ar_a: 1 else: 0)
    gg++
- report_aliasing(sc, st, id, gm, mm, rm, am, amask, &slots, true, rk==RK_BUILTIN && r1==BI_MEMCPY && eival==3, fi, ln, col)
+ safety_alias_report.aliasing(sc, st, id, gm, mm, rm, am, amask, &slots, true, rk==RK_BUILTIN && r1==BI_MEMCPY && eival==3, fi, ln, col)
  sc.al_grps.truncate(gm); sc.al_muts.truncate(mm); sc.al_reads.truncate(rm); sc.al_arena.truncate(am); sc.al_paths.truncate(pm); slots.close()
 
 // Tuple components are evaluated before any of their destinations change.

@@ -17,6 +17,13 @@ SET3 = "set(a,b,c *uint):\n *a=1\n *b=2\n *c=3\nf():\n x=1\n y=2\n"
 SET3_DEFAULT = "set(a,b,c *uint,n uint=1+2):\n *a=n\n *b=n\n *c=n\nf():\n x=1\n y=2\n"
 FSTRING = ('import std/str\ntouch(b *str.Buf) uint uses alloc:\n b.push("q")\n b.len\n'
            'f() uses alloc:\n b=str.buf_from("x")\n')
+ARENA_MIXED = (
+    'import std/mem\nconsume(s str,p *mem.Arena,a,b *uint) uses alloc:\n _=s.len\n p.reset()\n'
+    ' *a=1\n *b=2\nf() uses alloc:\n use pool=mem.arena_new(32)\n s=pool.dup("view") ?? ""\n x=1\n'
+    ' consume(\n  s,\n  &pool,\n  &x,\n  &x)\n'
+)
+INDEX_WRITE = 'write(p *uint) uint { *p=7; *p }\n'
+INDEX_LOCALS = 'f():\n a=[1,2]\n v=0\n'
 
 
 @dataclass(frozen=True)
@@ -56,6 +63,17 @@ CASES = (
     Case("synthetic_global_operand",
          "mut G uint=0\nset(a,b *uint) uses state:\n G++\n *a=G\n *b=G\nf() uses state:\n x=1\n set(&x,&x)\n",
          "x", (8, 2)),
+    Case("arena_before_direct", ARENA_MIXED, "pool", (11, 2)),
+    Case("arena_append_before_direct", ARENA_MIXED.replace("p.reset()", '_=p.dup("more")'), "x", (11, 2)),
+    Case("indexed_read_before_direct",
+         INDEX_WRITE + "consume(n uint,x *uint,m uint,y *uint) { *x=n; *y=m }\n" + INDEX_LOCALS +
+         " consume(a[0],&v,write(&a[0]),&v)\n", "a", (6, 2)),
+    Case("named_indexed_read_before_direct",
+         INDEX_WRITE + "consume(x,y *uint,m,n uint) { *x=n; *y=m }\n" + INDEX_LOCALS +
+         " consume(n=a[0],y=&v,m=write(&a[0]),x=&v)\n", "a", (6, 2)),
+    Case("indexed_mutation_written_before_read",
+         INDEX_WRITE + "consume(m uint,x *uint,n uint,y *uint) { *x=n; *y=m }\n" + INDEX_LOCALS +
+         " consume(write(&a[0]),&v,a[0],&v)\n", "v", (6, 2)),
     Case("distinct_places", SWAP + " y=2\n swap(&x,&y)\n"),
     Case("separate_named_addresses", SET3 + " z=3\n set(c=&z,a=&x,b=&y)\n"),
     Case("separate_owner", RECEIVER + ' other=str.buf_from("y")\n b.push(other.as_str())\n'),

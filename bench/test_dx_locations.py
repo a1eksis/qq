@@ -56,6 +56,57 @@ main() { h=Hook{Leaf{1}}; h.reset(true); h.item.close() }
 )
 
 
+def import_repairs(src, run):
+    body = "\nmain(): _=1\n"
+    slash = "use '/' in module paths, as in 'import std/str'"
+    group = "write one import per module, as in 'import a/b'"
+    public = "write 'pub import a/b: c' to re-export a symbol"
+    cases = (
+        ("import std@::str", "E010", slash, "import std/str"),
+        ("import std@::str as text", "E010", slash, "import std/str as text"),
+        ("import std@::str::Buf", "E010", "write 'import std/str: Buf' to select a module symbol", "import std/str: Buf"),
+        ("import std@::str::{\n Buf,\n buf_new,\n}", "E010", "write 'import std/str: a, b' to select symbols", "import std/str: Buf, buf_new"),
+        ("import std@::{\n str,\n vec,\n}", "E010", "write 'import a/b' for a module or 'import a: b' for a symbol", "import std/str\nimport std/vec"),
+        ("import std/@{str,vec}", "E010", group, "import std/str\nimport std/vec"),
+        ("import std/wrong/@{\n str,\n vec,\n}", "E010", group, None),
+        ("import std/str: @{\n Buf,\n}", "E010", "write 'import a: b, c' to select symbols", "import std/str: Buf"),
+        ("pub import std@::str", "E010", public, "pub import std/str: Buf"),
+        ("pub import std@::str::Buf", "E010", "write 'pub import std/str: Buf' to select a module symbol", "pub import std/str: Buf"),
+        ("pub import std/str: @{Buf}", "E010", public, "pub import std/str: Buf"),
+        ("@import std", "E108", "unknown module 'std' (list modules with 'qq std')", None),
+        ("@import stdo/str", "E108", "unknown module 'stdo/str'", None),
+    )
+    for marked, code, message, repaired in cases:
+        at = marked.index("@")
+        broken = marked.replace("@", "")
+        src.write_text(broken + body)
+        rows = run("check")["errors"]
+        assert [(e["code"], e["line"], e["col"], e["msg"]) for e in rows] == [
+            (code, 1, at + 1, message)
+        ], (marked, rows)
+        if message == slash:
+            assert rows[0]["fix"] == {"line": 1, "p": [at, at + 2], "old": "::", "new": "/"}, rows
+            assert broken[:at] + rows[0]["fix"]["new"] + broken[at + 2:] == repaired
+        else:
+            assert "fix" not in rows[0], rows
+        if repaired is not None:
+            src.write_text(repaired + body)
+            assert run("check", status=0)["ok"]
+
+    src.write_text("import std/{\nstr,\nvec,\n}; bad(+): _=1\n")
+    rows = run("check")["errors"]
+    assert [(e["code"], e["line"], e["col"]) for e in rows] == [("E010", 1, 12), ("E014", 4, 8)], rows
+
+    # A real path still goes to the resolver, even when the project also uses the SDK.
+    src.write_text('import "../escape"' + body)
+    rows = run("check")["errors"]
+    assert len(rows) == 1 and rows[0]["code"] == "E001" and "unsafe import path '../escape'" in rows[0]["msg"], rows
+    (src.parent / "std.qq").write_text("n() uint: 1\n")
+    src.write_text("import std\nmain(): assert(std.n()==1)\n")
+    assert run("check", status=0)["ok"]
+    (src.parent / "std.qq").unlink()
+
+
 def check(tool, folder):
     def run(*args, status=1):
         p = subprocess.run([tool, *args, "--json", "main.qq"], cwd=folder, env=dict(os.environ, QQ_NO_CACHE="1"),
@@ -64,6 +115,7 @@ def check(tool, folder):
         return json.loads(p.stdout)
 
     src = folder / "main.qq"
+    import_repairs(src, run)
     # A bad method and a misplaced block each produce one error. The next declaration still parses.
     src.write_text("""import str/
 import str: a,42
@@ -123,4 +175,4 @@ if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as td:
         for exe in (opts.qqc, opts.qq):
             check(exe.resolve(), Path(td))
-    print("PASS parser recovery, value locations, one diagnostic per element and read-only widening")
+    print("PASS import repairs, parser recovery, value locations and read-only widening")

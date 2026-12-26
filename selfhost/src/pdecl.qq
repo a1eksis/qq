@@ -12,12 +12,16 @@ parse_mod(p *Parser,name str) uint uses alloc mem io:
   reexport=p.at(TK_PUB) && p.peek_kind(1)==TK_IMPORT
   if reexport: p.bump()
   if p.at(TK_IMPORT):
-   errors=p.ctx.errs
-   i=_parse_import(p)
+   errors=p.ctx.errs; items=p.ctx.imp_items.len
+   i=_parse_import(p,reexport)
    i.reexport=reexport
-   if reexport && i.kind!=IK_LIST: err_code(p.ctx,"E012",p.file,i.line,i.col,"list the names to re-export after `:`")
-   p.ctx.imports.push(i)
-   if p.ctx.errs!=errors && !p.at_stmt_end(): _recover_decl(p)
+   if p.ctx.errs==errors && reexport && i.kind!=IK_LIST: err_code(p.ctx,"E012",p.file,i.line,i.col,"list the names to re-export after `:`")
+   if p.ctx.errs==errors: p.ctx.imports.push(i)
+   else:
+    // A partial path must not reach the resolver.
+    p.ctx.imp_items.truncate(items)
+    if n=phead.after_brace(p,0): p.pos+=n
+    if !p.at_stmt_end(): _recover_decl(p)
   else:
    at_pos=p.pos
    attr=p.at(TK_AT) && p.peek_kind(1)==TK_IDENT && p.peek(1).text=="non_exhaustive"
@@ -80,20 +84,30 @@ _recover_decl(p *Parser):
  while !(p.peek_kind(0) in TK_NL,TK_SEMI,TK_DEDENT,TK_EOF): p.bump()
  if p.eat(TK_NL) && p.eat(TK_INDENT): p.recover_indent()
 
-_parse_import(p *Parser) Import:
+_PUBLIC_IMPORT_HINT="write 'pub import a/b: c' to re-export a symbol"
+
+_import_path_segment(p *Parser,reexport bool) str:
+ if p.at(TK_LBRACE):
+  msg=if reexport: _PUBLIC_IMPORT_HINT else: "write one import per module, as in 'import a/b'"
+  err_code(p.ctx,"E010",p.file,p.cur_line(),p.cur_col(),msg)
+  return ""
+ p.expect_id("module path segment")
+
+_parse_import(p *Parser,reexport bool) Import:
  t = p.bump()
  ip = ""
- if p.at(TK_STR): ip = p.bump_str()
+ quoted=p.at(TK_STR)
+ if quoted: ip = p.bump_str()
  else:
   ip = p.expect_id("module path")
   if p.eat(TK_SLASH):
-   part = p.expect_id("module path segment")
+   part = _import_path_segment(p,reexport)
    if !p.at(TK_SLASH): ip = pool.join3(&p.ctx.sp,ip,"/",part)
    else:
     sb = f"{ip}/{part}"
     while p.eat(TK_SLASH):
      sb.push_byte('/')
-     sb.push(p.expect_id("module path segment"))
+     sb.push(_import_path_segment(p,reexport))
     ip = p.ctx.sp.take(&sb)
   if p.at(TK_DOT) && p.peek_kind(1) == TK_IDENT:
    dt = p.bump()
@@ -101,7 +115,32 @@ _parse_import(p *Parser) Import:
  if p.eat(TK_DOT):
   _=p.expect(TK_STAR, "`*`")
   return Import{target=NO path=ip kind=IK_ALL line=t.line col=t.col}
- if p.eat(TK_COLON):
+ if p.at(TK_COLON):
+  sep=p.bump()
+  if p.at(TK_COLON) && sep.start+sep.len==p.cur().start:
+   last=p.bump()
+   if !reexport && !quoted && ip=="std" && p.at_id() && (p.peek_kind(1) in TK_NL,TK_SEMI,TK_EOF,TK_AS):
+    err_fix_at(p.ctx,"E010",p.file,sep.line,sep.col,"use '/' in module paths, as in 'import std/str'",FX_REPLACE,sep.start,"/",last.start+last.len)
+   else:
+    if !quoted && p.at_id() && p.peek_kind(1)==TK_COLON && p.peek_kind(2)==TK_COLON && p.peek(1).start+p.peek(1).len==p.peek(2).start:
+     module=p.bump_str(); _=p.bump(); _=p.bump()
+     head=if reexport: "pub import" else: "import"
+     if p.at_id() && (p.peek_kind(1) in TK_NL,TK_SEMI,TK_EOF):
+      symbol=p.cur().text
+      msg=f"write '{head} {ip}/{module}: {symbol}' to select a module symbol"
+      err_code(p.ctx,"E010",p.file,sep.line,sep.col,p.ctx.sp.take(&msg))
+      return Import{}
+     if p.at(TK_LBRACE):
+      msg=f"write '{head} {ip}/{module}: a, b' to select symbols"
+      err_code(p.ctx,"E010",p.file,sep.line,sep.col,p.ctx.sp.take(&msg))
+      return Import{}
+    msg=if reexport: _PUBLIC_IMPORT_HINT else: "write 'import a/b' for a module or 'import a: b' for a symbol"
+    err_code(p.ctx,"E010",p.file,sep.line,sep.col,msg)
+   return Import{}
+  if p.at(TK_LBRACE):
+   msg=if reexport: _PUBLIC_IMPORT_HINT else: "write 'import a: b, c' to select symbols"
+   err_code(p.ctx,"E010",p.file,p.cur_line(),p.cur_col(),msg)
+   return Import{}
   im = p.ctx.imp_items.len
   while true:
    if !p.at_id():

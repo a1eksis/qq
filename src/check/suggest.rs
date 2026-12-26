@@ -127,8 +127,9 @@ impl Checker<'_> {
 
     pub(super) fn unknown_module(&self, path: &str) -> String {
         let mut msg = format!("unknown module '{path}'");
-        if let Some(sub) = path.strip_prefix("std/") {
-            if let Some(hit) = self.sm.sdk_dir.as_deref().and_then(|base| sdk_module_near(base, sub)) {
+        let sub = path.strip_prefix("std/");
+        if path == "std" || sub.is_some() {
+            if let Some(hit) = sub.zip(self.sm.sdk_dir.as_deref()).and_then(|(sub, base)| sdk_module_near(base, sub)) {
                 msg.push_str(&format!(" (try '{hit}')"));
             } else {
                 msg.push_str(" (list modules with 'qq std')");

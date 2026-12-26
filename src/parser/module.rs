@@ -1,7 +1,7 @@
 use super::Parser;
 use crate::ast::{Arena, Decl, ImportDecl, ImportItems, Module};
 use crate::lexer::{TokKind, Token};
-use crate::span::{DiagBag, FileId, Span};
+use crate::span::{DiagBag, FileId, Fix, Span};
 
 pub fn parse_module(name: String, file: FileId, tokens: &[Token], arena: &mut Arena, diags: &mut DiagBag) -> Module {
     let first_diag = diags.items.len();
@@ -22,8 +22,18 @@ pub fn parse_module(name: String, file: FileId, tokens: &[Token], arena: &mut Ar
         if reexport { p.bump(); }
         if p.at(&TokKind::Import) {
             let errors = p.diags.items.len();
-            imports.push(p.parse_import(reexport));
-            if p.diags.items.len() != errors && !p.at_stmt_end() { p.recover_decl(); }
+            let start = p.cur().span;
+            let import = p.parse_import(reexport);
+            if p.diags.items.len() == errors && reexport && !matches!(import.items, ImportItems::List(_)) {
+                p.diags.error("E012", start, "list the names to re-export after `:`");
+            }
+            if p.diags.items.len() == errors {
+                imports.push(import);
+            } else {
+                // A partial path must not reach the resolver.
+                if let Some(n) = p.after_brace(0) { p.pos += n; }
+                if !p.at_stmt_end() { p.recover_decl(); }
+            }
         } else {
             let attr = if p.at(&TokKind::At) && matches!(&p.peek(1).kind, TokKind::Ident(s) if s == "non_exhaustive") {
                 let at = p.bump().span;
@@ -131,14 +141,22 @@ impl Parser<'_> {
     }
 
     fn parse_import(&mut self, reexport: bool) -> ImportDecl {
+        const PUB_HINT: &str = "write 'pub import a/b: c' to re-export a symbol";
         let start = self.bump().span;
+        let mut quoted = false;
         let mut path = if let TokKind::Str(b) = &self.cur().kind {
+            quoted = true;
             let s = String::from_utf8_lossy(b).into_owned();
             self.bump();
             s
         } else {
             let (mut p, _) = self.expect_ident("module path");
             while self.eat(&TokKind::Slash) {
+                if self.at(&TokKind::LBrace) {
+                    let msg = if reexport { PUB_HINT } else { "write one import per module, as in 'import a/b'" };
+                    self.diags.error("E010", self.cur().span, msg);
+                    break;
+                }
                 p.push('/');
                 p.push_str(&self.expect_ident("module path segment").0);
             }
@@ -152,17 +170,50 @@ impl Parser<'_> {
             self.expect(&TokKind::Star, "`*`");
             (None, ImportItems::All)
         } else if self.eat(&TokKind::Colon) {
-            let mut list = vec![self.expect_ident("imported symbol")];
-            while self.eat(&TokKind::Comma) && !self.at_stmt_end() {
-                list.push(self.expect_ident("imported symbol"));
+            let sep = self.prev_span;
+            if self.at(&TokKind::Colon) && sep.end == self.cur().span.start {
+                let both = Span { end: self.bump().span.end, ..sep };
+                if !reexport && !quoted && path == "std" && matches!(self.cur().kind, TokKind::Ident(_))
+                    && matches!(self.peek(1).kind, TokKind::Newline | TokKind::Semi | TokKind::Eof | TokKind::As)
+                {
+                    self.diags.error_fix("E010", both, "use '/' in module paths, as in 'import std/str'",
+                        Fix { line: 0, at: sep.start as usize, old: "::".into(), new: "/".into() });
+                } else {
+                    let generic = if reexport { PUB_HINT } else { "write 'import a/b' for a module or 'import a: b' for a symbol" };
+                    let hint = if !quoted && let TokKind::Ident(module) = &self.cur().kind
+                        && self.peek(1).kind == TokKind::Colon && self.peek(2).kind == TokKind::Colon
+                        && self.peek(1).span.end == self.peek(2).span.start
+                    {
+                        let module = module.clone();
+                        self.bump();
+                        self.bump();
+                        self.bump();
+                        let head = if reexport { "pub import" } else { "import" };
+                        if let TokKind::Ident(symbol) = &self.cur().kind
+                            && matches!(self.peek(1).kind, TokKind::Newline | TokKind::Semi | TokKind::Eof)
+                        {
+                            Some(format!("write '{head} {path}/{module}: {symbol}' to select a module symbol"))
+                        } else if self.at(&TokKind::LBrace) {
+                            Some(format!("write '{head} {path}/{module}: a, b' to select symbols"))
+                        } else { None }
+                    } else { None };
+                    self.diags.error("E010", both, hint.as_deref().unwrap_or(generic));
+                }
+                (None, ImportItems::None)
+            } else if self.at(&TokKind::LBrace) {
+                let msg = if reexport { PUB_HINT } else { "write 'import a: b, c' to select symbols" };
+                self.diags.error("E010", self.cur().span, msg);
+                (None, ImportItems::None)
+            } else {
+                let mut list = vec![self.expect_ident("imported symbol")];
+                while self.eat(&TokKind::Comma) && !self.at_stmt_end() {
+                    list.push(self.expect_ident("imported symbol"));
+                }
+                (None, ImportItems::List(list))
             }
-            (None, ImportItems::List(list))
         } else {
             (self.eat(&TokKind::As).then(|| self.expect_ident("import alias").0), ImportItems::None)
         };
-        if reexport && !matches!(items, ImportItems::List(_)) {
-            self.diags.error("E012", start, "list the names to re-export after `:`");
-        }
         ImportDecl { path, alias, items, reexport, target: None, span: self.span_from(start) }
     }
 }

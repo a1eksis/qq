@@ -78,3 +78,16 @@ test "skip invalid values and oversized lines, then decode the unterminated fina
  input=bufio.reader_str(data)
  r=report.summarize(&input,recent,"/a")?
  assert(r.n==1 && r.invalid==4 && r.bins[0]==1 && r.p95==0)
+
+test "whole line limit includes LF and CRLF without losing the next record":
+ record = "{\"endpoint\":\"/a\",\"ms\":1}"
+ data = str.buf_new()
+ for ending in ["\n", "\r\n"]:
+  padding = str.repeat(" ", report.LINE_BYTES - record.len - ending.len)
+  data.push(record); data.push(padding); data.push(ending)
+  data.push(record); data.push(padding); data.push(" "); data.push(ending)
+ data.push("{\"endpoint\":\"/a\",\"ms\":7}")
+ input = bufio.reader_str(data)
+ recent uint[5]
+ r = report.summarize(&input,recent,"/a")?
+ assert(r.matched==3 && r.invalid==2 && r.n==3 && r.slowest==7)

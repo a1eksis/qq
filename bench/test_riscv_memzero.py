@@ -9,6 +9,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import struct
 import subprocess
 import tempfile
 
@@ -82,6 +83,30 @@ def check_rv64_shape(objdump: str, exe: Path) -> None:
     assert re.search(r"\bsd\s+zero,.*\(a0\)", body) and re.search(r"\bsb\s+zero,.*\(a0\)", body), body
 
 
+def check_rv32_instruction_refresh(directory: Path) -> None:
+    # Execute the CSR read once, then replace its second byte and execute it as WFI.
+    image = directory / "instruction-refresh.raw"
+    image.write_bytes(struct.pack("<9I",
+                                  0x01C002EF,  # jal t0, probe
+                                  0x00000317,  # auipc t1, 0
+                                  0x01830313,  # addi t1, t1, 24
+                                  0x000300A3,  # sb zero, 1(t1)
+                                  0x0000100F,  # fence.i
+                                  0x008002EF,  # jal t0, probe
+                                  0x00008067,  # ret
+                                  0x10502073,  # probe: csrrs zero, stvec, zero
+                                  0x00028067))  # jr t0
+    try:
+        run_raw_rv32_kernel(image)
+    except AssertionError as error:
+        expected = f"{image.name}: kernel stopped before returning at 0x8000001c: wfi"
+        if str(error) != expected:
+            raise AssertionError(f"expected {expected}, got {error}") from error
+    else:
+        raise AssertionError("RV32 unexpectedly returned after WFI")
+    print("PASS RV32 refreshes instruction bytes after a guest write")
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--qq", type=Path, default=ROOT / "bin/qq")
@@ -115,6 +140,7 @@ def main() -> int:
                 check_rv64_shape(objdump, exe)
             else:
                 assert run_raw_rv32_kernel(exe) == (b"", 0)
+                check_rv32_instruction_refresh(p)
             print(f"PASS {target} canaries at {alignments} alignments and argument effects")
     return 0
 

@@ -29,7 +29,7 @@ _res_err() ImpRes: ImpRes{st=_ST_ERR item=_empty_qm()}
 Scope.reject(a,b str,c str="") uses alloc: err.push(f"{a}{b}{c}")
 
 load_error(ctx *Ctx,msg str) bool uses alloc mem io:
- err_code(ctx,"E001",NO,1,1,ctx.sp.dup(msg))
+ text=ctx.sp.dup(msg); err_code(ctx,"E001",NO,1,1,text)
  false
 
 /// Fast join of an already-normalized directory and `stem + ".qq"` without `norm_path`.
@@ -215,7 +215,7 @@ _pkg_get(ps *PkgState, name str, check_unlocked,root_lookup bool, dc ?*DirCache=
  if sc.len==0 { ps.err=join2(&ps.pp,"canonicalize:",sd); return NO }
  ps.resolved[li].src_dir=sd; ps.resolved[li].src_canon=sc
  li
-_accept_file(sp *Pool, cand str, single_root str, cfg ScopeCfg, sc *Scope, label str, dcan str, stem str, pi uint=NO) AccRes uses io alloc mem:
+_accept_file(sp *Pool, cand str, single_root str, cfg ScopeCfg, sc *Scope, label str, dv uint, stem str, pi uint=NO) AccRes uses io alloc mem:
  k = fs.path_kind(cand)
  if k == fs.PK_MISSING:
   if (single_root.len>0 && !sc.opened.live(sc.ps,pi)) || !sc.opened.accept(cand): return AccRes{st=_ST_NONE}
@@ -223,6 +223,7 @@ _accept_file(sp *Pool, cand str, single_root str, cfg ScopeCfg, sc *Scope, label
   if k == fs.PK_LINK: sc.reject("qqc: symlinked module rejected: ", cand)
   else: sc.reject("qqc: module is not a regular file: ", cand)
   return AccRes{st=_ST_ERR}
+ dcan=if dv>=2: sc.dc.canons[dv-2] else: ""
  pc = if k==fs.PK_MISSING: load_overlay.missing_path(sp,cand,cfg.win) elif dcan.len>0 && stem.len>0: _join_qq(sp,dcan,stem) else: sc.dc.canon(sp,cand)
  if pc.len == 0 { sc.reject("qqc: cannot resolve ", cand); return AccRes{st=_ST_ERR} }
  ok = false
@@ -234,7 +235,7 @@ _accept_file(sp *Pool, cand str, single_root str, cfg ScopeCfg, sc *Scope, label
  AccRes{st=_ST_OK canon=pc}
 
 _probe(sp *Pool, cfg ScopeCfg, sc *Scope, base str, rel str, single_root str, label str, forced str, pr str, pc str, pi uint, in_std bool) ImpRes uses io alloc mem:
- cand = ""; dcan = ""; pstem = ""
+ cand = ""; dv = 0; pstem = ""
  if _ = str.index_of_byte(rel, '/'):
   if pi!=NO && ignored_parent(rel): return _res_none()
   r = if str.ends_with(rel, ".qq"): rel else: join2(sp, rel, ".qq")
@@ -244,10 +245,9 @@ _probe(sp *Pool, cfg ScopeCfg, sc *Scope, base str, rel str, single_root str, la
   dv = _dc_has_qq(sc.dc, base, pstem)
   if dv == 0 && (!sc.opened.active || in_std || (pi!=NO && !sc.opened.live(sc.ps,pi))): return _res_none()
   cand = _join_qq(sp, base, pstem)
-  if dv >= 2: dcan = sc.dc.canons[dv - 2]
-  elif dv==0 && !sc.opened.accept(cand): return _res_none()
+  if dv==0 && !sc.opened.accept(cand): return _res_none()
  if sc.seen.has(cand): return ImpRes{st=_ST_OK item=QMod{canon=cand pkg_idx=NO}}
- ar = _accept_file(sp, cand, single_root, cfg, sc, label, dcan, pstem,pi)
+ ar = _accept_file(sp, cand, single_root, cfg, sc, label, dv, pstem,pi)
  if ar.st == _ST_ERR: return _res_err()
  if ar.st == _ST_NONE: return _res_none()
  ImpRes{st=_ST_OK item=QMod{=forced in_std path=cand canon=ar.canon pkg_root=pr pkg_canon=pc pkg_idx=pi}}
@@ -398,7 +398,7 @@ _load(ctx *Ctx,files *Vec<str>,edits const []Edit,plan *query_cache.Plan,docs co
  q = vec.new<QMod>(); bindings=vec.new<Binding>(); ok=true
  for f in *files:
   np0 = source_path.input(&lsp,f,win)
-  ar=_accept_file(&lsp,np0,"",cfg,&sc,np0,"","")
+  ar=_accept_file(&lsp,np0,"",cfg,&sc,np0,0,"")
   if ar.st!=_ST_OK:
    if ar.st==_ST_NONE: _=load_error(ctx,join2(&lsp,"qqc: cannot read ",np0))
    ok=false; break

@@ -210,29 +210,6 @@ impl Checker<'_> {
         }
     }
 
-    pub(super) fn check_iter_write(&mut self, sc: &mut SCtx, (owner, index): (VarId, Option<usize>), via: Option<TyId>, key: u32, span: Span) {
-        if sc.iter_conflict(owner, index, via) {
-            let msg = format!("cannot mutate '{}' while iterating over it", sc.name_of(owner));
-            self.emit_e130(sc, key, span, msg, None, None);
-        }
-    }
-
-    // q=p can copy a parameter address without creating a borrow edge.
-    // Check the current destinations of q.field[i] after evaluating the RHS.
-    pub(super) fn check_iter_alias(&mut self, arena: &Arena, base: ExprId, sc: &mut SCtx, st: &State, key: u32, span: Span) {
-        let Some(&ExprRes::FieldAccess(_, f)) = self.expr_res.get(&base) else { return };
-        let Expr::Field { base: ptr, .. } = *arena.get_expr(base).0 else { return };
-        let Some(ExprRes::Local(n)) = self.expr_res.get(&ptr) else { return };
-        let Some(v) = sc.lookup(n) else { return };
-        if !st.param_alias.contains(&v) { return; }
-        // An alias cannot prove a disjoint write slot. The direct check reports v if reserved.
-        if sc.iter_conflict(v, None, None) { return; }
-        for (root, whole) in st.pointer_targets(v) {
-            let slot = (whole && self.scalar_storage(base)).then_some(f);
-            self.check_iter_write(sc, (root, slot), None, key, span);
-        }
-    }
-
     pub(super) fn array_view(&self, id: ExprId, dest: TyId) -> bool {
         dest != NO_TY && self.is_ty(id, |t| matches!(t, Ty::Array { .. })) && self.types.is_slice_like(self.types.unwrap_opts(dest))
     }

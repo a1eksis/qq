@@ -594,18 +594,22 @@ f() uses alloc:
     Case("iteration_multi_format_effect", "temporal", "check", "err:E130",
          _COLUMNS.replace('f"{n}"', 'f"{bump(&lines)}"') + _BUMP,
          must_contain=("while iterating",), selfhost_strict=True),
-    *[Case(f"iteration_nested_helper_{field}_values", "temporal", "check", expected,
+    *[Case(f"iteration_nested_helper_{field}_values{suffix}", "temporal", "check", expected,
            f"""import std/vec
 struct Grid: rows,cols,keys,values vec.Vec<uint>
 emit(g *Grid,r,c uint) uses alloc:
- g.{field}.push(r)
+ {guard}g.{field}.push(r)
  g.values.push(c)
 collect(g *Grid) uses alloc:
  for r in g.rows:
-  for c in g.cols:
+  for c in g.{inner}:
    emit(g,r,c)
-""", must_contain=("while iterating",) if expected == "err:E130" else (), selfhost_strict=True)
-      for field, expected in (("keys", "pass"), ("rows", "err:E130"), ("cols", "err:E130"))],
+""", must_contain=("while iterating", f":{site}: note: iteration starts here") if site else (),
+           must_not_contain_re=None if site else r"note: iteration starts here", selfhost_strict=True)
+      for field, inner, suffix, expected, site, guard in (
+          ("keys", "cols", "", "pass", "", ""), ("rows", "cols", "", "err:E130", "7:2", ""),
+          ("cols", "cols", "", "err:E130", "8:3", ""), ("rows", "rows", "_same_field", "err:E130", "8:3", ""),
+          ("rows", "cols", "_unknown_field", "err:E130", "", "if r>0: "))],
     _check("forward_self", _REPORT.replace("text.push(s)", "lines.push(Row{1 1})"), "err:E130"),
     _check("forward_named", _REPORT.replace("write(n=n+1 out=&r.text)", "r.lines.push(Row{n n})"), "err:E130"),
     _check("forward_effect", _REPORT.replace("n=n+1", "n=bump(&r.lines)") + _BUMP, "err:E130"),

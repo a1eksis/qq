@@ -179,7 +179,7 @@ pub(super) struct SCtx {
     pub fn_has_mem: bool,
     pub skip_send: bool,
     pub loops: Vec<LoopEdges>,
-    pub iter_owners: Vec<(IndexRoot, Option<TyId>)>,
+    pub iter_owners: Vec<(IndexRoot, Option<TyId>, Span)>,
     pub match_owners: Vec<(VarId, bool)>, // borrowed payload, const source
     pub index_roots: Vec<IndexRoot>,
     pub reserving: bool,
@@ -247,15 +247,17 @@ impl Checker<'_> {
     pub(super) fn emit_e132(&mut self, sc: &mut SCtx, key: u32, span: Span, msg: String) {
         if sc.seen_e132.insert(key) { self.diags.error("E132", span, msg); }
     }
-
-
     pub(super) fn invalidate_owner(&mut self, sc: &mut SCtx, st: &mut State, owner: VarId, skip: Option<VarId>, key: u32, span: Span) {
         if !st.intra.is_empty() && skip.is_some() && skip != Some(owner) { self.intra_invalidate_off(st, owner, usize::MAX, 0, usize::MAX, false, Some(span)); }
         self.invalidate_field(sc, st, (owner, None), skip.map(|v| Writer::Local(v, None)), key, span, None, false, None);
     }
-
     #[allow(clippy::too_many_arguments)]
     pub(super) fn invalidate_field(&mut self, sc: &mut SCtx, st: &mut State, (owner, index): IndexRoot,
+        writer: Option<Writer>, key: u32, span: Span, field: Option<usize>, implicit: bool, arg: Option<WriteArg<'_>>) {
+        self.invalidate_write(sc, st, (owner, index.into()), writer, key, span, field, implicit, arg);
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn invalidate_write(&mut self, sc: &mut SCtx, st: &mut State, (owner, index): (VarId, super::safety::WriteIndex),
         writer: Option<Writer>, key: u32, span: Span, field: Option<usize>, implicit: bool, arg: Option<WriteArg<'_>>) {
         let via = arg.map(|a| a.0);
         if let Some(&(_, readonly)) = sc.match_owners.iter().find(|(v, _)| *v == owner) {
@@ -265,7 +267,7 @@ impl Checker<'_> {
             return;
         }
         if !sc.iter_owners.is_empty() { self.check_iter_write(sc, (owner, index), via, key, span); }
-        let conflict = |(v, slot): IndexRoot| v == owner && slot.zip(index).is_none_or(|(a, b)| a == b);
+        let conflict = |(v, slot): IndexRoot| v == owner && slot.zip(index.slot).is_none_or(|(a, b)| a == b);
         if sc.index_roots.iter().copied().any(conflict) {
             let context = if sc.auto.callback.is_some() { "a closure call" } else { "indexing or assignment" };
             let msg = format!("cannot mutate '{}' while its address is needed for {context}", sc.name_of(owner));
@@ -322,14 +324,14 @@ impl Checker<'_> {
         if !st.intra.is_empty() && !self.in_ar_place(arena, &sum.is_ar, target) && !self.ty_has_ar_expr(&sum.has_ar, target) { self.intra_invalidate_target(arena, target, false, sum, sc, st, span); }
         // A completed element store selects its container. Keep enclosing indices pinned.
         let index = if !sc.index_roots.is_empty() {
-            self.index_slot(arena, target, sc, st, false).map(|s| s.1)
-        } else if sc.iter_owners.is_empty() { None } else {
-            self.index_slot(arena, indexed.unwrap_or(target), sc, st, true).map(|s| s.1)
-                .or_else(|| if assignment { self.scalar_write_slot(arena, target) } else { self.iter_forward(arena, sum, sc, Some(target), key) })
-        };
+            self.index_slot(arena, target, sc, st, false).map(|s| s.1).into()
+        } else if sc.iter_owners.is_empty() { Default::default() }
+        else if let Some((_, slot)) = self.index_slot(arena, indexed.unwrap_or(target), sc, st, true) { Some(slot).into() }
+        else if assignment { self.scalar_write_slot(arena, target).into() }
+        else { self.iter_forward(arena, sum, sc, Some(target), key) };
         if !st.fields.is_empty() || st.param_views != 0 {
             let field = self.write_slot(arena, target, indexed, sum, sc, st);
-            if let Some((v, f)) = field { return self.invalidate_field(sc, st, (v, index), None, key, span, Some(f), false, None); }
+            if let Some((v, f)) = field { return self.invalidate_write(sc, st, (v, index), None, key, span, Some(f), false, None); }
         }
         let projection = self.cursor_write(arena, target, key, sum, sc, st);
         // Use the parameter type before peeling '&' to distinguish p from &rows[i].
@@ -344,18 +346,18 @@ impl Checker<'_> {
             }
             if let Some(ExprRes::SelfField(..)) = self.expr_res.get(&target) {
                 st.invalidate_param_views(None, Some(span));
-                if let Some(sv) = sc.self_vid { self.invalidate_field(sc, st, (sv, index), None, key, span, projection, false, None); }
+                if let Some(sv) = sc.self_vid { self.invalidate_write(sc, st, (sv, index), None, key, span, projection, false, None); }
                 return;
             }
             if let Some(ExprRes::WithField(wn, ..)) = self.expr_res.get(&target) {
                 st.invalidate_param_views(None, Some(span));
                 let vid = sc.with_roots.get(wn).and_then(|w| w.vid).or_else(|| sc.lookup(wn));
-                if let Some(v) = vid { self.invalidate_vid_deep(sc, st, (v, None), (derefed, None, None, false), None, key, span); }
+                if let Some(v) = vid { self.invalidate_vid_deep(sc, st, (v, Default::default()), (derefed, None, None, false), None, key, span); }
                 return;
             }
             if let Some(ExprRes::Capture(ci, _)) = self.expr_res.get(&target) {
                 st.invalidate_param_views(None, Some(span));
-                if let Some(&v) = sc.cap_vids.get(*ci) { self.invalidate_vid_deep(sc, st, (v, None), (derefed || via_idx, None, None, false), None, key, span); }
+                if let Some(&v) = sc.cap_vids.get(*ci) { self.invalidate_vid_deep(sc, st, (v, Default::default()), (derefed || via_idx, None, None, false), None, key, span); }
                 return;
             }
             let mut write_item = |id: ExprId| {
@@ -415,7 +417,7 @@ impl Checker<'_> {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn invalidate_vid_deep(&mut self, sc: &mut SCtx, st: &mut State, (v, index): IndexRoot,
+    fn invalidate_vid_deep(&mut self, sc: &mut SCtx, st: &mut State, (v, index): (VarId, super::safety::WriteIndex),
         (expand_borrows, via, field, views): (bool, Option<WriteArg<'_>>, Option<usize>, bool), guard: Option<VarId>, key: u32, span: Span) {
         if st.param_roots != 0 && (expand_borrows || st.param_alias.contains(&v) || st.retained.contains(&v)) {
             let keep = self.keeps_row(st, v, key).then_some(v);
@@ -428,7 +430,7 @@ impl Checker<'_> {
                 self.invalidate_field(sc, st, (o, None), Some(Writer::Local(v, guard)), key, span, None, false, via);
             }
         }
-        self.invalidate_field(sc, st, (v, index), None, key, span, field, false, None);
+        self.invalidate_write(sc, st, (v, index), None, key, span, field, false, None);
     }
 
     pub(super) fn invalidate_target_arena(&self, arena: &Arena, sum: &super::safety_sum::SafetySummaries, sc: &SCtx, st: &mut State, target: ExprId, span: Span) {

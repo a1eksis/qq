@@ -1,9 +1,26 @@
 use super::*;
 use super::super::fstr::may_exit;
 
+#[derive(Clone, Copy, Default)]
+pub(in super::super) struct WriteIndex {
+    pub slot: Option<usize>,
+    // A verified field conflict survives the whole-owner fallback for diagnostics.
+    blocked: Option<(VarId, usize)>,
+}
+
+impl From<Option<usize>> for WriteIndex {
+    fn from(slot: Option<usize>) -> Self { Self { slot, blocked: None } }
+}
+
 impl Checker<'_> {
     // Keep the caller's owner as we follow the helper's parameter through wrappers.
-    pub(in super::super) fn iter_forward(&self, a: &Arena, sum: &SafetySummaries, sc: &SCtx, mut id: Option<ExprId>, key: u32) -> Option<usize> {
+    pub(in super::super) fn iter_forward(&self, a: &Arena, sum: &SafetySummaries, sc: &SCtx, id: Option<ExprId>, key: u32) -> WriteIndex {
+        let mut blocked = None;
+        let slot = self.iter_forward_slot(a, sum, sc, id, key, &mut blocked);
+        WriteIndex { slot, blocked }
+    }
+
+    fn iter_forward_slot(&self, a: &Arena, sum: &SafetySummaries, sc: &SCtx, mut id: Option<ExprId>, key: u32, blocked: &mut Option<(VarId, usize)>) -> Option<usize> {
         let owner = if let Some(p) = id {
             let ExprRes::Local(n) = self.expr_res.get(&p)? else { return None };
             sc.lookup(n)?
@@ -63,7 +80,10 @@ impl Checker<'_> {
                 };
                 // Check each distinct run here. The caller checks the final field.
                 if let Some(prev) = slot.replace(next)
-                    && prev != next && sc.iter_conflict(owner, Some(prev), None) { return None; }
+                    && prev != next && sc.iter_conflict(owner, Some(prev), None) {
+                    *blocked = Some((owner, prev));
+                    return None;
+                }
             }
             return slot;
         }
@@ -100,10 +120,44 @@ impl Checker<'_> {
         Some((fid, target))
     }
 
+    pub(in super::super) fn check_iter_write(&mut self, sc: &mut SCtx, (owner, index): (VarId, WriteIndex), via: Option<TyId>, key: u32, span: Span) {
+        let site = {
+            let mut sites = sc.iter_sites(owner, index.slot, via);
+            let Some(last) = sites.next_back() else { return };
+            match index.blocked {
+                Some((root, field)) if root == owner => sc.iter_sites(owner, Some(field), via).next_back(),
+                _ if index.slot.is_some() || sites.all(|s| s.file == last.file && s.start == last.start) => Some(last),
+                _ => None,
+            }
+        };
+        if sc.seen_e130.insert(key) {
+            self.diags.error("E130", span, format!("cannot mutate '{}' while iterating over it", sc.name_of(owner)));
+            self.diags.items.last_mut().unwrap().origin = site.map(|span| crate::span::EffectOrigin {
+                span, reason: "iteration starts here".into(), chain: Vec::new(),
+            });
+        }
+    }
+
+    // q=p can copy a parameter address without creating a borrow edge.
+    // Check the current destinations of q.field[i] after evaluating the RHS.
+    pub(in super::super) fn check_iter_alias(&mut self, arena: &Arena, base: ExprId, sc: &mut SCtx, st: &State, key: u32, span: Span) {
+        let Some(&ExprRes::FieldAccess(_, f)) = self.expr_res.get(&base) else { return };
+        let Expr::Field { base: ptr, .. } = *arena.get_expr(base).0 else { return };
+        let Some(ExprRes::Local(n)) = self.expr_res.get(&ptr) else { return };
+        let Some(v) = sc.lookup(n) else { return };
+        if !st.param_alias.contains(&v) { return; }
+        // An alias cannot prove a disjoint write slot. The direct check reports v if reserved.
+        if sc.iter_conflict(v, None, None) { return; }
+        for (root, whole) in st.pointer_targets(v) {
+            let slot = (whole && self.scalar_storage(base)).then_some(f);
+            self.check_iter_write(sc, (root, slot.into()), None, key, span);
+        }
+    }
+
     // The value of a joined buffer has no borrow edge back to its storage.
     // Reserve the places selected by result tails, without borrowing the condition.
-    fn iter_choices(&self, a: &Arena, stmt: &Stmt, sc: &mut SCtx, data: (&SafetySummaries, &State), selected: bool, mut slot: Option<usize>) {
-        let (sum, st) = data;
+    fn iter_choices(&self, a: &Arena, stmt: &Stmt, sc: &mut SCtx, data: (&SafetySummaries, &State, Span), selected: bool, mut slot: Option<usize>) {
+        let (sum, st, site) = data;
         let mut root = None;
         if let Stmt::Expr(id) = *stmt {
             let mut cur = id;
@@ -159,30 +213,30 @@ impl Checker<'_> {
                             && !st.arena_borrows.contains_key(&v) && !st.glob_alias.contains_key(&v)).then_some((v, slot?))
                     });
                     if let Some((v, f)) = pinned && owners.contains(&v) {
-                        sc.iter_owners.push(((v, Some(f)), None));
+                        sc.iter_owners.push(((v, Some(f)), None, site));
                         return;
                     }
                 }
-                sc.iter_owners.extend(owners.into_iter().map(|v| ((v, None), None)));
+                sc.iter_owners.extend(owners.into_iter().map(|v| ((v, None), None, site)));
             }
             _ => {}
         }
     }
 
     // Reserve the container for the loop, then bind the element like an indexed read.
-    pub(super) fn element_owners(&self, arena: &Arena, iter: ExprId, elem: Option<TyId>, sum: &SafetySummaries, sc: &mut SCtx, st: &State) -> OwnerPair {
+    pub(super) fn element_owners(&self, arena: &Arena, (iter, site): (ExprId, Span), elem: Option<TyId>, sum: &SafetySummaries, sc: &mut SCtx, st: &State) -> OwnerPair {
         let ty = self.expr_ty[iter.0 as usize];
         let place = ty != NO_TY && (matches!(self.types.get(ty), Ty::Array { .. }) || self.vec_buf_elem(ty).is_some());
         let mut own = self.expr_owners(arena, iter, sum, sc, st);
         if place { self.collect_place_owners(arena, iter, sum, sc, st, &mut own.0); }
         // Copying a numeric row does not borrow its vector. Pin only the field.
         if own.0.len() == 1 && let Some((v, f)) = self.index_slot(arena, iter, sc, st, true) && own.0.contains(&v) {
-            sc.iter_owners.push(((v, Some(f)), None));
+            sc.iter_owners.push(((v, Some(f)), None, site));
             return Default::default();
         }
-        self.iter_choices(arena, &Stmt::Expr(iter), sc, (sum, st), false, None);
+        self.iter_choices(arena, &Stmt::Expr(iter), sc, (sum, st, site), false, None);
         let copy = elem.filter(|&t| self.copied_pointer(t));
-        sc.iter_owners.extend(own.0.iter().map(|&root| ((root, None), copy.filter(|_| root & SLICE_PARAM != 0))));
+        sc.iter_owners.extend(own.0.iter().map(|&root| ((root, None), copy.filter(|_| root & SLICE_PARAM != 0), site)));
         if elem.is_some_and(|t| self.copied_row(t)) {
             if place {
                 own.0.clear();
@@ -311,8 +365,12 @@ impl Checker<'_> {
 
 impl SCtx {
     pub(in super::super) fn iter_conflict(&self, owner: VarId, index: Option<usize>, via: Option<TyId>) -> bool {
-        self.iter_owners.iter().any(|&((v, slot), copy)|
-            v == owner && slot.zip(index).is_none_or(|(a, b)| a == b) && (via.is_none() || via != copy)
+        self.iter_sites(owner, index, via).next().is_some()
+    }
+
+    fn iter_sites(&self, owner: VarId, index: Option<usize>, via: Option<TyId>) -> impl DoubleEndedIterator<Item = Span> + '_ {
+        self.iter_owners.iter().filter_map(move |&((v, slot), copy, site)|
+            (v == owner && slot.zip(index).is_none_or(|(a, b)| a == b) && (via.is_none() || via != copy)).then_some(site)
         )
     }
 }

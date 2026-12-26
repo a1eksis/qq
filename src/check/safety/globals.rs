@@ -418,7 +418,7 @@ impl Checker<'_> {
                 for &o in bs { if is_global_owner(o) && !owners.contains(&o) { owners.push(o); } }
             }
             for &(o, _) in &sc.index_roots { if is_global_owner(o) && !owners.contains(&o) { owners.push(o); } }
-            for &((o, _), _) in &sc.iter_owners { if is_global_owner(o) && !owners.contains(&o) { owners.push(o); } }
+            for &((o, _), _, _) in &sc.iter_owners { if is_global_owner(o) && !owners.contains(&o) { owners.push(o); } }
             if !owners.contains(&GLOBAL_ANY) { owners.push(GLOBAL_ANY); }
         } else {
             let mut m = mask;

@@ -19,6 +19,7 @@ use super::safety_state::*;
 use super::safety_sum::*;
 use super::safety_util::*;
 use super::*;
+pub(super) use loops::WriteIndex;
 
 struct LoopParts<'b> {
     sid: StmtId,
@@ -308,7 +309,7 @@ impl Checker<'_> {
                     self.emit_e123(sc, *iter, span, "cannot move owning element out of iterator in 'for' (use '.iter_ref()' to borrow, '.into_iter()' to consume, or index with '&')".into());
                 }
                 let mark = sc.iter_owners.len();
-                let iown = self.element_owners(arena, *iter, elem, sum, sc, st);
+                let iown = self.element_owners(arena, (*iter, span), elem, sum, sc, st);
                 self.safety_loop(arena, &LoopParts { sid, cond: None, vars: [Some(var), idx_var.as_deref()], v0_esc: ie, v0_pa: ipa, v0_owners: iown, filter: *filter, invs, body }, sum, sc, st);
                 sc.iter_owners.truncate(mark);
             }

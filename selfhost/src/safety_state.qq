@@ -320,11 +320,11 @@ emit_e130(sc *SCtx, key, fi, ln, col uint, msg str, mutation SourceLoc, view uin
  err_fix_at(sc.sm.ctx,"E130",fi,ln,col,msg,FX_NONE,0,"",mutation=mutation,binding=site)
 emit_e132(sc *SCtx, key, fi, ln, col uint, msg str) uses alloc mem io { if set_has_add(&sc.seen_e132, key) { err_code(sc.sm.ctx, "E132", fi, ln, col, msg) } }
 
-invalidate_owner(sc *SCtx, st *State, own, skip, key, fi, ln, col uint, implicit bool=false,index uint=0,slice_id uint=NO,field uint=0) uses alloc mem io:
+invalidate_owner(sc *SCtx, st *State, own, skip, key, fi, ln, col uint, implicit bool=false,index ?safety_index.WriteIndex=none,slice_id uint=NO,field uint=0) uses alloc mem io:
  if st.intra_e.len > 0 && skip != NO && skip != own: safety_intra.invalidate_off(st, own, NO, 0, NO, false, SourceLoc{fi ln col})
  _invalidate_field(sc,st,own,skip,key,fi,ln,col,field,implicit,index,slice_id=slice_id)
 
-_invalidate_field(sc *SCtx,st *State,own,skip,key,fi,ln,col,field uint,implicit bool=false,index uint=0,via uint=NO,guard_vid uint=NO,slice_id uint=NO) uses alloc mem io:
+_invalidate_field(sc *SCtx,st *State,own,skip,key,fi,ln,col,field uint,implicit bool=false,index ?safety_index.WriteIndex=none,via uint=NO,guard_vid uint=NO,slice_id uint=NO) uses alloc mem io:
  safety_field.forget_storage(st,own)
  safety_split.invalidate_records(sc,st,own,skip,field)
  for i..sc.match_own.len:
@@ -333,8 +333,8 @@ _invalidate_field(sc *SCtx,st *State,own,skip,key,fi,ln,col,field uint,implicit 
   if p.readonly && sc.sm.seen_e114.has(key & ~(1<<30)): return
   msg=if p.readonly: "cannot move or mutate a borrowed owning payload" else: "cannot move or mutate an owning payload through an enum pointer"
   emit_e123(sc,key,fi,ln,col,msg); return
- if sc.iter_own.len>0: safety_index.check_iter_write(sc,own,index,via,key,fi,ln,col)
- if sc.idx_own.len>sc.idx_base && reserve.conflict(sc,own,index,key,fi,ln,col): return
+ if sc.iter_own.len>0: safety_index.check_iter_write(sc,own,index ?? safety_index.WriteIndex{},via,key,fi,ln,col)
+ if sc.idx_own.len>sc.idx_base && reserve.conflict(sc,own,if w=index: w.field else: 0,key,fi,ln,col): return
  sp = (own & SLICE_PARAM) != 0
  if sp && safety_index.copied_ptr(sc.sm, via): return
  raw = own & (~(SLICE_PARAM | ROW_TABLE))
@@ -353,7 +353,7 @@ invalidate_arena_owner(st *State, own uint, fi uint=0, ln uint=0, col uint=0, sk
   e = st.arena[i]
   if e.src != own && e.src != skip && e.own == own: _=state_set_inv(st, e.src, invalidated(own,fi,ln,col), true)
 
-invalidate_vid_deep(sc *SCtx, st *State, v uint, expand bool, key, fi, ln, col uint, via uint=NO, field uint=0, index uint=0, guard_vid uint=NO, view_slot bool=false) uses alloc mem io:
+invalidate_vid_deep(sc *SCtx, st *State, v uint, expand bool, key, fi, ln, col uint, via uint=NO, field uint=0, index ?safety_index.WriteIndex=none, guard_vid uint=NO, view_slot bool=false) uses alloc mem io:
  if st.param_roots!=0 && (expand || (v<st.flags.len && (st.flags[v]&(FL_PAL|FL_STORED))!=0)): safety_rows.invalidate(sc,st,v,fi,ln,col,key)
  if expand && st.borrows.len > 0 && v < st.flags.len && (st.flags[v] & FL_EDGED) != 0:
   m = sc.tmp_u.len
@@ -374,7 +374,7 @@ invalidate_target(sc *SCtx, st *State, target, key, fi, ln, col uint, via uint=N
  if st.arena.len>0 && safety_field.mutates_storage(sm,target): invalidate_target_arena(sc,st,target,fi,ln,col)
  if st.intra_e.len>0 && !safety_sum.in_ar_place(sm,&sc.sum.is_ar,target) && !safety_sum.ty_has_ar_expr(sm,&sc.sum.has_ar,target): safety_intra.invalidate_target(sc,target,false,st,fi,ln,col)
  if !sc.splits.string_input && sc.idx_own.len==0 && sc.iter_own.len==0 && sc.match_own.len==0 && st.borrows.len==0 && st.intra_e.len==0 && sc.dl.string_records.len==0 && sc.dl.pointer_slots.len==0: return
- cur=target; derefed=false; via_idx=false; index=0
+ cur=target; derefed=false; via_idx=false; index=safety_index.WriteIndex{}
  if sc.idx_own.len>sc.idx_base || sc.iter_own.len>0: index,via=safety_index.reserved_slot(sc,st,target,via,key,fi,ln,col)
  root,field=safety_rows.write_slot(sc,st,target,key)
  if field!=0 { _invalidate_field(sc,st,root,NO,key,fi,ln,col,field,index=index); return }

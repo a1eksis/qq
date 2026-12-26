@@ -11,7 +11,7 @@ index_slot(sc *SCtx,st *State,id uint,iter bool=false) (uint,uint):
  safety_field.slot(sc,st,id,iter)
 
 // A completed element store selects its container. Keep enclosing indices pinned.
-reserved_slot(sc *SCtx,st *State,id,via,key,fi,ln,col uint) (uint,uint) uses alloc mem io:
+reserved_slot(sc *SCtx,st *State,id,via,key,fi,ln,col uint) (WriteIndex,uint) uses alloc mem io:
  iter=sc.idx_own.len==sc.idx_base; store=key==(id|(1<<30))
  target=id
  if sc.iter_own.len>0 && store:
@@ -23,12 +23,14 @@ reserved_slot(sc *SCtx,st *State,id,via,key,fi,ln,col uint) (uint,uint) uses all
    if iter: target=base
  _,field=index_slot(sc,st,target,iter)
  if iter && field==0:
-  if store: field=safety_cursor.scalar_write_slot(sc.sm,id)
-  else: field=safety_loop.forwarded(sc,id,key)
- (field,via)
+  if !store: return (safety_loop.forwarded(sc,id,key),via)
+  field=safety_cursor.scalar_write_slot(sc.sm,id)
+ (WriteIndex{field=field},via)
 
 // The pointer copied by a loop can update its pointee without writing the incoming slice.
-struct IterRoot: root, field, copy uint
+struct IterRoot: root, field, copy uint; site SourceLoc
+
+struct WriteIndex: field, blocked_root, blocked_field uint
 
 // A write through a scalar offset still uses the original local pointer.
 offset_local(sm *Sema,id,via uint) uint:
@@ -45,15 +47,29 @@ copied_ptr(sm *Sema, ty uint) bool:
  while base != NO && sm.is_ptr(base): base = sm.tys[base].a
  base != NO && (sm.tys[base].kind in K_INT, K_FLOAT, K_BOOL)
 
+_iter_matches(e const *IterRoot,root,field,via uint) bool:
+ e.root==root && (e.field==0 || field==0 || e.field==field) && (via==NO || e.copy!=via)
+
 iter_conflict(sc *SCtx,root,field,via uint) bool:
- for e in sc.iter_own:
-  if e.root==root && (e.field==0 || field==0 || e.field==field) && (via==NO || e.copy!=via): return true
+ for i..sc.iter_own.len: if _iter_matches(&sc.iter_own[i],root,field,via): return true
  false
 
-check_iter_write(sc *SCtx,root,field,via,key,fi,ln,col uint) uses alloc mem io:
- if !iter_conflict(sc,root,field,via): return
+check_iter_write(sc *SCtx,root uint,write WriteIndex,via,key,fi,ln,col uint) uses alloc mem io:
+ found=false; site=SourceLoc{}
+ field=if write.blocked_root==root && write.blocked_field!=0: write.blocked_field else: write.field
+ for i..sc.iter_own.len:
+  e=&sc.iter_own[sc.iter_own.len-1-i]
+  if !_iter_matches(e,root,write.field,via): continue
+  found=true
+  if field!=0:
+   if !_iter_matches(e,root,field,via): continue
+   site=e.site; break
+  if site.line==0: site=e.site
+  elif site.file!=e.site.file || site.line!=e.site.line || site.col!=e.site.col { site=SourceLoc{}; break }
+ if !found || !safety_util.set_has_add(&sc.seen_e130,key): return
  nm=lname(sc,root)
- emit_e130(sc,key,fi,ln,col,trust { pool.join3(&sc.sm.ctx.sp,"cannot mutate '",nm,"' while iterating over it") },SourceLoc{})
+ msg=trust { pool.join3(&sc.sm.ctx.sp,"cannot mutate '",nm,"' while iterating over it") }
+ err_fix_at(sc.sm.ctx,"E130",fi,ln,col,msg,FX_NONE,0,"",origin=site,origin_reason="iteration starts here")
 
 // q=p can copy a parameter address without creating a borrow edge.
 // Check the current destinations of q.field[i] after evaluating the RHS.
@@ -68,7 +84,7 @@ check_iter_alias(sc *SCtx,st *State,id,key,fi,ln,col uint) uses alloc mem io:
   if p.src!=v || p.field<safety_pointer.PTR_ADDRESS || p.own==v: continue
   whole=p.field==safety_pointer.PTR_ADDRESS && p.via.pid==0
   slot=if whole && safety_field.scalar_storage(sm,ei.ty): ei.r2+1 else: 0
-  check_iter_write(sc,p.own,slot,NO,key,fi,ln,col)
+  check_iter_write(sc,p.own,WriteIndex{field=slot},NO,key,fi,ln,col)
 
 _has_const_view(sm *Sema, ty uint, seen *Vec<uint>, indirect bool) bool uses alloc:
  if ty == NO || ty == T_ERR || safety_util.has_u(seen, ty): return false

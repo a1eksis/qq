@@ -6,67 +6,69 @@ mark_born(sc *SCtx, v uint) { if sc.cloop > 0 && v < sc.born.len && sc.born[v] =
 _value(sm *Sema,ty uint) bool: ty==T_STR || safety_field.numeric_element(sm,ty,true)
 
 // Keep the caller's owner as we follow the helper's parameter through wrappers.
-forwarded(sc *SCtx,id,key uint) uint:
+forwarded(sc *SCtx,id,key uint) safety_index.WriteIndex:
+ fallback=safety_index.WriteIndex{}
  sm=sc.sm; ctx=sm.ctx; call=key^(1<<30)
- if call>=ctx.exprs.len || (id!=NO && !(sm.einfo[id].rk in RK_LOCAL,RK_SELF)): return 0
+ if call>=ctx.exprs.len || (id!=NO && !(sm.einfo[id].rk in RK_LOCAL,RK_SELF)): return fallback
  root=if id!=NO && sm.einfo[id].rk==RK_LOCAL: sm.einfo[id].r1 else: sc.self_vid
- if root==NO: return 0
+ if root==NO: return fallback
  // A wrapper has just one successor. Doubling checkpoints catch short cycles early.
  checkpoint=NO
  for step in 1..=sm.fns.len:
   ce=&ctx.exprs[call]
-  if ce.kind!=EK_CALL: return 0
+  if ce.kind!=EK_CALL: return fallback
   ci=&sm.einfo[ce.a]; method=ci.rk==RK_METHOD
   if method:
-   if (if ci.r2==1: id!=NO else: ctx.exprs[ce.a].a!=id): return 0
-  elif ci.rk!=RK_FN || id==NO: return 0
+   if (if ci.r2==1: id!=NO else: ctx.exprs[ce.a].a!=id): return fallback
+  elif ci.rk!=RK_FN || id==NO: return fallback
   fid=ci.r1; f=&sm.fns[fid]
-  if fid==checkpoint: return 0
+  if fid==checkpoint: return fallback
   if (step&(step-1))==0: checkpoint=fid
-  if method!=(f.recv!=NO) || f.ret!=T_VOID || f.has_trust || f.has_arena_trust: return 0
-  if f.body_n==0 || f.req_n!=0 || f.ens_n!=0: return 0
+  if method!=(f.recv!=NO) || f.ret!=T_VOID || f.has_trust || f.has_arena_trust: return fallback
+  if f.body_n==0 || f.req_n!=0 || f.ens_n!=0: return fallback
   checked=((f.decl_eff|f.inf_eff)&EFF_MEM)==0
-  if !checked && (step>1 || f.body_n>1): return 0
+  if !checked && (step>1 || f.body_n>1): return fallback
   ps=f.par_s; pn=f.par_n; bs=f.body_s; n=f.body_n
   param=NO
   for i..pn:
    ty=sm.fparams[ps+i].ty
    if _value(sm,ty): continue
-   if method || param!=NO || ty==NO || !sm.is_ptr(ty): return 0
+   if method || param!=NO || ty==NO || !sm.is_ptr(ty): return fallback
    param=i
-  if !method && (param==NO || !_matches(sm,call,id,param)): return 0
+  if !method && (param==NO || !_matches(sm,call,id,param)): return fallback
   // Scalar updates cannot replace a reserved container. Whole roots still conflict.
-  if checked && method && sc.sum.scalar_receiver(fid): return safety_cursor.ADVANCE
+  if checked && method && sc.sum.scalar_receiver(fid): return safety_index.WriteIndex{field=safety_cursor.ADVANCE}
   slot=0
   for i in bs..bs+n:
    stmt=&ctx.stmts[ctx.ids[i]]
-   if stmt.kind!=SK_EXPR || (n>1 && sm.einfo[stmt.a].ty!=T_VOID): return 0
+   if stmt.kind!=SK_EXPR || (n>1 && sm.einfo[stmt.a].ty!=T_VOID): return fallback
    inner=stmt.a
    g,target=_operand(sm,inner)
-   if g==NO: return 0
+   if g==NO: return fallback
    member=sm.fns[g].recv!=NO
    if checked && n==1 && sm.fns[g].is_priv:
     same=if target==NO: method && member
     elif method: sm.einfo[target].rk==RK_SELF
     else: sm.einfo[target].rk==RK_LOCAL && sm.einfo[target].r1==param
     if same { call=inner; id=target; break }
-   if target==NO: return 0
+   if target==NO: return fallback
    if !member:
-    if ctx.exprs[target].kind!=EK_ADDROF: return 0
+    if ctx.exprs[target].kind!=EK_ADDROF: return fallback
     target=ctx.exprs[target].a
-   if !safety_field.scalar_storage(sm,sm.einfo[target].ty,true): return 0
+   if !safety_field.scalar_storage(sm,sm.einfo[target].ty,true): return fallback
    if method:
-    if !safety_cursor.self_field(sm,target): return 0
+    if !safety_cursor.self_field(sm,target): return fallback
    else:
-    if sm.einfo[target].rk!=RK_FIELD: return 0
+    if sm.einfo[target].rk!=RK_FIELD: return fallback
     base=&sm.einfo[ctx.exprs[target].a]
-    if base.rk!=RK_LOCAL || base.r1!=param: return 0
+    if base.rk!=RK_LOCAL || base.r1!=param: return fallback
    next=sm.einfo[target].r2+1
    // Check each distinct run here. The caller checks the final field.
-   if slot!=0 && slot!=next && safety_index.iter_conflict(sc,root,slot,NO): return 0
+   if slot!=0 && slot!=next && safety_index.iter_conflict(sc,root,slot,NO):
+    return safety_index.WriteIndex{blocked_root=root blocked_field=slot}
    slot=next
-  if slot!=0: return slot
- 0
+  if slot!=0: return safety_index.WriteIndex{field=slot}
+ fallback
 
 _matches(sm *Sema,call,id,param uint) bool:
  ctx=sm.ctx; ce=&ctx.exprs[call]
@@ -99,28 +101,28 @@ _operand(sm *Sema,call uint) (uint,uint):
  (fid,field)
 
 // A joined buffer value lacks an edge to its storage. Walk only result tails.
-_choice_tail(sc *SCtx,st *State,s,n,slot uint) uses alloc:
+_choice_tail(sc *SCtx,st *State,s,n,slot uint,site SourceLoc) uses alloc:
  if n==0 || safety_util.block_exits(sc.sm,s,n-1): return
  ctx=sc.sm.ctx; tail=ctx.stmts[ctx.ids[s+n-1]]
- if tail.kind==SK_EXPR: _choices(sc,st,tail.a,true,slot)
- elif tail.kind==SK_IF: _if_choices(sc,st,tail.a,slot)
- elif tail.kind==SK_MATCH: _match_choices(sc,st,tail.b,tail.c,slot)
- elif tail.kind==SK_TRUST: _choice_tail(sc,st,tail.a,tail.b,slot)
+ if tail.kind==SK_EXPR: _choices(sc,st,tail.a,true,slot,site)
+ elif tail.kind==SK_IF: _if_choices(sc,st,tail.a,slot,site)
+ elif tail.kind==SK_MATCH: _match_choices(sc,st,tail.b,tail.c,slot,site)
+ elif tail.kind==SK_TRUST: _choice_tail(sc,st,tail.a,tail.b,slot,site)
 
-_if_choices(sc *SCtx,st *State,id,slot uint) uses alloc:
+_if_choices(sc *SCtx,st *State,id,slot uint,site SourceLoc) uses alloc:
  ctx=sc.sm.ctx; d=ctx.ifs[id]
- _choice_tail(sc,st,d.th_s,d.th_n,slot)
+ _choice_tail(sc,st,d.th_s,d.th_n,slot,site)
  for i..d.el_n:
   el=ctx.elifs[d.el_s+i]
-  _choice_tail(sc,st,el.b_s,el.b_n,slot)
- _choice_tail(sc,st,d.eb_s,d.eb_n,slot)
+  _choice_tail(sc,st,el.b_s,el.b_n,slot,site)
+ _choice_tail(sc,st,d.eb_s,d.eb_n,slot,site)
 
-_match_choices(sc *SCtx,st *State,start,n,slot uint) uses alloc:
+_match_choices(sc *SCtx,st *State,start,n,slot uint,site SourceLoc) uses alloc:
  for i..n:
   arm=sc.sm.ctx.arms[start+i]
-  _choice_tail(sc,st,arm.b_s,arm.b_n,slot)
+  _choice_tail(sc,st,arm.b_s,arm.b_n,slot,site)
 
-_choices(sc *SCtx,st *State,id uint,selected bool,slot uint) uses alloc:
+_choices(sc *SCtx,st *State,id uint,selected bool,slot uint,site SourceLoc) uses alloc:
  sm=sc.sm; ctx=sm.ctx; cur=id
  while true:
   ex=ctx.exprs[cur]; k=ex.kind
@@ -134,18 +136,18 @@ _choices(sc *SCtx,st *State,id uint,selected bool,slot uint) uses alloc:
    field=ctx.exprs[ex.a]
    if field.kind!=EK_FIELD || !(field.s in "as_str","as_slice") || sm.vec_buf_elem(sm.einfo[field.a].ty)==NO: break
    cur=field.a
-  elif k==EK_IF { _if_choices(sc,st,ex.a,slot); return }
-  elif k==EK_MATCH { _match_choices(sc,st,ex.b,ex.c,slot); return }
-  elif k==EK_TRUST { _choice_tail(sc,st,ex.a,ex.b,slot); return }
+  elif k==EK_IF { _if_choices(sc,st,ex.a,slot,site); return }
+  elif k==EK_MATCH { _match_choices(sc,st,ex.b,ex.c,slot,site); return }
+  elif k==EK_TRUST { _choice_tail(sc,st,ex.a,ex.b,slot,site); return }
   elif k==EK_CATCH:
    for i..ex.c:
     arm=ctx.carms[ex.b+i]
-    _choice_tail(sc,st,arm.b_s,arm.b_n,slot)
-   _choices(sc,st,ex.a,true,slot)
+    _choice_tail(sc,st,arm.b_s,arm.b_n,slot,site)
+   _choices(sc,st,ex.a,true,slot,site)
    return
   elif k==EK_COALESCE:
-   _choices(sc,st,ex.a,true,slot)
-   _choices(sc,st,ex.b,true,slot)
+   _choices(sc,st,ex.a,true,slot,site)
+   _choices(sc,st,ex.b,true,slot,site)
    return
   else: break
  if !selected || (!sc.sum.is_owning_expr(sm,id) && !sc.sum.is_owning_expr(sm,cur)): return
@@ -157,12 +159,12 @@ _choices(sc *SCtx,st *State,id uint,selected bool,slot uint) uses alloc:
   if field==0 && slot!=0 && ei.rk==RK_LOCAL && sm.tys[ei.ty].kind==K_STRUCT && ei.r1<st.flags.len && (st.flags[ei.r1]&FL_EDGED)==0:
    root=ei.r1; field=slot
   if field!=0 && root==owners[0]:
-   sc.iter_own.push(safety_index.IterRoot{root field NO})
+   sc.iter_own.push(safety_index.IterRoot{root field NO site})
    return
- for root in owners: sc.iter_own.push(safety_index.IterRoot{root 0 NO})
+ for root in owners: sc.iter_own.push(safety_index.IterRoot{root 0 NO site})
 
 // The loop reserves the container. A copied row keeps the dependencies of an indexed read.
-element_owners(sc *SCtx,id,elem uint,st *State) OwnPair uses alloc:
+element_owners(sc *SCtx,id,elem uint,st *State,site SourceLoc) OwnPair uses alloc:
  sm=sc.sm; ty=sm.einfo[id].ty
  place=sm.tys[ty].kind==tys.K_ARRAY || sm.vec_buf_elem(ty)!=NO
  own=expr_owners(sc,id,st)
@@ -171,12 +173,12 @@ element_owners(sc *SCtx,id,elem uint,st *State) OwnPair uses alloc:
  if own.b.len==1:
   root,field=safety_index.index_slot(sc,st,id,true)
   if field!=0 && root==own.b[0]:
-   sc.iter_own.push(safety_index.IterRoot{root field NO})
+   sc.iter_own.push(safety_index.IterRoot{root field NO site})
    own.b.clear(); own.a.clear(); return own
- _choices(sc,st,id,false,0)
+ _choices(sc,st,id,false,0,site)
  if own.b.len>0:
   copy=if safety_index.copied_ptr(sm,elem): elem else: NO
-  for root in own.b: sc.iter_own.push(safety_index.IterRoot{root,0,if (root&SLICE_PARAM)!=0: copy else: NO})
+  for root in own.b: sc.iter_own.push(safety_index.IterRoot{root,0,if (root&SLICE_PARAM)!=0: copy else: NO,site})
  if safety_field.copied_row(sm,elem):
   if place:
    own.b.clear(); own.a.clear()

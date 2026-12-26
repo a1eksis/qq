@@ -60,7 +60,7 @@ _init_gen(sm *Sema, release, is_win, is_raw, unchecked bool, debug bool = false)
  g = XGen{
   sites=vec.new<x64_bt.Site>()
   sm=sm a=asm_new() ro=str.buf_with_cap(4096) ro_map=map.str_new()
-  glob_off=vec.with_cap<uint>(sm.globals.len) fn_pos=vec.zeros<uint>(sm.fns.len) fn_end=vec.new<uint>()
+  glob_off=vec.with_cap<uint>(sm.globals.len) fn_pos=vec.zeros<uint>(sm.fns.len) fn_end=vec.with_cap<uint>(sm.fns.len)
   ca_off=vec.with_cap<uint>(sm.const_arrs.len) vtbl_off=vec.with_cap<uint>(sm.iimpls.len)
   cur_fn=ast.NO tco_pos=ast.NO release=release unchecked=unchecked debug=debug is_win=is_win is_raw=is_raw err=""
   loc_off=vec.new<uint>() loc_ty=vec.new<uint>() loc_reg=vec.new<uint>() loc_wt=vec.new<uint>() loc_nopin=vec.new<byte>()
@@ -91,18 +91,20 @@ _emit_reach_fns(g *XGen, entry uint, is_test bool):
  g.glob_sz = goff
  consts.intern_const_arrs(g.sm, &r.ca_live, &g.ro, &g.ca_off)
  raw_hdr = g.a.code.len; raw_fx = g.a.fixes.len; nf = g.sm.fns.len
- use fn_end = vec.with_cap<uint>(nf); use fn_fxs = vec.with_cap<uint>(nf); use fn_fxe = vec.with_cap<uint>(nf)
+ use fn_fxs = vec.with_cap<uint>(nf); use fn_fxe = vec.with_cap<uint>(nf); use tails = vec.zeros<byte>(nf)
  for fid..nf:
   g.fn_pos[fid] = g.a.pos(); fn_fxs.push(g.a.fixes.len)
   if r.fn_live[fid]: _emit_fn(g, fid)
-  fn_end.push(g.a.pos()); fn_fxe.push(g.a.fixes.len)
+  if g.a.restore_pos != 0 { tails[fid] = x64_compact.ending(&g.a, g.fn_pos[fid]); g.a.restore_pos = 0 }
+  g.fn_end.push(g.a.pos()); fn_fxe.push(g.a.fixes.len)
   if g.err.len > 0: return
  init_s = g.a.pos(); init_fxs = g.a.fixes.len
  x64_entry.emit_init(g, &r.glob_live)
  init_e = g.a.pos(); init_fxe = g.a.fixes.len
  g.init_end = init_e
- if g.debug { for fid..nf: g.fn_end.push(fn_end[fid]) }
- g.init_pos = if !g.a.overflow && !g.debug: x64_icf.compact(&g.a, &g.fn_pos, &fn_end, &fn_fxs, &fn_fxe, nf, raw_hdr, raw_fx, init_s, init_e, init_fxs, init_fxe) else: init_s
+ if g.debug || g.a.overflow { g.init_pos = init_s; return }
+ use fn_end = g.fn_end.take()
+ g.init_pos = x64_icf.compact(&g.a, &g.fn_pos, &fn_end, &fn_fxs, &fn_fxe, tails[..], nf, raw_hdr, raw_fx, init_s, init_e, init_fxs, init_fxe)
 
 _patch_all(g *XGen, rpos *Vec<uint>, chk_pos, code_vm, ro_vm, data_vm, iat_vm, bc_vm, ws_vm uint) bool:
  for i..g.a.fixes.len:
@@ -351,7 +353,7 @@ _finish_epilog(g *XGen):
  g.ret_jmps.clear()
  if g.n_xsaved > 0: x64_fp.emit_xmm_restore(g)
  if g.n_saved == 0 { g.a.leave_(); g.a.ret_(); return }
- g.a.lea(RSP, RBP, 0 - ((g.n_saved * 8) as int))
+ g.a.restore_pos = g.a.pos(); g.a.lea(RSP, RBP, 0 - ((g.n_saved * 8) as int))
  i = g.n_saved; while i > 0 { i--; g.a.pop(g.saved_regs[i]) }
  g.a.pop(RBP); g.a.ret_()
 
@@ -380,7 +382,7 @@ _patch_frame(g *XGen, p uint):
    g.a.code.truncate(end)
   else:
    g.a.code[p] = 0xe9; g.a.nop_pad_at(p + 5, nres - 5); g.a.patch_here(p + 1)
-   reserve_stack(&g.a, sub); g.a.jmp_pos(p + 5)
+   g.a.restore_pos = 0; reserve_stack(&g.a, sub); g.a.jmp_pos(p + 5)
  elif sub <= 127 { g.a.code[p] = 0x48; g.a.code[p + 1] = 0x83; g.a.code[p + 2] = 0xec; g.a.code[p + 3] = sub as byte; g.a.nop_pad_at(p + 4, nres - 4) }
  else { g.a.code[p] = 0x48; g.a.code[p + 1] = 0x81; g.a.code[p + 2] = 0xec; g.a.put32_at(p + 3, sub); if nres > 7: g.a.nop_pad_at(p + 7, nres - 7) }
 

@@ -1,0 +1,127 @@
+/// Compact x86-64 function bodies and their fixups in place after folding.
+import std/mem; import x64_asm: Asm, Fix, FX_FN
+
+// Only _finish_epilog records the frame restore. Raw suffix bytes can be part of an immediate.
+pkg ending(a *Asm, start uint) byte:
+ end = a.code.len
+ if end < start + 256 || a.restore_pos < start || a.restore_pos >= end: return 0
+ n = end - a.restore_pos
+ if n < 7 || n > 255: return 0
+ n as byte
+
+// Ending IDs start at one and fit in one byte. Keep the first 192 distinct endings.
+struct _Entry: start, len, count, offset uint
+struct _Plan: entries Vec<_Entry>, bytes Buf, shift, cut_bytes uint
+
+_Plan.close() uses alloc { entries.close(); bytes.close() }
+
+_Plan.cut(id byte) (uint,uint):
+ if id == 0: return (0,0)
+ e = entries[(id as uint) - 1]
+ (e.len,e.offset)
+
+// Keep the original encounter order.
+// Copy all selected endings before compaction moves the function bytes.
+_collect(code str, pos, ends, starts, stops, canon const []uint, marks []byte, tails const []byte) _Plan uses alloc mem:
+ out = _Plan{}
+ added = 0; removed = 0; first = 0; first_len = 0
+ for fid..canon.len:
+  if canon[fid] != fid:
+   out.cut_bytes += ends[fid] - pos[fid]
+   removed += stops[fid] - starts[fid]
+   if marks[fid] != 0 { added++; out.cut_bytes -= 5 }
+   if added > removed + out.shift: out.shift = added - removed
+   continue
+  // Only duplicates still need their pin. Canonical functions use the byte for the ending ID.
+  marks[fid] = 0
+  n = tails[fid] as uint
+  if n == 0: continue
+  // One matching ending cannot be shared.
+  if out.entries.len == 0:
+   if first_len == 0 { first = fid; first_len = n; continue }
+   out.entries.push(_Entry{start=ends[first] - first_len len=first_len count=1})
+   marks[first] = 1
+  start = ends[fid] - n
+  key = code[start..ends[fid]]
+  id = 0
+  while id < out.entries.len:
+   e = out.entries[id]
+   if e.len == n && code[e.start..e.start + n] == key: break
+   id++
+  if id == out.entries.len:
+   if id == 192: continue
+   out.entries.push(_Entry{=start len=n})
+  out.entries[id].count++
+  marks[fid] = (id + 1) as byte
+ for i..out.entries.len:
+  e = out.entries[i]
+  saved = (e.len - 5) * e.count
+  if saved <= e.len { out.entries[i].len = 0; continue }
+  out.cut_bytes += saved
+  out.entries[i].offset = out.bytes.len
+  out.bytes.push(code[e.start..e.start + e.len])
+ out
+
+// Each pinned duplicate adds a jump fixup. Reserve the largest prefix increase
+// so forward writes cannot reach unread fixups, even if the final count shrinks.
+_Plan.make_room(fixes *Vec<Fix>) uses alloc:
+ if shift == 0: return
+ i = fixes.len
+ fixes.reserve(shift)
+ for _..shift: fixes.push(Fix{})
+ while i > 0 { i--; fixes[i + shift] = fixes[i] }
+
+_put32_b(b *Buf, off, v uint) uses mem { b[off] = (v & 0xff) as byte; b[off + 1] = ((v >> 8) & 0xff) as byte; b[off + 2] = ((v >> 16) & 0xff) as byte; b[off + 3] = ((v >> 24) & 0xff) as byte }
+_relocate(fixes []Fix, dest, begin, end uint, canon const []uint, delta uint) uint:
+ assert(dest <= begin)
+ j = dest
+ for i in begin..end:
+  fx = fixes[i]; fx.off -= delta
+  if fx.kind == FX_FN && fx.a < canon.len: fx.a = canon[fx.a]
+  fixes[j] = fx; j++
+ j
+
+// A pinned duplicate is strictly longer than its five-byte jump. Each shared
+// ending saves more than it costs, so the output stays behind unread code.
+pkg emit(code *Buf, fixes *Vec<Fix>, pos []uint, ends, starts, stops, canon const []uint, marks []byte, tails const []byte, raw_hdr, raw_fx, init_s, init_e, init_fxs, init_fxe uint, ov *bool) uint uses alloc mem:
+ use ep = _collect(code.as_str(), pos, ends, starts, stops, canon, marks, tails)
+ nf = canon.len
+ if ep.cut_bytes == 0:
+  for fid..nf: if ends[fid] <= pos[fid]: pos[fid] = 0
+  return init_s
+ ep.make_room(fixes)
+ // The sum of removed body bytes fixes the start of the shared endings.
+ shared = init_s - ep.cut_bytes
+ dst = raw_hdr; shift = ep.shift
+ next = _relocate(fixes[..], 0, shift, shift + raw_fx, canon, 0)
+ for fid..nf:
+  s = pos[fid]; e = ends[fid]
+  if e <= s { pos[fid] = 0; continue }
+  assert(dst <= s)
+  pos[fid] = dst
+  c = canon[fid]
+  if c != fid:
+   if marks[fid] != 0:
+    assert(e - s > 5)
+    code[dst] = 0xe9; _put32_b(code, dst + 1, 0)
+    assert(next < shift + stops[fid])
+    fixes[next] = Fix{kind=FX_FN off=dst + 1 a=c}; next++; dst += 5
+   continue
+  cut, offset = ep.cut(marks[fid])
+  keep = e - s - cut
+  mem.copy_within(code[..], dst, s, keep)
+  next = _relocate(fixes[..], next, shift + starts[fid], shift + stops[fid], canon, s - dst)
+  dst += keep
+  if cut != 0:
+   diff = ((shared + offset) as int) - ((dst + 5) as int)
+   if diff < (0 - 2147483648) || diff > 2147483647 { *ov = true; diff = 0 }
+   code[dst] = 0xe9; _put32_b(code, dst + 1, diff as uint); dst += 5
+ assert(dst == shared && dst + ep.bytes.len <= init_s)
+ for i..ep.bytes.len: code[dst + i] = ep.bytes[i]
+ dst += ep.bytes.len
+ mem.copy_within(code[..], dst, init_s, init_e - init_s)
+ code.truncate(dst + (init_e - init_s))
+ fixes.len = _relocate(fixes[..], next, shift + init_fxs, shift + init_fxe, canon, init_s - dst)
+ // Pinned representatives can follow earlier duplicates in emission order.
+ for fid..nf: if canon[fid] != fid && marks[fid] == 0: pos[fid] = pos[canon[fid]]
+ dst

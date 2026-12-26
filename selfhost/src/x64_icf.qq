@@ -24,6 +24,34 @@ _icf_eq(cp const *byte, fxp const *Fix, canon const *uint, f1, f2, s1, e1, s2, e
    if a1 != a2: return false
  true
 
+/// Equal bodies share a base hash even as callees fold. A unique bucket can never fold.
+_body_slot(h uint) uint: h ^ (h >> 33)
+
+_slots(count uint) uint:
+ n = 8; while n < count * 3: n <<= 1
+ n
+
+_candidates(base const []uint, live uint) Vec<uint> uses alloc:
+ if live < 2: return vec.new<uint>()
+ // Each word marks 32 buckets. Its low half records presence, its high half repeats.
+ use seen = vec.zeros<uint>(_slots(live) >> 3)
+ mask = seen.len - 1; zeros = 0; repeated = 0
+ for h in base:
+  if h == 0 { zeros++; continue }
+  k = _body_slot(h); i = (k >> 5) & mask; bit = 1 << (k & 31)
+  old = seen[i]; hit = old & bit; repeated |= hit
+  seen[i] = old | bit | (hit << 32)
+ // Empty functions leave zeroes. A real zero hash needs another live zero to fold.
+ keep_zero = zeros > base.len - live + 1
+ if repeated == 0 && !keep_zero: return vec.new<uint>()
+ ids = vec.with_cap<uint>(live)
+ for fid..base.len:
+  h = base[fid]
+  if h == 0 { if keep_zero: ids.push(fid); continue }
+  k = _body_slot(h)
+  if (seen[(k >> 5) & mask] & (1 << (32 + (k & 31)))) != 0: ids.push(fid)
+ ids
+
 _icf_fold(cp const *byte, fxp const *Fix, fpp, fep, fxsp, fxep const *uint, canp *uint, pinp *byte, nf, fx_tot uint) uses alloc mem:
  use base_h = vec.zeros<uint>(nf); n_live = 0
  bhp = base_h.ptr
@@ -35,13 +63,14 @@ _icf_fold(cp const *byte, fxp const *Fix, fpp, fep, fxsp, fxep const *uint, canp
    while k + 8 <= blen { h = (h ^ load((p + k) as const *uint)) * 0x9e3779b97f4a7c15; k += 8 }
    while k < blen { h = (h ^ (cp[s0 + k] as uint)) * 0x9e3779b97f4a7c15; k++ }
    bhp[fid] = h
- if n_live < 2: return
- hcap = 64; while hcap < n_live * 3: hcap <<= 1
+ use ids = _candidates(base_h[..], n_live)
+ if ids.len < 2: return
+ hcap = _slots(if ids.len < n_live: ids.len else: n_live)
  hmask = hcap - 1; use ht = vec.with_cap<uint>(hcap); use hth = vec.zeros<uint>(hcap)
  for _rd..10:
   ht.reset_zeros(hcap); htp = ht.ptr; hthp = hth.ptr; merged = 0
   for pass..2:
-   for fid..nf:
+   for fid in ids:
     is_pin = trust { pinp[fid] } != 0; if (pass == 0) != is_pin || trust { canp[fid] } != fid: continue
     s0 = trust { fpp[fid] }; e0 = trust { fep[fid] }; if e0 <= s0: continue
     h = _icf_fn_hash(trust { bhp[fid] }, fxp, canp, s0, trust { fxsp[fid] }, trust { fxep[fid] }, fid, nf); sl = h & hmask; hit = ast.NO
@@ -51,72 +80,11 @@ _icf_fold(cp const *byte, fxp const *Fix, fpp, fep, fxsp, fxep const *uint, canp
   if merged == 0: break
   trust { for i..nf { c = canp[i]; while canp[c] != c { c = canp[c] }; canp[i] = c } }
 
-_match_epilog(cp const *byte, fxp const *Fix, s0, e0, fs, fe uint) uint:
- if e0 < s0 + 256: return 0
- trust:
-  if cp[e0 - 1] != 0xc3 || cp[e0 - 2] != 0x5d: return 0
-  p = e0 - 2; np = 0
-  while np < 7 && p > s0 + 4:
-   b = cp[p - 1] as uint
-   if p >= s0 + 6 && cp[p - 2] == 0x41 && b >= 0x5c && b <= 0x5f && !(p >= s0 + 5 && cp[p - 5] == 0x48 && cp[p - 4] == 0x8d && cp[p - 3] == 0x65) { p -= 2; np++ }
-   elif b == 0x5b || b == 0x5e || b == 0x5f { p -= 1; np++ }
-   else: break
-  if np == 0: return 0
-  es = 0
-  if p >= s0 + 5 && cp[p - 4] == 0x48 && cp[p - 3] == 0x8d && cp[p - 2] == 0x65 { d8 = cp[p - 1] as uint; es = if d8 == ((0 - np * 8) & 0xff) || d8 == ((128 - np * 8) & 0xff): p - 4 else: p }
-  elif p >= s0 + 8 && cp[p - 7] == 0x48 && cp[p - 6] == 0x8d && cp[p - 5] == 0xa5 { es = if cp[p - 4] == 0x80 && cp[p - 3] == 0 && cp[p - 2] == 0 && cp[p - 1] == 0: p - 7 else: p }
-  else: return 0
-  el = e0 - es; if el < 7: return 0
-  for fi in fs..fe { if fxp[fi].off + 4 > es: return 0 }; el
-
-_put32_b(b *Buf, off, v uint) uses mem { b[off] = (v & 0xff) as byte; b[off + 1] = ((v >> 8) & 0xff) as byte; b[off + 2] = ((v >> 16) & 0xff) as byte; b[off + 3] = ((v >> 24) & 0xff) as byte }
-_append_bytes(dst *Buf, src const *byte, off, n uint) uses alloc mem { if n == 0: return; dst.reserve(n); trust { memcpy((dst.ptr as uint + dst.len) as *byte, (src as uint + off) as const *byte, n); dst.len += n } }
-_push_jmp32_slot(dst *Buf) uint uses alloc { dst.push_byte(0xe9); p = dst.len; dst.push_byte(0); dst.push_byte(0); dst.push_byte(0); dst.push_byte(0); p }
-
-_icf_emit_out(cp const *byte, fxp const *Fix, fpp *uint, fep, fxsp, fxep, canp const *uint, pinp const *byte, out_c *Buf, out_fx *Vec<Fix>, nf, raw_hdr, raw_fx, init_s, init_e, init_fxs, init_fxe uint, ov *bool) uint uses alloc mem:
- use new_pos = vec.zeros<uint>(nf); use fn_ep = vec.filled<uint>(nf, ast.NO)
- use ep_s = vec.with_cap<uint>(64); use ep_l = vec.with_cap<uint>(64); use ep_cnt = vec.with_cap<uint>(64); use ep_h = vec.with_cap<uint>(64)
- use ep_ht = vec.zeros<uint>(256); eht = ep_ht.ptr
- for fid..nf:
-  if trust { canp[fid] } != fid: continue
-  s0 = trust { fpp[fid] }; e0 = trust { fep[fid] }; if e0 <= s0: continue
-  el = _match_epilog(cp, fxp, s0, e0, trust { fxsp[fid] }, trust { fxep[fid] }); if el < 7: continue
-  es = e0 - el; h = el; trust { for k..el: h = (h ^ (cp[es + k] as uint)) * 0x9e3779b97f4a7c15 }; h ^= h >> 33; sl = h & 255; hit = ast.NO
-  while trust { eht[sl] } != 0:
-   j = trust { eht[sl] } - 1
-   if ep_h[j] == h && ep_l[j] == el { ok = true; js = ep_s[j]; trust { for k..el { if cp[js + k] != cp[es + k] { ok = false; break } } }; if ok { hit = j; break } }
-   sl = (sl + 1) & 255
-  if hit != ast.NO { ep_cnt[hit] += 1; fn_ep[fid] = hit }
-  elif ep_s.len < 192 { j = ep_s.len; trust { eht[sl] = j + 1 }; fn_ep[fid] = j; ep_s.push(es); ep_l.push(el); ep_cnt.push(1); ep_h.push(h) }
- if raw_hdr > 0: _append_bytes(out_c, cp, 0, raw_hdr)
- for fi..raw_fx { fx = trust { fxp[fi] }; if fx.kind == FX_FN && fx.a < nf { fx.a = trust { canp[fx.a] } }; out_fx.push(fx) }
- use ep_ppos = vec.with_cap<uint>(512); use ep_pid = vec.with_cap<uint>(512)
- for fid..nf:
-  s0 = trust { fpp[fid] }; e0 = trust { fep[fid] }; if e0 <= s0: continue
-  c = trust { canp[fid] }
-  if c != fid { if trust { pinp[fid] } != 0 { trust { new_pos.ptr[fid] = out_c.len }; out_fx.push(Fix{kind=FX_FN off=_push_jmp32_slot(out_c) a=c}) }; continue }
-  eid = fn_ep[fid]; el = if eid != ast.NO: ep_l[eid] else: 0
-  cut = if eid != ast.NO && ep_cnt[eid] >= 2 && (el - 5) * ep_cnt[eid] > el: el else: 0
-  blen = e0 - s0; np = out_c.len; trust { new_pos.ptr[fid] = np }
-  if cut > 0 { _append_bytes(out_c, cp, s0, blen - cut); ep_ppos.push(_push_jmp32_slot(out_c)); ep_pid.push(eid) } else: _append_bytes(out_c, cp, s0, blen)
-  for fi in (trust { fxsp[fid] })..(trust { fxep[fid] }) { fx = trust { fxp[fi] }; fx.off = np + (fx.off - s0); if fx.kind == FX_FN && fx.a < nf { fx.a = trust { canp[fx.a] } }; out_fx.push(fx) }
- use ep_out = vec.zeros<uint>(ep_s.len)
- for j..ep_s.len { el = ep_l[j]; if ep_cnt[j] >= 2 && (el - 5) * ep_cnt[j] > el { ep_out[j] = out_c.len; _append_bytes(out_c, cp, ep_s[j], el) } }
- for i..ep_ppos.len { p = ep_ppos[i]; diff = (ep_out[ep_pid[i]] as int) - ((p + 4) as int); if diff < (0 - 2147483648) || diff > (2147483647) { *ov = true } else { _put32_b(out_c, p, diff as uint) } }
- new_init = out_c.len; if init_e > init_s: _append_bytes(out_c, cp, init_s, init_e - init_s)
- for fi in init_fxs..init_fxe { fx = trust { fxp[fi] }; fx.off = new_init + (fx.off - init_s); if fx.kind == FX_FN && fx.a < nf { fx.a = trust { canp[fx.a] } }; out_fx.push(fx) }
- trust { npp = new_pos.ptr; for fid..nf { if fep[fid] <= fpp[fid] { fpp[fid] = 0; continue }; c = canp[fid]; fpp[fid] = if c == fid || pinp[fid] != 0: npp[fid] else: npp[c] } }
- new_init
-
-compact(a *Asm, fn_pos, fn_end, fn_fxs, fn_fxe *Vec<uint>, nf, raw_hdr, raw_fx, init_s, init_e, init_fxs, init_fxe uint) uint uses alloc mem:
+compact(a *Asm, fn_pos, fn_end, fn_fxs, fn_fxe *Vec<uint>, tails const []byte, nf, raw_hdr, raw_fx, init_s, init_e, init_fxs, init_fxe uint) uint uses alloc mem:
  use canon = vec.zeros<uint>(nf); use pinned = vec.zeros<byte>(nf)
  _icf_fold(a.code.ptr, a.fixes.ptr, fn_pos.ptr, fn_end.ptr, fn_fxs.ptr, fn_fxe.ptr, canon.ptr, pinned.ptr, nf, a.fixes.len)
- use out_c = str.buf_with_cap(a.code.len + 64); use out_fx = vec.with_cap<Fix>(a.fixes.len + 64); ov = a.overflow
- new_init = _icf_emit_out(a.code.ptr, a.fixes.ptr, fn_pos.ptr, fn_end.ptr, fn_fxs.ptr, fn_fxe.ptr, canon.ptr, pinned.ptr, &out_c, &out_fx, nf, raw_hdr, raw_fx, init_s, init_e, init_fxs, init_fxe, &ov)
- a.overflow = ov
- if out_c.len > 0 { if a.code.cap < out_c.len { a.code.reserve(out_c.len - a.code.len) }; trust { memcpy(a.code.ptr, out_c.ptr as const *byte, out_c.len) } }
- a.code.len = out_c.len; a.last_patch = 0xffffffffffffffff; if a.fixes.cap < out_fx.len: a.fixes.reserve(out_fx.len - a.fixes.len)
- trust { for i..out_fx.len { a.fixes.ptr[i] = out_fx.ptr[i] }; a.fixes.len = out_fx.len }; new_init
+ a.last_patch = 0xffffffffffffffff
+ x64_compact.emit(&a.code, &a.fixes, fn_pos[..], fn_end[..], fn_fxs[..], fn_fxe[..], canon[..], pinned[..], tails, raw_hdr, raw_fx, init_s, init_e, init_fxs, init_fxe, &a.overflow)
 
 // --- Upgraded Post-emit x86-64 Function Optimizer ---
 _rd_i32_p(c const *byte, o uint) int { v = (c[o] as uint) | ((c[o + 1] as uint) << 8) | ((c[o + 2] as uint) << 16) | ((c[o + 3] as uint) << 24); if (v & 0x80000000) != 0: (v | 0xffffffff00000000) as int else: v as int }
@@ -491,6 +459,15 @@ _opt_fn_impl(a *Asm, pro_keep uint) uses alloc mem:
  if a.tmp_code.len != np[m]: return
  if a.tmp_code.len > 0 { if a.fn_p + a.tmp_code.len > a.code.cap { a.code.reserve(a.fn_p + a.tmp_code.len - a.code.len) }; memcpy((a.code.ptr as uint + a.fn_p) as *byte, a.tmp_code.ptr, a.tmp_code.len) }
  a.code.len = a.fn_p + a.tmp_code.len; a.last_patch = 0xffffffffffffffff; w = a.fn_sf
+ // Track the emitted restore instruction through shortening and frame bias.
+ if a.restore_pos != 0:
+  idx = x64_find_off(ip as const *XInsn, m, a.restore_pos)
+  ins = a.ins[idx]
+  if ins.kind != XI_LEA || (ins.off as uint) != a.restore_pos: a.restore_pos = 0
+  else:
+   // Sliding frame biases usually share just the pops. Keep the common +128 displacement.
+   if a.ins[0].aux > 128 && ins.aux != 128: idx++
+   a.restore_pos = a.fn_p + a.noff[idx]
  fxu = a.fixes.ptr as uint; fxp = fxu as *Fix; fxn = a.fixes.len; hint = 0
  for fi in a.fn_sf..fxn:
   fx = fxp[fi]; fo = fx.off

@@ -1,0 +1,52 @@
+import ast; import lex; import prs; import chk; import x64_gen; import verify_mc_x64
+import x64_asm.*; import x64_icf
+
+test "a pinned jump grows the fixup prefix even when later folds shrink the table":
+ use a=asm_new()
+ use pos=vec.new<uint>(); use ends=vec.new<uint>()
+ use starts=vec.new<uint>(); use stops=vec.new<uint>()
+ // The first three bodies match. Only the last two have observable addresses.
+ for i..6:
+  pos.push(a.pos()); starts.push(a.fixes.len)
+  if i<3 { a.u8(0xb8); a.u32(7) }
+  else { a.u8(0xe8); at=a.rel32_slot(); a.add_fix(FX_FN,at,0) }
+  a.u8(0xc3)
+  ends.push(a.pos()); stops.push(a.fixes.len)
+ init=a.pos(); first=a.fixes.len
+ for fid in [1,2,5]:
+  at=a.rel32_slot()
+  a.add_fix(if fid==5: FX_FN else: FX_FNADDR,at,fid)
+ end=a.pos(); last=a.fixes.len
+ tails byte[6]
+ start=x64_icf.compact(&a,&pos,&ends,&starts,&stops,tails[..],6,0,0,init,end,first,last)
+ assert(start==17 && a.code.len==29 && !a.overflow)
+ assert(pos[0]==pos[1] && pos[1]==0 && pos[2]==6 && pos[3]==11 && pos[5]==pos[3])
+ assert(a.code[6]==0xe9 && a.code[11]==0xe8 && a.fixes.len==5)
+ assert(a.fixes[0]==Fix{kind=FX_FN off=7 a=1})
+ assert(a.fixes[1]==Fix{kind=FX_FN off=12 a=1})
+ assert(a.fixes[2]==Fix{kind=FX_FNADDR off=17 a=1})
+ assert(a.fixes[3]==Fix{kind=FX_FNADDR off=21 a=2})
+ assert(a.fixes[4]==Fix{kind=FX_FN off=25 a=3})
+
+_check_leaves(src str) uses alloc mem io:
+ use ctx=ast.ctx_new()
+ ctx.files.push(ast.File{path="leaves.qq" =src})
+ toks=lex.lex_vec(&ctx,0,src)
+ _=prs.parse_module(&ctx,"app",0,toks)
+ sm=chk.check(&ctx)
+ assert(ctx.errs==0)
+ use out=x64_gen.emit_linux_ex(&sm,4,true,false,false)
+ assert(out.ok)
+ assert(verify_mc_x64.verify_elf64(out.data.as_str()).ok)
+
+test "shared endings must start at an instruction, even when integer bytes resemble register restores":
+ // Four distinct leaves exceed the size and sharing thresholds for a seven-byte ending.
+ use b=str.buf_new()
+ for i..4:
+  b.push("f"); b.push_u64(i); b.push("(x uint) uint:\n")
+  for j..28:
+   b.push(" if x=="); b.push_u64(j+1); b.push(": return "); b.push_u64(j*3+1); b.push("\n")
+  b.push(" "); b.push_u64(0x5d5b_f865_8d48_0000+i); b.push("\n")
+ b.push("main() uses io:\n x=args_len()\n")
+ for i..4 { b.push(" print_u(f"); b.push_u64(i); b.push("(x))\n") }
+ _check_leaves(b.as_str())

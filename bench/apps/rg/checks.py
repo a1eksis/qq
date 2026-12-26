@@ -19,6 +19,7 @@ PATTERNS = {
     "terminal": fixtures.COVERAGE_QUERY,
     "optional": ("regex", "x?"),
     "absent": ("fixed", "not present"),
+    "end_boundary": ("regex", "^a+c$"),
 }
 INVALID = [
     [], ["1", "fixed"], ["1", "bad", "x"], ["1", "fixed", ""],

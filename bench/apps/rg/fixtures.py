@@ -165,7 +165,15 @@ def reference(work):
 
 
 def controls(folder):
+    # The final c is at the end of a read. The end assertion sees LF or EOF there.
+    block_end = b"a" * (3 * 65536 - 1) + b"c"
     sample = {
+        "deep/anchor-eof": block_end,
+        "deep/anchor-lf": block_end + b"\n",
+        "deep/anchor-continues": block_end + b"d\n",
+        "deep/regex-prefix": b"E" * (3 * 65536 - 7) + b"EXPORT_SYMBOL(_a1)\n",
+        "deep/regex-suffix": b"x" * (3 * 65536 - 14) + b"EXPORT_SYMBOL(foo)\n",
+        "deep/regex-reject": b"x" * (3 * 65536) + b"EXPORT_SYMBOL!(foo)\n",
         "main.c": b"spin_lock spin_lock\r\n\nEXPORT_SYMBOL_GPL(fun)\nstart_kernel(void)",
         "other.h": b"abc\r\nabc\n\n\n\xffspin_lock\nliteral.*\n",
         "utf8/\u03bb": "caf\u00e9 spin_lock\n".encode(),

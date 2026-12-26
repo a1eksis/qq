@@ -3,6 +3,7 @@ import std/glob
 import std/io
 import std/par
 import std/regex
+import std/regex_ext as re
 import std/str
 import std/sync
 import std/vec
@@ -31,45 +32,116 @@ Query.count(data str) uint uses alloc:
   pos=end+1
  hits
 
+struct StreamMatch: last uint,started,found bool
+
+// Keep the consumers from the previous byte until the next boundary is known.
+_mask_closure(eps const []uint,mode,hits uint) uint:
+ states=eps[mode]
+ while hits!=0:
+  states|=eps[mode+((ctz(hits)+1)&63)];hits&=hits-1
+ states
+
+StreamMatch.feed(r const *regex.Regex,s str):
+ if found||s.len==0: return
+ tm=r.tmask.as_const_slice();ep=r.eps.as_const_slice()
+ prefix=r.pfx[..r.pfx_len] as str
+ at_start=r.has_anchor&&!started
+ initial=ep[0];cur=_mask_closure(ep,if at_start: 64 else: 0,last)
+ // No byte consumes MATCH. Use it when the preceding consumer mask is unknown.
+ previous=if at_start: r.match_bit else: last
+ // Probe carried states without adding fresh starts. Leave a byte for end assertions.
+ if !at_start&&prefix.len>=2&&s.len>=prefix.len&&cur!=initial&&(cur&r.match_bit)==0:
+  carry=cur&(~initial)
+  for j..prefix.len-1:
+   hit=carry&tm[s[j] as uint]
+   if hit==0 {cur=initial;previous=0;break}
+   carry=_mask_closure(ep,0,hit)&(~initial)
+   if (carry&r.match_bit)!=0: break
+ // The compiler appends the state after a confirmed unanchored prefix.
+ saved=if tm.len==257: tm[256]|initial else: 0
+ started=true;i=0
+ while i<s.len:
+  if (cur&r.match_bit)!=0 {found=true;return}
+  if cur==initial:
+   if initial==0 {last=0;return}
+   if prefix.len>=2&&s.len-i>=prefix.len:
+    // On a miss, retain the suffix that can finish the prefix in the next read.
+    if off=str.find(s[i..],prefix):
+     i+=off
+     // Consume one more byte to retain the exact mask at the next read boundary.
+     if saved!=0&&s.len-i>prefix.len:
+      if (saved&r.match_bit)!=0 {found=true;return}
+      i+=prefix.len;cur=saved;previous=r.match_bit
+    else: i=s.len-prefix.len+1
+   elif prefix.len==1||r.fc_cnt==1:
+    b=if prefix.len==1: prefix[0] else: r.fc[0]
+    if off=str.index_of_byte(s[i..],b): i+=off else {last=0;return}
+   elif r.fc_cnt>=2:
+    i=if r.fc_cnt==4: re.scan_range(s,i,r.fc[0],r.fc[1]) else: re.scan_fc(s,i,r.fc[..r.fc_cnt] as str)
+    if i==s.len {last=0;return}
+  hits=cur&tm[s[i] as uint];i++
+  if hits!=previous {cur=_mask_closure(ep,0,hits);previous=hits}
+ last=previous
+ if (cur&r.match_bit)!=0: found=true
+
+StreamMatch.finish(r const *regex.Regex) bool:
+ if found: return true
+ mode=if !r.has_anchor: 0 elif started: 128 else: 192
+ (_mask_closure(r.eps.as_const_slice(),mode,last)&r.match_bit)!=0
+
+// Drain a long record while keeping the carry state local to this path.
+// An absent result means a later block marked the file as binary.
+Search._long_record(file *fs.File,block bytes,n uint) ?(uint,uint,bool)!io uses io alloc:
+ literal=query.fixed||query.re.pfx_exact
+ stream=StreamMatch{}
+ if !literal {stream.feed(&query.re,tail.as_str());tail.clear()}
+ matched=false;first=n
+ while true:
+  if literal:
+   if !matched:
+    tail.push(block[..first] as str)
+    matched=str.find(tail.as_str(),query.needle.as_str())!=none
+    if matched: tail.clear()
+    elif tail.len>=query.needle.len: tail.drain_prefix(tail.len-query.needle.len+1)
+  else: stream.feed(&query.re,block[..first] as str)
+  if first<n: break
+  n=file.read_into(block) !_: fail io
+  if n==0: break
+  data=block[..n] as str
+  if str.index_of_byte(data,0)!=none: return none
+  first=str.index_of_byte(data,'\n')??n
+ next=if n!=0: first+1 else: 0
+ (n,next,if literal: matched else: stream.finish(&query.re))
+
 Search.scan(path str,block bytes)!io uses io alloc:
  file=fs.open(path) !_: fail io
  tail.clear()
  hits=0
- long_line=false;matched=false
  while true:
   n=file.read_into(block) !_: fail io
   if n==0: break
   data=block[..n] as str
   if str.index_of_byte(data,0)!=none: return
   start=0
-  if tail.len!=0||long_line:
-   first=str.index_of_byte(data,'\n')??data.len
-   if long_line||(first==data.len&&tail.len>=block.len&&query.fixed):
-    // A fixed string can cross the next read only through this suffix.
-    if !matched:
-     tail.push(data[..first])
-     matched=str.find(tail.as_str(),query.needle.as_str())!=none
-    if first==data.len:
-     long_line=true
-     if matched: tail.clear()
-     elif tail.len>=query.needle.len: tail.drain_prefix(tail.len-query.needle.len+1)
-     continue
-    hits+=matched as uint
-    long_line=false;matched=false
-   else:
-    if first==data.len:
+  if tail.len!=0:
+   first=str.index_of_byte(data,'\n')??n
+   if first==n:
+    if tail.len<block.len||(!query.fixed&&!query.re.has_bm_match):
      tail.push(data)
      continue
+    size,offset,matched=_long_record(&file,block,n)? else return
+    hits+=matched as uint;tail.clear()
+    if size==0: break
+    data=block[..size] as str;start=offset
+   else:
     tail.push(data[..first+1])
     hits+=query.count(tail.as_str())
-   tail.clear()
-   start=first+1
+    tail.clear();start=first+1
   if last=str.last_index_of_byte(data[start..],'\n'):
    hits+=query.count(data[start..start+last+1])
    start+=last+1
   tail.push(data[start..])
- if long_line: hits+=matched as uint
- else: hits+=query.count(tail.as_str())
+ hits+=query.count(tail.as_str())
  if hits!=0:
   output.push(path)
   output.push_byte(0)

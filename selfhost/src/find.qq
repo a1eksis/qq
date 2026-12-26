@@ -7,17 +7,20 @@ struct Hit: score,line uint, mod,name,sig,errs str
 // Keep one qualified spelling. Its middle slice includes any method receiver.
 struct Row: line,mod_n,leaf_n uint, full,sig,docs,errs str, prefixes uint
 struct Index: files Vec<File>, rows Vec<Row>, wp Pool
-pkg struct ErrAliases: names map.StrMap, decls,starts,lens,tags Vec<uint>
+pkg struct ErrAliases: names map.StrMap, slots map.U64Map, decls,starts,lens,tags,mod_starts Vec<uint>
 
 ErrAliases.close() uses alloc:
- names.close(); decls.close(); starts.close(); lens.close(); tags.close()
+ names.close(); slots.close(); decls.close(); starts.close(); lens.close(); tags.close(); mod_starts.close()
+
+ErrAliases.at(slot uint, tag str) ?uint:
+ if mod_starts.len > 0: slots.get(slot) else: names.get(tag)
 
 _append_err_tags(ctx const *Ctx, ea ?const *ErrAliases, s, n uint, out *Vec<str>) uses alloc:
  for i..n:
   tg = ctx.strs[s + i]
   if err_syntax.ty(ctx,s+i)!=NO { out.push(tg); continue }
   if al = ea:
-   if aid = al.names.get(tg):
+   if aid = al.at(s+i,tg):
     st = al.starts[aid]
     if st != NO:
      ln = al.lens[aid]
@@ -38,18 +41,22 @@ _resolve_err_set(ctx const *Ctx, ea ?const *ErrAliases, ea_s, ea_n, es_s, es_n u
   if !drop { (*out)[w] = cur; w++ }
  out.truncate(w)
 
-_empty_err_aliases() ErrAliases:
- ErrAliases{names=map.str_new() decls=vec.new<uint>() starts=vec.new<uint>() lens=vec.new<uint>() tags=vec.new<uint>()}
+pkg empty_err_aliases() ErrAliases:
+ ErrAliases{names=map.str_new() slots=map.u64_new() decls=vec.new<uint>() starts=vec.new<uint>() lens=vec.new<uint>() tags=vec.new<uint>() mod_starts=vec.new<uint>()}
 
 pkg resolve_err_aliases(ctx const *Ctx, m Mod) ErrAliases uses alloc:
- ea = _empty_err_aliases()
+ ea = empty_err_aliases()
  for i..m.decl_n:
   idx = m.decl_s + i; dl = ctx.decls[idx]
   if dl.kind != DK_ERRALIAS || ea.names.has(dl.name): continue
   ea.names.set(dl.name, ea.decls.len); ea.decls.push(idx)
+ expand_err_aliases(ctx,&ea)
+ ea
+
+pkg expand_err_aliases(ctx const *Ctx, ea *ErrAliases) uses alloc:
  na = ea.decls.len
- if na == 0: return ea
- ea.starts = vec.filled<uint>(na, NO); ea.lens = vec.zeros<uint>(na)
+ if na == 0: return
+ ea.starts.grow_fill(na, NO); ea.lens.reset_zeros(na)
  use color = vec.zeros<byte>(na); use cyclic = vec.zeros<byte>(na)
  use in_pos = vec.zeros<uint>(na)
  use stk_u = vec.new<uint>(); use stk_i = vec.new<uint>(); use order = vec.with_cap<uint>(na)
@@ -62,8 +69,8 @@ pkg resolve_err_aliases(ctx const *Ctx, m Mod) ErrAliases uses alloc:
    if ti >= tot { stk_u.truncate(top); stk_i.truncate(top); color[u] = 2; order.push(u); continue }
    stk_i[top] = ti + 1
    if ti<dl.b&&err_syntax.ty(ctx,dl.a+ti)!=NO: continue
-   tg = if ti < dl.b: ctx.strs[dl.a + ti] else: ctx.strs[dl.c + (ti - dl.b)]
-   v = ea.names.get(tg) ?? NO
+   slot = if ti < dl.b: dl.a + ti else: dl.c + (ti - dl.b)
+   v = ea.at(slot,ctx.strs[slot]) ?? NO
    if v == NO: continue
    if color[v] == 0 { color[v] = 1; in_pos[v] = stk_u.len; stk_u.push(v); stk_i.push(0) }
    elif color[v] == 1 { for k in in_pos[v]..stk_u.len: cyclic[stk_u[k]] = 1 }
@@ -71,13 +78,12 @@ pkg resolve_err_aliases(ctx const *Ctx, m Mod) ErrAliases uses alloc:
  for u in order:
   if cyclic[u] != 0: continue
   dl = ctx.decls[ea.decls[u]]; ev.clear()
-  _resolve_err_set(ctx, &ea, dl.a, dl.b, dl.c, dl.d, &ev)
+  _resolve_err_set(ctx, ea, dl.a, dl.b, dl.c, dl.d, &ev)
   ea.starts[u] = ea.tags.len
   for t in ev:
-   tid=_slot(ctx,&ea,dl.a,dl.b,t)
+   tid=_slot(ctx,ea,dl.a,dl.b,t)
    if tid!=NO: ea.tags.push(tid)
   ea.lens[u] = ea.tags.len - ea.starts[u]
- ea
 
 // Keep the slot from the alias being expanded. A different alias can give the same tag another type.
 _slot(ctx const *Ctx,ea ?const *ErrAliases,s,n uint,tag str) uint:
@@ -85,7 +91,7 @@ _slot(ctx const *Ctx,ea ?const *ErrAliases,s,n uint,tag str) uint:
   tg=ctx.strs[s+i]
   if err_syntax.ty(ctx,s+i)==NO:
    if al=ea:
-    if aid=al.names.get(tg):
+    if aid=al.at(s+i,tg):
      st=al.starts[aid]
      if st==NO: continue
      for j..al.lens[aid]:
@@ -103,9 +109,10 @@ _member(ctx const *Ctx,slot uint,sb *Buf,opened *bool) uses alloc:
  push_jstr(sb,ctx.strs[slot]); sb.push_byte(':')
  use tmp=Buf{}; fmt_te_to(ctx,t,&tmp); push_jstr(sb,tmp.as_str())
 
-pkg push_aliases_json(ctx const *Ctx,ea const *ErrAliases,opts SigsOpts,sb *Buf) uses alloc:
- first=false
- for i..ea.decls.len:
+pkg push_aliases_json(ctx const *Ctx,ea const *ErrAliases,mi uint,opts SigsOpts,sb *Buf) uses alloc:
+ first=false; start=0; end=ea.decls.len
+ if ea.mod_starts.len>0 { start=ea.mod_starts[mi]; end=ea.mod_starts[mi+1] }
+ for i in start..end:
   dl=ctx.decls[ea.decls[i]]
   if ea.starts[i]==NO||opts.only_pub&&!doc.pub_decl(dl): continue
   j_open(sb,&first,"err_aliases"); sb.push("{\"name\":"); push_jstr(sb,dl.name); sb.push(",\"tags\":[")
@@ -239,7 +246,7 @@ Index.collect(ctx *Ctx,mid uint,li *LineIdx,terms const *Vec<str>,hits *Vec<Hit>
  m=ctx.mods[mid]; src=ctx.files[m.file].src
  sig=str.buf_new(); docs=str.buf_new(); errs=str.buf_new()
  need_errs=as_json||keep
- use aliases=if need_errs: resolve_err_aliases(ctx,m) else: _empty_err_aliases()
+ use aliases=if need_errs: resolve_err_aliases(ctx,m) else: empty_err_aliases()
  for i..m.decl_n:
   dl=ctx.decls[m.decl_s+i]; name=dl.name
   sig.clear(); errs.clear()

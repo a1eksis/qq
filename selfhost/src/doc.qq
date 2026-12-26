@@ -412,7 +412,7 @@ j_fn(ctx *Ctx,fd FnDecl,opts SigsOpts,sb,tmp *Buf,al ?const *find.ErrAliases=non
  j_contracts(ctx,fd.req_s,fd.req_n,fd.ens_s,fd.ens_n,sb,tmp)
  jline(sb, fd.line, opts.lines); sb.push_byte('}')
 
-_fmt_ast_json(ctx *Ctx, opts SigsOpts, sb *Buf):
+_fmt_ast_json(ctx *Ctx, opts SigsOpts, sb *Buf, linked ?const *find.ErrAliases):
  tmp=str.buf_new()
  sb.push("{\"modules\":["); fm = true
  for mi..opts.limit(ctx.mods.len):
@@ -421,7 +421,8 @@ _fmt_ast_json(ctx *Ctx, opts SigsOpts, sb *Buf):
   fm = false; m = ctx.mods[mi]; sb.push("{\"name\":"); push_jstr(sb, m.name)
   if opts.lines && m.file < ctx.files.len { sb.push(",\"file\":"); push_jstr(sb, ctx.files[m.file].path) }
   sc = false; sg = false; se = false; ss = false; sf = false
-  use templates = map.str_new(); use aliases = find.resolve_err_aliases(ctx, m)
+  use templates = map.str_new(); use locals = find.resolve_err_aliases(ctx,m)
+  aliases=linked ?? &locals
   for di..m.decl_n:
    dl = ctx.decls[m.decl_s + di]
    if dl.kind != DK_CONST || (opts.only_pub && !pub_decl(dl)): continue
@@ -437,7 +438,7 @@ _fmt_ast_json(ctx *Ctx, opts SigsOpts, sb *Buf):
    if dl.ty != NO: _j_te(ctx, dl.ty, sb) else: sb.push("\"uint\"")
    jline(sb, dl.line, opts.lines); sb.push_byte('}')
   if sg: sb.push_byte(']')
-  find.push_aliases_json(ctx, &aliases, opts, sb)
+  find.push_aliases_json(ctx,aliases,mi,opts,sb)
   for di..m.decl_n:
    dl = ctx.decls[m.decl_s + di]
    if dl.kind != DK_ENUM || (opts.only_pub && !pub_decl(dl)): continue
@@ -460,15 +461,15 @@ _fmt_ast_json(ctx *Ctx, opts SigsOpts, sb *Buf):
    if opts.only_pub && !pub_fn(ctx,m,fd): continue
    if fd.recv.len>0&&fd.rtp_n==0:
     if idx=templates.get(fd.recv) { rec=ctx.decls[idx]; fd.rtp_s=rec.a; fd.rtp_n=rec.b }
-   j_open(sb,&sf,"fns"); j_fn(ctx,fd,opts,sb,&tmp,&aliases)
+   j_open(sb,&sf,"fns"); j_fn(ctx,fd,opts,sb,&tmp,if fd.tp_n>0||fd.rtp_n>0: &locals else: aliases)
   if sf: sb.push_byte(']')
   sb.push_byte('}')
  sb.push("]}\n")
 
 /// Fast AST-only signature formatter (no transitive dep loading, no type checking).
-format_sigs_ast(ctx *Ctx, opts SigsOpts) Buf uses alloc mem:
+format_sigs_ast(ctx *Ctx, opts SigsOpts, linked ?const *find.ErrAliases=none) Buf uses alloc mem:
  sb = str.buf_with_cap(ctx.decls.len * 48 + 256)
- if opts.json { _fmt_ast_json(ctx, opts, &sb); return sb }
+ if opts.json { _fmt_ast_json(ctx, opts, &sb, linked); return sb }
  pref = shared_dir_prefix(ctx, opts)
  if pref.len > 0 { sb.push("# dir: "); sb.push(pref[..pref.len - 1]); sb.push_byte('\n') }
  for mi..opts.limit(ctx.mods.len):

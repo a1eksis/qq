@@ -1,0 +1,81 @@
+/// Link the error aliases needed by syntax-only signature JSON.
+import ast.*; import pool.*; import sigs.*
+
+_may_import(ctx const *Ctx,m Mod,tag str) bool:
+ if str.contains(tag,"."): return true
+ for ii..m.imp_n:
+  imp=ctx.imports[m.imp_s+ii]
+  if imp.kind==IK_ALL: return true
+  if imp.kind==IK_LIST:
+   for i..imp.item_n: if ctx.imp_items[imp.item_s+i].name==tag: return true
+ false
+
+_needs_link(ctx const *Ctx,m Mod,s,n uint,typed bool) bool:
+ for i in s..s+n:
+  if typed && err_syntax.ty(ctx,i)!=NO: continue
+  tag=ctx.strs[i]
+  if !_may_import(ctx,m,tag): continue
+  local=false
+  for di..m.decl_n:
+   dl=ctx.decls[m.decl_s+di]
+   if dl.kind==DK_ERRALIAS && dl.name==tag { local=true; break }
+  if !local: return true
+ false
+
+_needs_imports(ctx const *Ctx,opts SigsOpts) bool:
+ for m in ctx.mods:
+  if opts.no_std && is_std_mod(m): continue
+  for di..m.decl_n:
+   dl=ctx.decls[m.decl_s+di]
+   if dl.kind==DK_ERRALIAS:
+    if _needs_link(ctx,m,dl.a,dl.b,true)||_needs_link(ctx,m,dl.c,dl.d,false): return true
+   elif dl.kind==DK_FN:
+    f=ctx.fndecls[dl.a]
+    if f.tp_n>0 || f.rtp_n>0 || (opts.only_pub && !doc.pub_fn(ctx,m,f)): continue
+    if _needs_link(ctx,m,f.ea_s,f.ea_n,true)||_needs_link(ctx,m,f.es_s,f.es_n,false): return true
+ false
+
+_link_set(sm *tys.Sema,ea *find.ErrAliases,mi,s,n uint,typed bool) uses alloc mem io:
+ for i in s..s+n:
+  if typed && err_syntax.ty(sm.ctx,i)!=NO: continue
+  id=imports.lookup_err_alias(sm,mi,sm.ctx.strs[i],0,0,0,false)
+  if id<ea.decls.len: ea.slots.set(i,id)
+
+_link(ctx *Ctx,roots uint) find.ErrAliases uses alloc mem io:
+ ea=find.empty_err_aliases()
+ sm=tys.sema_new(ctx)
+ coll.reg_mods(&sm)
+ for mi..ctx.mods.len:
+  m=ctx.mods[mi]; ea.mod_starts.push(ea.decls.len)
+  for di..m.decl_n:
+   idx=m.decl_s+di; dl=ctx.decls[idx]
+   if dl.kind!=DK_ERRALIAS: continue
+   key=key_mi(&ctx.sp,mi,dl.name)
+   if sm.ealias_map.has(key): continue
+   sm.ealias_map.set(key,ea.decls.len); imports.record_sym(&sm,mi,key,imports.SYM_ERRALIAS)
+   ea.decls.push(idx)
+ ea.mod_starts.push(ea.decls.len)
+ for mi..ctx.mods.len:
+  m=ctx.mods[mi]
+  for di..m.decl_n:
+   dl=ctx.decls[m.decl_s+di]
+   if dl.kind==DK_ERRALIAS:
+    _link_set(&sm,&ea,mi,dl.a,dl.b,true); _link_set(&sm,&ea,mi,dl.c,dl.d,false)
+   elif mi<roots && dl.kind==DK_FN:
+    f=ctx.fndecls[dl.a]
+    _link_set(&sm,&ea,mi,f.ea_s,f.ea_n,true); _link_set(&sm,&ea,mi,f.es_s,f.es_n,false)
+ find.expand_err_aliases(ctx,&ea)
+ ea
+
+format(raw *Ctx,files *Vec<str>,opts SigsOpts,parsed uint) (Buf,uint,uint) uses alloc mem io:
+ if !opts.json || !_needs_imports(raw,opts): return (doc.format_sigs_ast(raw,opts),parsed,parsed)
+ ctx=ctx_new(); defer cli_aux.close_ctx_srcs(&ctx)
+ ctx.quiet=true
+ ok=load.load_files(&ctx,files); loaded=os.now_ns()
+ if !ok || ctx.mods.len<raw.mods.len: return (doc.format_sigs_ast(raw,opts),loaded,loaded)
+ opts.roots=raw.mods.len
+ use aliases=_link(&ctx,opts.roots)
+ // Linked module names can differ from the names shown in syntax-only output.
+ for mi..opts.roots: ctx.mods[mi].name=raw.mods[mi].name
+ resolved=os.now_ns()
+ (doc.format_sigs_ast(&ctx,opts,&aliases),loaded,resolved)

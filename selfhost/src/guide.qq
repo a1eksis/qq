@@ -1,7 +1,7 @@
 /// A short list of public signatures from the active SDK.
 import ast.*;import cli_aux.*;import pool.*
 
-struct _Group: name,keys str
+struct _Group: name,keys,note str
 
 _miss(rows []_Group,arg,name str) int uses io alloc mem:
  if cli_sdk_hint.module_exists(name):
@@ -34,7 +34,7 @@ _field_type(ctx const *Ctx,m Mod,key str) ?uint:
  found=doc_fields.find(ctx,m,owner,name) else return none
  ctx.fields[found.1].ty
 
-_module(sm *tys.Sema,mi uint,names str,out *Buf) bool uses alloc io mem:
+_module(sm *tys.Sema,mi uint,group _Group,with_note bool,out *Buf) bool uses alloc io mem:
  ctx=sm.ctx;m=ctx.mods[mi]
  use fns=map.str_new()
  for i in m.decl_s..m.decl_s+m.decl_n:
@@ -45,7 +45,7 @@ _module(sm *tys.Sema,mi uint,names str,out *Buf) bool uses alloc io mem:
   key=if f.recv.len==0: f.name else: join3(&ctx.sp,f.recv,".",f.name)
   fns.set(key,if fns.has(key): NO else: d.a)
  out.push("std/");out.push(m.name)
- for key in str.split_by(names,' '):
+ for key in str.split_by(group.keys,' '):
   id=fns.get(key) ??NO
   if id==NO:
    if ty=_field_type(ctx,m,key):
@@ -63,6 +63,7 @@ _module(sm *tys.Sema,mi uint,names str,out *Buf) bool uses alloc io mem:
     if f.ret==NO: inferred=_result(sm,info.ret)
     if info.err_n>0: err_payload.write_set(sm,info.err_s,info.err_n,&errors)
   doc.fmt_signature(ctx,f,out,true,inferred,errors.as_str())
+ if with_note&&group.note.len>0 {out.push("  ");out.push(group.note)}
  out.push_byte('\n')
  true
 
@@ -71,7 +72,7 @@ run(n uint) int uses io alloc mem:
   io.eprintln(USAGE)
   io.eprintln("See SPEC.md in the SDK for language syntax.")
   return 2
- // The order is deliberate. Keep only names here so defaults, errors and effects stay live.
+ // Keep defaults, errors and effects in source declarations.
  rows=[
   _Group{"str" "buf_new buf_with_cap buf_from Buf.push Buf.push_byte Buf.push_bytes Buf.push_u64 Buf.reserve Buf.push_hex_slice Buf.as_str Buf.clear Buf.take contains starts_with split_once split_by SplitByte.next trim parse_u64_strict parse_i64_strict"}
   _Group{"bytes" "crc32 crc32_bytes push_u16_le push_u32_le push_u64_le push_u64_be reader Reader.take Reader.take_str Reader.u32_le Reader.u64_le writer writer_with_cap Writer.u32_le Writer.u64_le Writer.len Writer.as_str"}
@@ -81,11 +82,13 @@ run(n uint) int uses io alloc mem:
   _Group{"map" "new Map.get Map.set Map.get_or_put"}
   _Group{"owned_map" "new with_cap OwnedStrMap.len OwnedStrMap.get OwnedStrMap.get_ref OwnedStrMap.get_mut OwnedStrMap.set OwnedStrMap.get_or_put OwnedStrMap.get_or_put_with OwnedStrMap.key_at OwnedStrMap.val_at"}
   _Group{"collections" "deque_new heap_new str_set"}
-  _Group{"json" "validate obj_iter ObjIter.next ObjIter.ok unescape_str obj_get obj_get_str arr_iter ArrIter.next ArrIter.ok parser Parser.parse_str Parser.parse_u64 push_str"}
+  _Group{"json" "validate obj_iter ObjIter.next ObjIter.ok unescape_str obj_get obj_get_str arr_iter ArrIter.next ArrIter.ok parser Parser.parse_str Parser.parse_u64 push_str" "ObjIter.next returns unquoted keys with escapes intact. Decode with unescape_str."}
   _Group{"json_builder" "new array Obj.add_str Obj.add_u64 Obj.add_raw Obj.finish Obj.into_buf Obj.reset Arr.add_str Arr.add_u64 Arr.add_raw Arr.finish Arr.reset"}
   _Group{"yaml" "parse Doc.root Doc.kind Doc.get Doc.get_path Doc.as_str Doc.as_int Doc.as_f64 Doc.as_bool Doc.len Doc.at Doc.entries Entries.next Doc.to_yaml"}
   _Group{"regex" "compile is_match Regex.find Regex.find_from Match.start Match.end Regex.captures Captures.get Regex.replace_all Regex.split"}
   _Group{"csv" "reader row_new Reader.next_row Row.len Row.at Reader.next_field Field.val Field.end_row parse_all Table.rows Table.at writer Writer.field Writer.end"}
+  _Group{"gzip" "compress_str decompress_str verify" "Use for bounded decompression or verification. For compression levels or incremental writes, use std/gzip_enc."}
+  _Group{"gzip_enc" "compress_str_level encoder Encoder.write Encoder.finish Encoder.close" "Use for compression levels or incremental writes. For bounded decompression or verification, use std/gzip."}
   _Group{"io" "println eprintln flush read_stdin_limit"}
   _Group{"path" "dir base ext join is_safe_rel"}
   _Group{"fs" "open create read_limit read_into write_atomic write_atomic_ex size path_kind list_dir walk_dir DirList.len DirList.name DirList.kind DirList.sort_names File.read_into File.write_all File.sync_data"}
@@ -119,7 +122,8 @@ run(n uint) int uses io alloc mem:
  sm=chk.check(&ctx)
  if ctx.errs>0: return 1
  out=str.buf_new()
+ // The complete catalog is also used to generate the signature table.
  for i..picks.len:
-  if !_module(&sm,i,rows[picks[i]].keys,&out): return 1
+  if !_module(&sm,i,rows[picks[i]],n>3,&out): return 1
  io.print(out.as_str())
  0

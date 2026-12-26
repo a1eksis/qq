@@ -28,6 +28,25 @@ SIGNATURES = {
         "Field.end_row bool",
         "Writer.end() uses alloc",
     ),
+    "json": (
+        "ObjIter.next() ?(str, str)",
+        "unescape_str(raw_inner str, out *str.Buf)!badjson uses alloc",
+    ),
+    "gzip": (
+        "decompress_str(s str, max_out uint) str.Buf!badgzip|bomb|crc uses alloc",
+        "verify<R>(reader *R, max_out uint) (uint, uint)!read|badgzip|bomb|crc uses io alloc",
+    ),
+    "gzip_enc": (
+        "compress_str_level(s str, level uint) str.Buf uses alloc",
+        "Encoder.write(s str, dst *str.Buf) uses alloc",
+        "Encoder.finish(dst *str.Buf) uses alloc",
+    ),
+}
+
+NOTES = {
+    "json": "ObjIter.next returns unquoted keys with escapes intact. Decode with unescape_str.",
+    "gzip": "Use for bounded decompression or verification. For compression levels or incremental writes, use std/gzip_enc.",
+    "gzip_enc": "Use for compression levels or incremental writes. For bounded decompression or verification, use std/gzip.",
 }
 
 
@@ -49,9 +68,16 @@ def check(qq: Path, std: Path) -> None:
         assert len(row.encode()) <= 1200, p
         singles[name] = p.stdout
 
-    batch = guide("std/csv.qq", "yaml", "csv", "std/regex", "std/yaml.qq")
+    order = ("csv", "gzip_enc", "yaml", "regex", "gzip", "json")
+    batch = guide("std/csv.qq", "std/gzip_enc.qq", "yaml", "csv", "std/regex", "std/yaml.qq", "gzip", "json")
     assert batch.returncode == 0 and not batch.stderr, batch
-    assert batch.stdout == "".join(singles[name] for name in ("csv", "yaml", "regex")), batch
+    assert batch.stdout == "".join(singles[name] for name in order), batch
+
+    all_rows = guide()
+    assert all_rows.returncode == 0 and not all_rows.stderr, all_rows
+    for name, note in NOTES.items():
+        row, = (line for line in all_rows.stdout.splitlines() if line.startswith(f"std/{name}  "))
+        assert singles[name] == f"{row}  {note}\n", all_rows
 
     for typo, module in (("yml", "yaml"), ("regx", "regex"), ("cv", "csv")):
         p = guide("yaml", typo)

@@ -126,6 +126,31 @@ copy(dst *str) uses mem:
 """, [("E122", 7, 2)]
 
 
+def buffer_copies():
+    copy = """import std/str
+append(out *str.Buf,s str) uses alloc:
+ if s.len==0 { src=0; _=src; return }
+ out.reserve(s.len)
+ trust:
+  dst=out.ptr
+  src=s.ptr as const *byte
+  if s.len>1 { out.reserve(s.len); dst=out.ptr }
+  memcpy(dst+out.len,src,s.len)
+  out.len+=s.len
+example() uses alloc:
+ out=str.buf_new()
+ inp=str.buf_from("xx")
+ append(&out,inp.as_str())
+ inp.close()
+ assert(out.as_str()=="xx")
+"""
+    yield "buffer_bytes", copy, []
+    live = copy.replace(" append(&out", " old=out.as_str()\n append(&out").replace(" inp.close()", " _=old.len\n inp.close()")
+    yield "buffer_previous_view", live, [("E130", 16, 4)]
+    retained = copy.replace("  out.len+=s.len", "  out.ptr=src as *byte\n  out.len=s.len")
+    yield "buffer_retains_source", retained, [("E130", 17, 9)]
+
+
 CHAN_SLOTS = """import std/sync
 main() int uses alloc sync:
  q=sync.chan<uint>(1)
@@ -158,7 +183,7 @@ def main():
     (ROOT / "target").mkdir(exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="scfg_const_", dir=ROOT / "target") as folder:
         paths = [(Path("std/cell.qq"), [])]
-        for name, source, positions in (*cell_cases(), *copy_cases()):
+        for name, source, positions in (*cell_cases(), *copy_cases(), *buffer_copies()):
             path = Path(folder) / (name + ".qq")
             path.write_text(source)
             paths.append((path.relative_to(ROOT), positions))

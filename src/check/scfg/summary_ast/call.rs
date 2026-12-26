@@ -1,5 +1,6 @@
 //! Propagate call summaries through receiver and argument slots.
 use super::*;
+#[path = "storage.rs"] mod storage;
 use super::super::summary::{call_invoke_args, call_store_edges, call_summary, closes_value, direct_call_id, resolved_call, InvokeArg};
 use super::super::args::actual_args;
 
@@ -104,7 +105,9 @@ impl Walk<'_> {
         // still account for descriptors copied through scalar storage.
         if self.facts.const_validation && self.scalar_slice_copy(source, count) { return false; }
         if self.arena_string_copy(dst, destination, source, count) { return false; }
-        if !self.scalar_storage(destination) { return true; }
+        if !self.scalar_storage(destination) {
+            return self.facts.const_validation || !storage::local_bytes(self, destination, source);
+        }
         let source = super::super::super::safety_util::peel_casts(&self.c.program.arena, source);
         match *self.c.types.get(self.c.ty_of(source)) {
             Ty::Ptr { inner, .. } => self.facts.escape(inner),

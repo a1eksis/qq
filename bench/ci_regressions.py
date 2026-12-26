@@ -99,7 +99,10 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--qq", type=Path, default=ROOT / "bin/qq")
     parser.add_argument("--qqc", type=Path, default=ROOT / "target/release/qqc")
+    parser.add_argument("--jobs", type=int, default=6, help="number of concurrent regression suites")
     args = parser.parse_args()
+    if args.jobs < 1:
+        parser.error("--jobs must be positive")
     if sys.platform != "linux" or platform.machine() != "x86_64":
         parser.error("requires Linux x86_64")
     qq, qqc = str(args.qq.resolve()), str(args.qqc.resolve())
@@ -245,7 +248,7 @@ def main() -> int:
             return f"{len(runners)} runners reject missing --qq paths"
 
         failures = 0
-        with ThreadPoolExecutor(6) as pool:
+        with ThreadPoolExecutor(args.jobs) as pool:
             # Start the longest suites before short jobs fill the queue.
             heavy_first = ("test_shared_mir", "fuzz_tier3_parsers", "safety_cfg_parity",
                            "test_err_alias_sites", "diff_fuzz", "fuzz_soundness",

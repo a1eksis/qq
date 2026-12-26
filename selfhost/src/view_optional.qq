@@ -1,0 +1,55 @@
+/// Project a lazy fallback without treating zero or false as absent.
+import ast.*
+import view_expr.*
+import view_place.*
+
+_local(use v *View,id uint) bool:
+ e=tree.exprs[id]
+ e.kind==EK_IDENT&&v.known(e.s)
+
+pkg value(use v *View,left,right,outer,expected uint) uses alloc:
+ if lang==JS:
+  if outer>0: v.put("(")
+  v.expr(left,3);v.put(" ?? ");v.expr(right,3,expected=expected)
+  if outer>0: v.put(")")
+ elif lang==PY&&_local(v,left)&&view_chain.go_simple(tree,right):
+  if outer>0: v.put("(")
+  v.expr(left);v.put(" if ");v.expr(left);v.put(" is not None else ");v.expr(right,expected=expected)
+  if outer>0: v.put(")")
+ else:
+  v.helper(if lang==PY: "or_else" else: "orElse");v.expr(left)
+  v.put(if lang==PY: ", lambda: " else: ", func() auto { return ")
+  v.closure_expr(right);v.put(if lang==PY: ")" else: " })")
+
+pkg assign(use v *View,st Stmt,e Expr,fresh,written bool) uses alloc:
+ if fresh&&lang!=JS&&(lang==GO||!_local(v,e.a)):
+  missing(v,e.a,tree.exprs[st.a].s)
+  v.line(seen);bind_to(v,st.a,false);v.expr(e.b);v.end_block()
+ else {bind_to(v,st.a,fresh,written);v.expr(st.c)}
+
+// Failure can still read the old value. Select a complex destination before the call.
+pkg reassign(use v *View,st Stmt,b IfData) uses alloc:
+ with tree
+ target=exprs[st.a];named=target.kind==EK_IDENT
+ exits=view_block.exits(tree,b.eb_s,b.eb_n)
+ if named&&!exits&&lang==PY&&_local(v,b.cond)&&b.eb_n==1:
+  alt=stmts[ids[b.eb_s]]
+  if alt.kind==SK_EXPR&&view_chain.go_simple(tree,alt.a):
+   bind_to(v,st.a,false);value(v,b.cond,alt.a,0,NO);return
+ saved=destination;mark=names.len
+ if !named:
+  slot=view_names.generated(v,"qq_slot",st.c)
+  if lang==JS: v.put("const ")
+  v.put(slot);v.put(if lang==GO: " := " else: " = ");address(v,st.a);v.line(seen)
+  destination=Destination{id=st.a slot=mark}
+  names.push(Binding{name=slot ty=NO})
+ tmp=view_names.generated(v,"qq_value",st.c)
+ missing(v,b.cond,tmp)
+ view_block.emit_body(v,b.eb_s,b.eb_n,!exits,dest=st.a);v.end_block()
+ if named&&target.s=="_": return
+ if !exits:
+  if lang==PY {v.line(seen);v.put("else")} else: v.put(" else")
+  v.begin()
+ v.line(seen);bind_to(v,st.a,false);v.put(tmp)
+ if !exits: v.end_block()
+ if !named {names.truncate(mark);destination=saved}

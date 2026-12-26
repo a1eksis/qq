@@ -5,6 +5,7 @@ import view_chain
 
 // A bare call cannot be an assignment target. Pointer slot zero names the same place.
 place(use v *View,id uint) uses alloc:
+ if d=destination: if d.id==id: return indirect(v,names[d.slot].name)
  e=tree.exprs[id]
  if lang==PY&&e.kind==EK_IDENT:
   if has_name(py_captures.as_slice(),e.s): py_nonlocals.push(e.s)
@@ -26,18 +27,18 @@ direct(use v *View,st Stmt) bool:
  // A call in the condition or selected arm may change even a bare index.
  v.value_arms(ifs[value.a],stable=true)
 
-_address(use v *View,id uint) uses alloc:
+pkg address(use v *View,id uint) uses alloc:
  e=tree.exprs[id]
  if e.kind==EK_DEREF: v.expr(e.a)
  elif lang==GO {v.put("&");place(v,id)}
  else {v.helper("ref");place(v,id);v.put(")")}
 
 _save(use v *View,id uint) uses alloc:
- v.put(place_slot);v.put(" = ");_address(v,id);v.line(seen)
+ v.put(place_slot);v.put(" = ");address(v,id);v.line(seen)
 
-_indirect(use v *View) uses alloc:
+pkg indirect(use v *View,slot str) uses alloc:
  if lang==GO: v.put("*")
- v.put(place_slot)
+ v.put(slot)
  if lang!=GO: v.put("[0]")
 
 // qq reads the scalar only after evaluating the right-hand side.
@@ -45,13 +46,13 @@ update(use v *View,st Stmt,op str) uses alloc:
  if lang!=PY {v.put("{");depth++;v.line(seen)}
  if lang==JS: v.put("const [")
  v.put(place_slot);v.put(", ");v.put(place_rhs);v.put(v.style(" = ","] = ["," := "))
- _address(v,st.a);v.put(", ");v.expr(st.c)
+ address(v,st.a);v.put(", ");v.expr(st.c)
  if lang==JS: v.put("]")
- v.line(seen);_indirect(v);v.put(op);v.put(place_rhs)
+ v.line(seen);indirect(v,place_slot);v.put(op);v.put(place_rhs)
  if lang!=PY: v.end_block()
 
 through(use v *View,st Stmt) uses alloc:
- _save(v,st.a);_indirect(v);v.put(" = ");v.expr(st.c)
+ _save(v,st.a);indirect(v,place_slot);v.put(" = ");v.expr(st.c)
 
 missing(use v *View,condition uint,name str) uses alloc:
  if lang==JS: v.put("const ")
@@ -67,10 +68,10 @@ fill(use v *View,st Stmt) uses alloc:
  v.put("if ")
  if named: place(v,st.a)
  else:
-  if lang==GO {v.put(place_slot);v.put(" := ");_address(v,st.a);v.put("; ")}
-  _indirect(v)
+  if lang==GO {v.put(place_slot);v.put(" := ");address(v,st.a);v.put("; ")}
+  indirect(v,place_slot)
  v.put(if lang==PY: " is None" else: " == nil")
  v.begin();v.line(seen)
  if named: bind_to(v,st.a,false)
- else {_indirect(v);v.put(" = ")}
+ else {indirect(v,place_slot);v.put(" = ")}
  v.expr(st.c);v.end_block()

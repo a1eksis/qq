@@ -179,6 +179,14 @@ _assign(use v *View,st Stmt,written bool,extract bool=true):
   place(v,st.a);v.put(if st.b==AO_ADD: " += " else: " -= ")
   if tmp!=NO: v.put(names[tmp].name) else: v.expr(st.c)
   return
+ if st.b==AO_SET&&e.kind==EK_COALESCE&&target.kind==EK_IDENT&&target.s!="_":
+  saved=replacement
+  if exprs[e.a].kind==EK_CATCH:
+   tmp=_operand(v,e.a,allow_inline=true)
+   if tmp!=NO: replacement=Replacement{id=e.a slot=tmp}
+  view_optional.assign(v,st,e,fresh,written)
+  replacement=saved;return
+ if st.b==AO_SET&&!fresh&&e.kind==EK_IF&&ifs[e.a].bind=="$v": return view_optional.reassign(v,st,ifs[e.a])
  if st.b==AO_SET&&fresh&&lang==PY&&e.kind==EK_IF&&ifs[e.a].bind=="$v":
   b=ifs[e.a]
   v.put("if (");v.expr(st.a);v.put(" := ");v.expr(b.cond);v.put(") is None")
@@ -189,11 +197,6 @@ _assign(use v *View,st Stmt,written bool,extract bool=true):
   else {v.put("let ");bind_to(v,st.a,false)}
  elif st.b==AO_SET:
   if lang==PY&&!view_lit.constant(tree,st.c)&&reach.has_call(tree,st.a): return view_place.through(v,st)
-  if e.kind==EK_IF&&ifs[e.a].bind=="$v"&&!view_chain.simple(v,st.a):
-   b=ifs[e.a];tmp=view_names.generated(v,"qq_value",exprs[st.c].line);v.put(if lang==JS: "const " else: "");v.put(tmp)
-   v.put(if lang==GO: " := " else: " = ");v.expr(b.cond);v.line(seen);v.put(if lang==JS: "if (" else: "if ");v.put(tmp)
-   v.put(v.style(" is None"," === null)"," == nil"));v.begin();_block(v,b.eb_s,b.eb_n,true,"",st.a);v.end_block();if lang==PY {v.line(seen);v.put("else")} else: v.put(" else")
-   v.begin();v.line(seen);place(v,st.a);v.put(" = ");v.put(tmp);v.end_block();return
   bind_to(v,st.a,fresh,written)
   if view_names.contextual(tree,e)&&e.kind!=EK_IF: return v.expr(st.c,expected=view_names.expr_type(v,st.a))
   if lang==GO&&fresh&&e.kind in EK_INT,EK_CHAR: return view_go.initial(v,st.c)

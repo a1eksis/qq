@@ -7,6 +7,7 @@ const GO=3
 struct Binding: name str,ty,iteration,initial uint,has_initial bool,vec_elem uint,has_vec_elem bool
 // Catch temporaries live in names and optional loop temporaries in source_names.
 struct Replacement: id,slot uint,optional bool
+struct Destination: id,slot uint
 struct PyTask: id uint, name str
 struct Site: view,source,size uint
 struct Namespace: name str,slot,pos,row,first_use uint,shadowed bool
@@ -33,6 +34,7 @@ struct View:
  globals,py_writes,py_nonlocals,py_captures,source_names Vec<str>
  receiver,fields_of,go_err,go_result,js_err,go_error_pkg,place_slot,place_rhs,variant_ns str
  replacement ?Replacement
+ destination ?Destination
  go_enums Vec<str>
  modules Vec<Namespace>
 
@@ -384,6 +386,7 @@ View._recover(e Expr):
 View.expr(id uint,outer uint=0,tight bool=false,expected uint=NO) uses alloc:
  with tree
  if raw||id==NO: return
+ if d=destination: if d.id==id: return view_place.indirect(self,names[d.slot].name)
  if r=replacement:
   if id==r.id:
    if lang==GO&&r.optional: put("*")
@@ -479,12 +482,7 @@ View.expr(id uint,outer uint=0,tight bool=false,expected uint=NO) uses alloc:
   elif lang!=GO&&!optional_result: expr(e.a,outer)
   else {helper("propagate");expr(e.a);put(")")}
  elif k==EK_CATCH: _recover(e)
- elif k==EK_COALESCE:
-  if lang==JS {if outer>0: put("(");expr(e.a,3);put(" ?? ");expr(e.b,3);if outer>0: put(")")}
-  else:
-   put(style("or_else(","","orElse("));expr(e.a)
-   put(if lang==PY: ", lambda: " else: ", func() auto { return ")
-   closure_expr(e.b);put(if lang==PY: ")" else: " })")
+ elif k==EK_COALESCE: view_optional.value(self,e.a,e.b,outer,expected)
  elif k==EK_TRUST:
   inner=view_trust.inline_value(tree,e,in_test)
   if inner==NO: view_trust.expression(self,e)

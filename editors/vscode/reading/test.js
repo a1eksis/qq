@@ -178,6 +178,8 @@ _total() uint!late:
   const partialPair = read(pair.replace(' !late: (3,4)', '') + '\n', style)
   assert.ok(partialPair.mixed && !partialPair.paused, partialPair.text)
 
+  require('./optional.test.js')(read, style)
+
   const trusted = project(`_value() ?uint: 1
 _inc(n uint) uint: n+1
 test "require a value inside trust":

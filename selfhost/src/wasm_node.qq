@@ -66,12 +66,13 @@ pkg bind_math(sb *Buf, link str) uses alloc:
 // Recheck the live value without hashing long values on every POSIX read.
 // On Windows share immutable values across aliases and leave name matching to Node.
 pkg push_getenv(sb *Buf, memory str = "mem") uses alloc:
- sb.push("let envCache;\nfunction getenv(p,n,ol){\n")
+ sb.push("let envCache,envLenBuf,envLenView;\nfunction getenv(p,n,ol){\n")
  sb.push(" const k=gs(p,n),v=!k.includes('\\0')&&Object.prototype.hasOwnProperty.call(process.env,k)?process.env[k]:undefined;\n")
  sb.push(" if(typeof v!=='string')return retBytes(null,ol);\n")
  sb.push(" const cache=envCache??=new Map(),key=process.platform==='win32'?v:k;let r=cache.get(key);\n")
  sb.push(" if(!r||r.value!==v){const b=enc.encode(v);r={value:v,p:allocStr(b),n:BigInt(b.length)};cache.set(key,r);}\n")
- sb.push(" if(ol)new DataView("); sb.push(memory); sb.push(".buffer).setBigUint64(ol>>>0,r.n,true);return r.p;\n}\n")
+ // Read the current buffer after allocStr, which may grow guest memory.
+ sb.push(" if(ol){const m="); sb.push(memory); sb.push(".buffer;if(m!==envLenBuf){envLenView=new DataView(m);envLenBuf=m;}envLenView.setBigUint64(ol>>>0,r.n,true);}return r.p;\n}\n")
 
 pkg push_math_imports(sb *Buf) uses alloc:
  sb.push("const qqMath={")

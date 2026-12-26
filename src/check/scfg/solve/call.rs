@@ -185,17 +185,6 @@ fn copy_backing(cfg: &Scfg, st: &mut State, dst: u64, src: u32, kind: u8) {
     }
 }
 
-fn vec_receiver(c: &Checked, cfg: &Scfg, st: &State, op: ScfgOp, recv: Option<ExprId>, vec: VecOp) -> Option<u64> {
-    let recv = recv?;
-    let (_, pointer, elem) = c.vec_buf_elem(c.ty_of(recv))?;
-    if !is_view_ty(c, elem) { return None; }
-    let key = place_key(cfg, op.place);
-    if !pointer || vec != VecOp::Item && receiver::retained_table(c, cfg, st, op, recv, key, elem) { return Some(key); }
-    let mut targets = st.source_deps(key).filter(|d| d.physical());
-    let d = targets.next()?;
-    (d.address && !d.conditional && d.generation == 0 && targets.next().is_none()).then_some(d.target)
-}
-
 // Record the first mutation after each loan, even when a root has earlier unrelated events.
 fn invalidate_loans(st: &mut State, key: u64, span: ScfgSpan, arena: bool) {
     let mut hit = false;
@@ -304,7 +293,7 @@ pub(super) fn transfer_call(c: &Checked, cfg: &Scfg, st: &mut State, facts: &Fac
     }
     let writes = vec == VecOp::Clear || mut_recv || cs.scalar_mut & 1 != 0;
     let table = if writes || matches!(vec, VecOp::Item | VecOp::Slice) {
-        vec_receiver(c, cfg, st, op, recv, vec)
+        receiver::vec_receiver(c, cfg, st, op, recv, vec)
     } else { None };
     if writes && let Some(key) = table { invalidate_loans(st, key, op.span, false); }
     if mut_recv && cs.close_p & 1 == 0 && cs.mut_self_fmask & (1 << 63) != 0
@@ -340,6 +329,9 @@ pub(super) fn transfer_call(c: &Checked, cfg: &Scfg, st: &mut State, facts: &Fac
                         if cs.mut_self_fmask & (1 << i) != 0 { st.inval_except(compose_field(key, i), except, op.span, inc_ar); }
                     }
                 }
+            } else if cs.close_p & 1 == 0 && recv.is_some_and(|id| reach::retained_table(c, cfg, st, op, id, place_key(cfg, op.place), true)) {
+                let k = place_key(cfg, op.place);
+                st.inval_except(k, k, op.span, inc_ar);
             } else { effect(c, cfg, st, facts, op.place, recv.map_or(SC_NO, |id| id.0), op.span, cs.mut_p & 1 != 0, cs.close_p & 1 != 0, inc_ar, false); }
         }
     }

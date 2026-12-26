@@ -1,5 +1,5 @@
 /// Reachable physical storage for call effects, aliases and escapes.
-import ast.*; import tys.*; import scfg_state.*; import scfg_ir.*; import safety_util; import std/vec
+import ast.*; import tys.*; import scfg_state.*; import scfg_ir.*; import safety_util; import std/vec; import std/str; import scfg_sum_util; import scfg_ops
 
 EXACT=0
 FIELDS=1
@@ -103,3 +103,37 @@ operand_conflict(cfg const *Scfg, st const *ScfgState, d ScfgDep) bool:
   if pid==reset.dst: return earlier
   if place_key(cfg,pid)==d.place: earlier=true
  false
+
+// A direct vector parameter retains input strings in its elements.
+// The vector itself still supplies the table for a slice.
+pkg string_vector(sm *Sema, cfg const *Scfg, deps const *Vec<ScfgDep>, recv,key uint) uint:
+ if key_root_kind(key)!=SC_ROOT_PARAM || key!=key_root_only(key) || cfg.fn_id>=sm.fns.len || recv>=sm.ctx.exprs.len || sm.ctx.exprs[recv].kind!=EK_IDENT: return NO
+ i=key & 0x00ffffff; fun const *FnInfo=&sm.fns[cfg.fn_id]; ty=sm.einfo[recv].ty
+ if i==0 || i>fun.par_n || sm.fparams[fun.par_s+i-1].ty!=ty: return NO
+ if ty>=sm.tys.len || !sm.is_ptr(ty): return NO
+ elem=sm.vec_buf_elem(ty); if elem==NO: return NO
+ if elem!=T_STR:
+  if elem>=sm.tys.len || sm.tys[elem].kind!=K_STRUCT: return NO
+  si=sm.structs[sm.tys[elem].a]
+  for j..si.f_n: if sm.sfields[si.f_s+j].ty!=T_STR: return NO
+ found=false
+ for d in deps:
+  if key_root_only(d.place)!=key || !dep_physical(d): continue
+  if d.place!=key || d.gen!=0 || !input_string(sm,cfg,d): return NO
+  found=true
+ if found: sm.tys[sm.tys[ty].a].a else: NO
+
+// Mutating a vector through its address leaves the bytes of retained strings read-only.
+pkg string_address(sm *Sema,cfg const *Scfg,st const *ScfgState,expr uint,d ScfgDep) bool:
+ (d.flags & 1)!=0 && d.kind==1 && d.gen==0 && string_vector(sm,cfg,&st.deps,expr,d.target)!=NO && scfg_ops.incoming_parameter(sm,cfg,st,expr,d.target)
+
+pkg retained_table(sm *Sema, cfg const *Scfg, st const *ScfgState, op ScfgOp, recv,key uint,push bool) bool:
+ sid=string_vector(sm,cfg,&st.deps,recv,key); if sid==NO: return false
+ fid=scfg_sum_util.resolved_callee_fid(sm,op.origin_expr)
+ if fid>=sm.fns.len || sm.fns[fid].recv!=sid || sm.fns[fid].module!=sm.structs[sid].module: return false
+ if push:
+  name=sm.fns[fid].name
+  if p=str.index_of_byte(name,'$'): name=name[0..p]
+  if name!="push" || sm.einfo[recv].rk!=RK_LOCAL || local_root_key(sm,cfg.fn_id,sm.einfo[recv].r1)!=key: return false
+  return scfg_ops.incoming_parameter(sm,cfg,st,recv,key)
+ true

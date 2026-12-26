@@ -39,22 +39,6 @@ _copy_backing(cfg const *Scfg, st *ScfgState, dst, src_pid uint, kind byte) uses
    else: d.flags&=~SC_FLAG_CARRIED
   _=st.add_dep(dst, d.target, d.gen, d.origin, dk, d.flags, d.storage_place, d.storage_tail)
 
-_vec_receiver(sm *Sema, cfg const *Scfg, st const *ScfgState, op ScfgOp, recv,vo uint) uint uses alloc:
- if recv>=sm.einfo.len: return NO
- ty=sm.einfo[recv].ty; if ty>=sm.tys.len: return NO
- elem=sm.vec_buf_elem(ty); if !_is_view_ty(sm, elem): return NO
- key=place_key(cfg, op.place)
- if sm.tys[ty].kind!=K_PTR: return key
- use deps=vec.new<ScfgDep>(); collect_source_deps(&st.deps, key, &deps)
- if vo!=SC_VEC_ITEM && retained_table(sm,cfg,&deps,op,recv,key,elem): return key
- target=NO
- for i..deps.len:
-  d=deps[i]
-  if !dep_physical(d): continue
-  if target!=NO || (d.flags & 3)!=1 || d.gen!=0: return NO
-  target=d.target
- target
-
 _has_ptr_base(sm *Sema, eid uint) bool:
  cur=eid
  for _..16:
@@ -338,7 +322,7 @@ pkg transfer_call(sm *Sema, cfg const *Scfg, st *ScfgState, sum const *ScfgSum, 
   receiver_keys(sm, cfg, st, op, &akeys)
   for i..akeys.len: st.invalidate_loans(akeys[i], op.span, true)
  writes=vo==SC_VEC_CLEAR || mut_recv || (cs.scalar_mut & 1)!=0
- table=if writes || (vo in SC_VEC_ITEM,SC_VEC_SLICE): _vec_receiver(sm, cfg, st, op, recv_e, vo) else: NO
+ table=if writes || (vo in SC_VEC_ITEM,SC_VEC_SLICE): vector_receiver(sm, cfg, st, op, recv_e, vo) else: NO
  if writes && table!=NO: st.invalidate_loans(table, op.span, false)
  if mut_recv && (cs.close_p & 1)==0 && (cs.mut_self_fmask & (1<<63))!=0 && (inc_ar || !(cs.is_arena || (recv_e!=NO && recv_e<sm.einfo.len && is_arena_ty(sm, sm.einfo[recv_e].ty)))):
   mutate_incoming_fields(sm, cfg, st, op, inc_ar)
@@ -362,6 +346,8 @@ pkg transfer_call(sm *Sema, cfg const *Scfg, st *ScfgState, sum const *ScfgSum, 
     if !has_rkeys { receiver_keys(sm, cfg, st, op, &rkeys); has_rkeys=true }
     for ri..rkeys.len:
      for fi..63 { if (cs.mut_self_fmask & (1<<fi))!=0: st.invalidate_deps_on_except(compose_field_key(rkeys[ri], fi), exc, op.span, inc_ar) }
+   elif (cs.close_p&1)==0 && scfg_reach.retained_table(sm,cfg,st,op,recv_e,place_key(cfg,op.place),true):
+    k=place_key(cfg,op.place); st.invalidate_deps_on_except(k,k,op.span,inc_ar)
    else: _apply_slot_effect(sm, cfg, st, op.place, recv_e, op.span, (cs.mut_p & 1)!=0, (cs.close_p & 1)!=0, inc_ar)
  // Indexed receivers share a key with other elements. Only a direct local or its exact pointer can replace the whole Vec.
  if vo==SC_VEC_CLEAR && table!=NO && table==key_root_only(table) && key_root_kind(table)==SC_ROOT_LOCAL && recv_e<sm.ctx.exprs.len && sm.ctx.exprs[recv_e].kind==EK_IDENT:

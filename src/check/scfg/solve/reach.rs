@@ -113,3 +113,35 @@ pub(super) fn operand_conflict(cfg: &Scfg, st: &State, d: Dep) -> bool {
     }
     false
 }
+
+// Stored strings supply bytes to the elements. A slice of the vector
+// still reads the table through the incoming pointer.
+pub(super) fn string_vector(c: &Checked, cfg: &Scfg, st: &State, recv: ExprId, key: u64) -> Option<crate::types::StructId> {
+    if root_kind(key) != SC_ROOT_PARAM || key != root_only(key) || !matches!(c.program.arena.get_expr(recv).0, Expr::Ident(_)) { return None; }
+    let i = (key as usize & 0x00ff_ffff).checked_sub(1)?;
+    let ty = c.ty_of(recv);
+    if cfg.function(c).and_then(|f| f.params.get(i)).is_none_or(|p| p.1 != ty) { return None; }
+    let Some((sid, true, elem)) = c.vec_buf_elem(ty) else { return None };
+    if elem != c.types.str_ && !matches!(c.types.get(elem), Ty::Struct(s) if c.types.structs[s.0 as usize].fields.iter().all(|f| f.ty == c.types.str_)) { return None; }
+    let mut found = false;
+    for &d in st.source_deps(key).filter(|d| d.physical()) {
+        if d.place != key || d.generation != 0 || !input_string(c, cfg, d) { return None; }
+        found = true;
+    }
+    found.then_some(sid)
+}
+
+// Mutating a vector through its address leaves the bytes of retained strings read-only.
+pub(super) fn string_address(c: &Checked, cfg: &Scfg, st: &State, expr: ExprId, d: Dep) -> bool {
+    d.address && d.kind == 1 && d.generation == 0 && string_vector(c, cfg, st, expr, d.target).is_some()
+        && copy::incoming_parameter(c, cfg, st, expr, d.target)
+}
+
+pub(super) fn retained_table(c: &Checked, cfg: &Scfg, st: &State, op: ScfgOp, recv: ExprId, key: u64, push: bool) -> bool {
+    let Some(sid) = string_vector(c, cfg, st, recv, key) else { return false };
+    let Some(fid) = super::super::summary::direct_call_id(c, op.origin_expr) else { return false };
+    let f = &c.fns[fid as usize];
+    if f.recv != Some(sid) || f.module != c.types.structs[sid.0 as usize].module { return false; }
+    !push || f.name.split('$').next() == Some("push") && alias::expr_key(c, cfg, recv, 0) == key
+        && copy::incoming_parameter(c, cfg, st, recv, key)
+}

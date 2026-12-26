@@ -404,7 +404,8 @@ pub(super) fn check_alias(c: &Checked, cfg: &Scfg, st: &State, facts: &Facts, su
         if key != u64::MAX && root_kind(key) != SC_ROOT_TEMP {
             vals.push(AliasPlace { key, group, mutable: (cs.mut_p | cs.scalar_mut | cs.close_p) & 1 != 0, expr: recv, slot_address: false });
         }
-        if recv.is_some_and(|r| matches!(c.types.get(c.ty_of(r)), Ty::Ptr { .. } | Ty::Slice { .. } | Ty::Str | Ty::Bytes)) {
+        if recv.is_some_and(|r| matches!(c.types.get(c.ty_of(r)), Ty::Ptr { .. } | Ty::Slice { .. } | Ty::Str | Ty::Bytes)
+            && !reach::retained_table(c, cfg, st, op, r, key, true)) {
             for d in st.deps.iter().filter(|d| d.place == key && d.physical() && d.kind == 1) {
                 vals.push(AliasPlace { key: d.target, group, mutable: (cs.mut_p | cs.scalar_mut | cs.close_p) & 1 != 0, expr: recv, slot_address: false });
             }
@@ -456,8 +457,10 @@ pub(super) fn check_alias(c: &Checked, cfg: &Scfg, st: &State, facts: &Facts, su
                     && !(strings && d.place == direct) && !(d.kind == 0 && matches!(c.types.get(ty), Ty::Ptr { inner, .. } if matches!(c.types.get(*inner), Ty::Struct(_))));
                 let slot_address = write::direct_slot_dep(c, arg.expr, d) || (scalar_slot_write && d.kind == 1);
                 vals.push(AliasPlace { key: d.target, group, mutable: dep_mut, expr: Some(arg.expr), slot_address });
+                let table = dep_mut && !slot.close_p && reach::string_address(c, cfg, st, arg.expr, *d);
                 for key in reach::targets(&st.deps, d.target, reach::Edges::Fields) {
-                    vals.push(AliasPlace { key, group, mutable: dep_mut && !(strings && d.target == direct), expr: Some(arg.expr), slot_address: false });
+                    let retained = table && st.deps.iter().any(|s| s.place == d.target && s.target == key && s.physical());
+                    vals.push(AliasPlace { key, group, mutable: dep_mut && !retained && !(strings && d.target == direct), expr: Some(arg.expr), slot_address: false });
                 }
             }
         }

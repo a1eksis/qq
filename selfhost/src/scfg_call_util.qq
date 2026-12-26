@@ -1,6 +1,6 @@
 /// Receiver, parameter-0, and retained-store helpers for `SC_CALL` transfer in Safety CFG.
 import ast.*; import tys.*; import scfg_ir.*; import scfg_state.*; import scfg_sum_util.*
-import scfg_alias.*; import scfg_ops.*; import scfg_assign
+import scfg_reach; import scfg_alias.*; import scfg_ops.*; import scfg_assign
 import drop_plan; import safety_flags; import safety_util; import std/vec
 
 _is_owning_ty(sm *Sema, ty uint) bool: ty!=NO && ty<sm.ty_flags.len && (sm.ty_flags[ty] & safety_flags.OWN)!=0
@@ -41,11 +41,28 @@ pkg direct_vector_field(sm *Sema, key, ty uint) bool:
  if key_root_kind(key)!=SC_ROOT_PARAM || field==0 || field>31 || (key & (1<<52))!=0: return false
  ty<sm.tys.len && sm.tys[ty].kind==K_STRUCT && sm.vec_buf_elem(ty)!=NO && sm.structs[sm.tys[ty].a].name!="Buf"
 
+pkg vector_receiver(sm *Sema, cfg const *Scfg, st const *ScfgState, op ScfgOp, recv,vo uint) uint uses alloc:
+ if recv>=sm.einfo.len: return NO
+ ty=sm.einfo[recv].ty; if ty>=sm.tys.len: return NO
+ elem=sm.vec_buf_elem(ty); if !is_view_ty(sm, elem): return NO
+ key=place_key(cfg, op.place)
+ if sm.tys[ty].kind!=K_PTR: return key
+ if vo!=SC_VEC_ITEM && scfg_reach.retained_table(sm,cfg,st,op,recv,key,false): return key
+ use deps=vec.new<ScfgDep>(); collect_source_deps(&st.deps, key, &deps)
+ target=NO
+ for i..deps.len:
+  d=deps[i]
+  if !dep_physical(d): continue
+  if target!=NO || (d.flags & 3)!=1 || d.gen!=0: return NO
+  target=d.target
+ target
+
 pkg receiver_keys(sm *Sema, cfg const *Scfg, st const *ScfgState, op ScfgOp, out *Vec<uint>) uses alloc:
  expr=call_receiver_expr(sm,op); vector=false
  if expr<sm.einfo.len && cfg.fn_id<sm.fns.len:
   ty=sm.einfo[expr].ty
   key=place_key(cfg,op.place)
+  if scfg_reach.retained_table(sm,cfg,st,op,expr,key,true) { out.clear(); out.push(key); return }
   if ty<sm.tys.len && (if sm.is_ptr(ty): sm.vec_buf_elem(ty)==T_STR else: direct_vector_field(sm,key,ty)):
    if sm.is_ptr(ty): ty=sm.tys[ty].a
    sid=sm.tys[ty].a; fid=resolved_callee_fid(sm,op.origin_expr)
@@ -76,25 +93,6 @@ pkg slot_keys(sm *Sema, cfg const *Scfg, st const *ScfgState, pid, expr uint, ou
                  (k==out[0] && key_root_only(d.place)==key_root_only(k) && string_field(sm,cfg,d))): continue
    target=slot_target(k,d,base)
    if target!=NO && !safety_util.has_u(out,target): out.push(target)
-
-// A direct vector parameter retains input strings in its elements.
-// The vector itself still supplies the table for a slice.
-pkg retained_table(sm *Sema, cfg const *Scfg, deps const *Vec<ScfgDep>, op ScfgOp, recv,key,elem uint) bool:
- if key_root_kind(key)!=SC_ROOT_PARAM || key!=key_root_only(key) || cfg.fn_id>=sm.fns.len || recv>=sm.ctx.exprs.len || sm.ctx.exprs[recv].kind!=EK_IDENT: return false
- i=key & 0x00ffffff; fun const *FnInfo=&sm.fns[cfg.fn_id]; ty=sm.einfo[recv].ty
- if i==0 || i>fun.par_n || sm.fparams[fun.par_s+i-1].ty!=ty: return false
- sid=sm.tys[sm.tys[ty].a].a; fid=resolved_callee_fid(sm,op.origin_expr)
- if fid>=sm.fns.len || sm.fns[fid].recv!=sid || sm.fns[fid].module!=sm.structs[sid].module: return false
- if elem!=T_STR:
-  if elem>=sm.tys.len || sm.tys[elem].kind!=K_STRUCT: return false
-  si=sm.structs[sm.tys[elem].a]
-  for j..si.f_n: if sm.sfields[si.f_s+j].ty!=T_STR: return false
- found=false
- for d in deps:
-  if !dep_physical(d): continue
-  if d.place!=key || d.gen!=0 || !input_string(sm,cfg,d): return false
-  found=true
- found
 
 // A projected receiver may start at a pointer field. Use the closest
 // selector and project only the suffix below it.

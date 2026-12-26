@@ -328,7 +328,11 @@ fn temporary(c: &Checked, cfg: &Scfg, st: &mut State, facts: &Facts, op: ScfgOp)
         }
         _ => {
             st.copy_deps(dst, src);
-            if !has_deps(st, dst) && anchor(c, facts, op.origin_expr, src) {
+            // Retained strings do not replace the address of the vector itself.
+            if op.origin_expr != SC_NO && reach::string_vector(c, cfg, st, ExprId(op.origin_expr), src).is_some()
+                && incoming_parameter(c, cfg, st, ExprId(op.origin_expr), src) {
+                let _ = add_dep(st, Dep { place: dst, target: src, origin: op.span, kind: 1, address: true, ..Dep::default() });
+            } else if !has_deps(st, dst) && anchor(c, facts, op.origin_expr, src) {
                 projection::anchor_external(c, st, dst, src, op);
                 if !has_deps(st, dst) { add_anchor(st, dst, src, op.span); }
             }

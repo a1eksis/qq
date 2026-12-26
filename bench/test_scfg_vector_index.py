@@ -128,6 +128,43 @@ f(s str) uses alloc:
     incoming = """import std/vec
 emit(s str,out *vec.Vec<str>) uses alloc:
 """
+    rows = """import std/vec
+struct Row: key str, value str
+emit(key,value str,out *vec.Vec<Row>) uses alloc:
+"""
+    push = "out.push(Row{key[..] value})"
+    yield "incoming_rows", rows + f" for i..2: {push}\n", "pass"
+    yield "incoming_table_read", rows + f" {push}\n out.push(Row{{out.as_slice()[0].key value}})\n", "alias"
+    yield "incoming_table_write", rows + f" {push}\n saved=out.as_slice()\n {push}\n _=saved.len\n", "write"
+    copied = rows + f" {push}\n p=out\n"
+    yield "incoming_copy_read", copied + " out.push(Row{p.as_slice()[0].key value})\n", "alias"
+    yield "incoming_copy_write", copied + f" saved=p.as_slice()\n {push}\n _=saved.len\n", "write"
+    slots = rows.replace("out *", "out,other *") + f" {push}\n"
+    yield "incoming_rebind", slots + " p=out\n out=other\n _=p.len\n", "pass"
+    yield "incoming_forwarded", """import std/vec
+collect(entry str,roots *vec.Vec<str>) uses alloc: roots.push(entry)
+append(roots *vec.Vec<str>,entry str) uses alloc:
+ roots.push(entry)
+ collect(entry,roots)
+""", "pass"
+    yield "incoming_overlap", """import std/vec
+pair(a,b *vec.Vec<str>) uses alloc:
+ a.push("x")
+ b.push("y")
+emit(roots *vec.Vec<str>,entry str) uses alloc:
+ roots.push(entry)
+ p=roots
+ pair(p,roots)
+""", "alias"
+    yield "incoming_swap", slots + " out,other=(other,out)\n _=other.len\n", "pass"
+    kept = "import std/str\n" + rows + f" {push}\n"
+    yield "incoming_element_lifetime", kept + """read() uses alloc:
+ b=str.buf_from("key")
+ out=vec.new<Row>()
+ emit(b.as_str(),"v",&out)
+ b.close()
+ _=out.get(0).key
+""", "write"
     yield "pointer_input", incoming + " out.push(s)\n" * 3, "pass"
     yield "pointer_copy", incoming + " p=out\n for i..2: p.push(s)\n", "pass"
     yield "pointer_watch", """import std/vec

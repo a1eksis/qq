@@ -198,7 +198,9 @@ impl Parser<'_> {
             } else if self.eat(&TokKind::Question) {
                 self.expr(Expr::Try(expr), start)
             } else if self.at_inline_catch(0) {
-                self.parse_inline_catch(expr, start)
+                let (caught, new_statement) = self.parse_inline_catch(expr, start);
+                if new_statement { expr = caught; self.step_chain(&mut steps); break; }
+                caught
             } else {
                 break;
             };

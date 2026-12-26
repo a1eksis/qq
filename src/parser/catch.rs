@@ -199,8 +199,8 @@ impl Parser<'_> {
         Some(body)
     }
 
-    pub(super) fn parse_inline_catch(&mut self, inner: ExprId, start: Span) -> ExprId {
-        let mut arms = Vec::new();
+    pub(super) fn parse_inline_catch(&mut self, inner: ExprId, start: Span) -> (ExprId, bool) {
+        let (mut arms, mut indented) = (Vec::new(), false);
         while self.at_inline_catch(0) {
             self.bump();
             let Some(mut arm) = self.catch_arm() else { break };
@@ -210,11 +210,15 @@ impl Parser<'_> {
                     "nested braced error handlers require ':' before '{ ... }' (use '!tag: { ... }')");
             }
             self.no_inline_catch = true;
+            indented = self.at(&TokKind::Colon) && self.peek(1).kind == TokKind::Newline && self.peek(2).kind == TokKind::Indent;
             arm.body = self.format_body().unwrap_or_else(|| self.parse_catch_block());
             self.no_inline_catch = false;
             self.in_inline_arm = outer;
             arms.push(arm);
         }
-        self.expr(Expr::Catch { inner, arms, propagate: true }, start)
+        // The arm consumes its dedent. Leave a following '(' to the statement parser.
+        let new_statement = indented && self.at(&TokKind::LParen) && self.pos > 0
+            && self.tokens[self.pos - 1].kind == TokKind::Dedent;
+        (self.expr(Expr::Catch { inner, arms, propagate: true }, start), new_statement)
     }
 }

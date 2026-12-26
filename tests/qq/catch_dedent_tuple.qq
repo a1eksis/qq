@@ -1,0 +1,55 @@
+_read(mode int) int!early|retry:
+ if mode == 0: fail early
+ if mode == 1: fail retry
+ 42
+
+_pair(mode int) (int, int)!missing:
+ value = _read(mode) !early:
+  fail missing
+ !retry:
+  23
+
+ (value, 1)
+
+test "a dedented tuple follows the last catch arm":
+ a, am = _pair(2) !missing: (0, 0)
+ b, bm = _pair(1) !missing: (0, 0)
+ c, cm = _pair(0) !missing: (7, 8)
+ assert(a == 42 && am == 1 && b == 23 && bm == 1 && c == 7 && cm == 8)
+
+struct _Result: value int
+
+_record(mode int) _Result!retry:
+ if mode == 0: fail retry
+ _Result{7}
+
+_field(mode int) int:
+ result = _record(mode) !retry:
+  _Result{9}
+ .value
+ result
+
+_add(x, y int) int: x + y
+_sub(x, y int) int: x - y
+
+_pick(mode int) fn(int, int) int!retry:
+ if mode == 0: fail retry
+ _add
+
+_call(mode int) int:
+ _pick(mode) !retry: {_sub}(8, 3)
+
+_array(mode int) int[2]!retry:
+ if mode == 0: fail retry
+ [7, 8]
+
+_index(mode int) int:
+ result = _array(mode) !retry:
+  [9, 10]
+ [1]
+ result
+
+test "catch field chains, indexes and braced calls still work":
+ assert(_field(0) == 9 && _field(1) == 7)
+ assert(_call(0) == 5 && _call(1) == 11)
+ assert(_index(0) == 10 && _index(1) == 8)

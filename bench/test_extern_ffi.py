@@ -60,9 +60,14 @@ UNRESOLVED = (
 )
 ABI_ROUNDTRIP = """\
 struct Packet: id i64, weight f64, salt i64
+struct Triplet: a byte, b byte, c byte
+struct NestedPacket: head byte, payload Triplet, count i64
 extern "qqffi_packet" transform(p Packet) Packet uses io
 extern "qqffi_callback_packet" callback_packet(cb fn(Packet) Packet, p Packet) Packet uses io
+extern "qqffi_nested" transform_nested(p NestedPacket) NestedPacket uses io
+extern "qqffi_callback_nested" callback_nested(cb fn(NestedPacket) NestedPacket, p NestedPacket) NestedPacket uses io
 callback(p Packet) Packet: Packet{id=p.id+100, weight=p.weight*2, salt=p.salt-3}
+nested_callback(p NestedPacket) NestedPacket: NestedPacket{head=p.head+1, payload=Triplet{a=p.payload.a+1, b=p.payload.b+2, c=p.payload.c+3}, count=p.count-4}
 main() i32 uses io mem:
  p = transform(Packet{id=4, weight=2.5, salt=8})
  if p.id != 13: return 1
@@ -72,9 +77,30 @@ main() i32 uses io mem:
  if q.id != 106: return 4
  if q.weight != 4.0: return 5
  if q.salt != 6: return 6
+ r = transform_nested(NestedPacket{head=3, payload=Triplet{a=5, b=7, c=11}, count=101})
+ if r.head != 5: return 7
+ if r.payload.a != 9: return 8
+ if r.payload.b != 13: return 9
+ if r.payload.c != 19: return 10
+ if r.count != 114: return 11
+ s = callback_nested(nested_callback, NestedPacket{head=4, payload=Triplet{a=10, b=20, c=30}, count=200})
+ if s.head != 8: return 12
+ if s.payload.a != 16: return 13
+ if s.payload.b != 29: return 14
+ if s.payload.c != 42: return 15
+ if s.count != 207: return 16
  0
 """
 ABI_C = """\
+#include <stddef.h>
+#include <stdint.h>
+struct Packet { int64_t id; double weight; int64_t salt; };
+struct Triplet { uint8_t a; uint8_t b; uint8_t c; };
+struct NestedPacket { uint8_t head; struct Triplet payload; int64_t count; };
+_Static_assert(sizeof(struct Triplet) == 3, "three-byte nested payload");
+_Static_assert(offsetof(struct NestedPacket, payload) == 1, "nested payload offset");
+_Static_assert(offsetof(struct NestedPacket, count) == 8, "aligned integer offset");
+_Static_assert(sizeof(struct NestedPacket) == 16, "nested aggregate size");
 struct Packet qqffi_packet(struct Packet p) {
  p.id += 9;
  p.weight += 2.0;
@@ -85,6 +111,22 @@ struct Packet qqffi_callback_packet(struct Packet (*callback)(struct Packet), st
  p.id += 1;
  p.weight += 0.5;
  p.salt += 2;
+ return callback(p);
+}
+struct NestedPacket qqffi_nested(struct NestedPacket p) {
+ p.head += 2;
+ p.payload.a += 4;
+ p.payload.b += 6;
+ p.payload.c += 8;
+ p.count += 13;
+ return p;
+}
+struct NestedPacket qqffi_callback_nested(struct NestedPacket (*callback)(struct NestedPacket), struct NestedPacket p) {
+ p.head += 3;
+ p.payload.a += 5;
+ p.payload.b += 7;
+ p.payload.c += 9;
+ p.count += 11;
  return callback(p);
 }
 """
@@ -126,14 +168,14 @@ def check_abi_roundtrip(exe: Path, stage: str, directory: Path) -> list[str]:
     built = run(exe, ["build", "-t", "c11", "-o", str(output), str(source)])
     if built.returncode != 0 or not output.exists():
         raise SystemExit(f"{exe.name} failed to emit C ABI round-trip: rc={built.returncode}\n{built.stdout}{built.stderr}")
-    with output.open("a", encoding="utf-8") as generated:
-        generated.write(ABI_C)
+    support = directory / f"abi_support-{stage}.c"
+    support.write_text(ABI_C, encoding="utf-8")
 
     host_tools = [tool for tool in ("gcc", "clang") if shutil.which(tool)]
     targets = []
     for compiler in host_tools:
         binary = directory / f"abi_roundtrip-{stage}-{compiler}"
-        subprocess.run([compiler, "-std=c11", "-O2", str(output), "-o", binary], check=True, timeout=60)
+        subprocess.run([compiler, "-std=c11", "-O2", "-fno-lto", str(output), str(support), "-o", binary], check=True, timeout=60)
         result = subprocess.run([binary], capture_output=True, timeout=30)
         if result.returncode != 0:
             raise SystemExit(f"{exe.name} C ABI round-trip failed on {compiler}: rc={result.returncode}")
@@ -143,7 +185,7 @@ def check_abi_roundtrip(exe: Path, stage: str, directory: Path) -> list[str]:
     runner = shutil.which("qemu-aarch64")
     if cross and runner:
         binary = directory / f"abi_roundtrip-{stage}-aarch64"
-        subprocess.run([cross, "-std=c11", "-O2", "-static", str(output), "-o", binary], check=True, timeout=60)
+        subprocess.run([cross, "-std=c11", "-O2", "-fno-lto", "-static", str(output), str(support), "-o", binary], check=True, timeout=60)
         result = subprocess.run([runner, str(binary)], capture_output=True, timeout=30)
         if result.returncode != 0:
             raise SystemExit(f"{exe.name} C ABI round-trip failed on AArch64: rc={result.returncode}")

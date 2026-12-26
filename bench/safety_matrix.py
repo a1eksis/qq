@@ -452,6 +452,9 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
 
 
 def run_owner_drop_regressions(stage0_bin: str, selfhost_bin: str) -> int:
+    if not __debug__:
+        print("error: --owner-drop-regressions requires Python assertions", file=sys.stderr)
+        return 2
     if sys.platform != "linux":
         print("error: --owner-drop-regressions requires Linux LeakSanitizer", file=sys.stderr)
         return 2
@@ -488,6 +491,12 @@ def run_owner_drop_regressions(stage0_bin: str, selfhost_bin: str) -> int:
     if missing:
         print(f"error: missing temporary-owner cases {sorted(missing)}", file=sys.stderr)
         return 2
+    # These ownership checks exercise the shadow solver as well as the front end.
+    expect_shadow_diagnostic = {
+        "array_projection_view_close",
+        "array_projection_view_escape",
+        "array_projection_deferred_read",
+    }
     # Keep mandatory fixtures and include new view producers with their warning controls.
     cases = [replace(case, profiles=(("interp", ("-t", "interp")),)) for case in available
              if case.name in wanted or case.name.startswith("iteration_view_")]
@@ -513,27 +522,36 @@ def run_owner_drop_regressions(stage0_bin: str, selfhost_bin: str) -> int:
                     failed_cases.add(case.name)
                     failures.append(f"{case.name} {tag} {case.kind}: {result.detail or result.summary}")
 
-            if case.kind == "check":
-                continue
             source_dir = temp_root / case.name
-            source_dir.mkdir()
+            for relative, text in (*case.extra_files, (case.src_rel, case.code)):
+                path = source_dir / relative
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(text, encoding="utf-8")
             source = source_dir / case.src_rel
-            source.parent.mkdir(parents=True, exist_ok=True)
-            source.write_text(case.code, encoding="utf-8")
-            entry = str(source.relative_to(ROOT))
+            cwd = source_dir if case.clear_qq_std else Path(ROOT)
+            entry = str(source.relative_to(cwd))
             try:
                 reports = []
                 for tag, binary in (("stage0", stage0_bin), ("selfhost", selfhost_bin)):
-                    report, elapsed_ms = safety_cfg_parity.run(binary, entry, True)
+                    report, elapsed_ms = safety_cfg_parity.run(
+                        binary, entry, not case.expected.startswith("err:"), cwd=cwd,
+                        flags=case.check_flags, clear_qq_std=case.clear_qq_std,
+                    )
                     reports.append(report)
                     print(f"PASS {case.name} {tag} safety_cfg_shadow {elapsed_ms:.2f}ms", flush=True)
                 safety_cfg_parity.compare(*reports)
+                if case.name in expect_shadow_diagnostic:
+                    code = case.expected.removeprefix("err:")
+                    if not any(row["code"] == code for row in reports[0]["findings"]):
+                        raise ValueError(f"missing expected {code} shadow finding")
                 print(f"PASS {case.name} Stage 0/Selfhost safety_cfg_shadow parity", flush=True)
             except (AssertionError, OSError, ValueError, subprocess.SubprocessError) as error:
                 failed_cases.add(case.name)
                 failures.append(f"{case.name} safety_cfg_shadow: {error}")
                 print(f"FAIL {case.name} safety_cfg_shadow {error}", file=sys.stderr, flush=True)
 
+            if case.kind == "check":
+                continue
             for tag, binary in (("stage0", stage0_bin), ("selfhost", selfhost_bin)):
                 result = torture_sanitizers.run_single_source_c11_lsan(
                     case.name, tag, Path(binary), source, temp_root / "lsan" / case.name, timeout_s=30.0

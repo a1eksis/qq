@@ -483,9 +483,11 @@ def check(qq: Path, qqc: Path) -> None:
 
     from test_pkg_config_fallback import check as check_fallback
     from test_pkg_bundle_edges import check as check_bundle_edges
+    from test_pkg_static_link_order import check as check_static_link_order
 
     check_fallback(qq)
     check_bundle_edges(qq, qqc)
+    check_static_link_order(qq, qqc)
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)

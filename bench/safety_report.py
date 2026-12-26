@@ -51,7 +51,7 @@ raw(p *uint,n uint) uint uses mem:
 """
 
 
-def check(qq, seed, cwd):
+def check(qq, seed, cwd, *, seed_checks_only=False):
     env = dict(os.environ, QQ_STD=str(ROOT / "std"))
     main, dep = cwd / "main.qq", cwd / "helper.qq"
 
@@ -67,7 +67,7 @@ def check(qq, seed, cwd):
         main.write_text(src)
         data = run("safety", "--json", code=code)
         assert data["ok"] == (code == 0), data
-        if seed:
+        if seed and not seed_checks_only:
             old = run("safety", "--json", exe=seed, code=code)
             # qqc delegates to bin/qq, which may predate all four source counters.
             fields = ("root_extern", *UNRESOLVED)
@@ -615,7 +615,11 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--qq", type=Path, default=ROOT / "bin/qq")
     parser.add_argument("--qqc", type=Path)
+    parser.add_argument("--seed-checks-only", action="store_true",
+                        help="run Stage 0 check diagnostics without forwarding safety to Selfhost")
     args = parser.parse_args()
+    if args.seed_checks_only and not args.qqc:
+        parser.error("--seed-checks-only requires --qqc")
     with tempfile.TemporaryDirectory() as tmp:
-        check(args.qq.resolve(), args.qqc and args.qqc.resolve(), Path(tmp))
+        check(args.qq.resolve(), args.qqc and args.qqc.resolve(), Path(tmp), seed_checks_only=args.seed_checks_only)
     print("safety report checks passed")

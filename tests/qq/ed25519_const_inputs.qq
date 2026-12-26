@@ -1,0 +1,38 @@
+import std/ed25519
+import std/encoding
+import std/sha512
+
+test "Ed25519 accepts read-only byte slices":
+ seed_data byte[32]
+ for i..32: seed_data[i]=i as byte
+ seed const []byte=seed_data[..]
+ pk byte[32]
+ ed25519.pk_from_seed(seed,pk[..])?
+ pk_view const []byte=pk[..]
+ msg_data byte[3]=[0x61,0x62,0x63]
+ msg const []byte=msg_data[..]
+ digest byte[64]
+ sha512.sha512(msg,digest[..])?
+ expected="ddaf35a193617abacc417349ae20413112e6fa4e89a97ea20a9eeee64b55d39a2192992a274fc1a836ba3c23a3feebbd454d4423643ce80e2a9ac94fa54ca49f"
+ assert(encoding.hex_encode(digest[..] as str).as_str()==expected)
+ digest384 byte[48]
+ sha512.sha384(msg,digest384[..])?
+ assert(encoding.hex_encode(digest384[..] as str).as_str()=="cb00753f45a35e8bb5a03d699ac65007272c32ab0eded1631a8b605a43ff5bed8086072ba1e7cc2358baeca134c825a7")
+ stream=sha512.init(); stream.update(msg)
+ streamed byte[64]; stream.finish(streamed[..])?
+ assert(encoding.hex_encode(streamed[..] as str).as_str()==expected)
+ sig byte[64]
+ ed25519.sign(seed,pk_view,msg,sig[..])?
+ sig_view const []byte=sig[..]
+ assert(ed25519.verify(pk_view,msg,sig_view))
+ key_data byte[20]
+ for i..20: key_data[i]=0x0b
+ key const []byte=key_data[..]
+ hmac_data byte[8]=[0x48,0x69,0x20,0x54,0x68,0x65,0x72,0x65]
+ hmac_msg const []byte=hmac_data[..]
+ tag byte[64]
+ sha512.hmac_sha512(key,hmac_msg,tag[..])?
+ assert(encoding.hex_encode(tag[..] as str).as_str()=="87aa7cdea5ef619d4ff0b4241a1d6cb02379f4e2ce4ec2787ad0b30545e17cdedaa833b7d6b8a702038b274eaea3f4e4be9d914eeb61f1702e696c203a126854")
+ tag384 byte[48]
+ sha512.hmac_sha384(key,hmac_msg,tag384[..])?
+ assert(encoding.hex_encode(tag384[..] as str).as_str()=="afd03944d84895626b0825f4ab46907f15f9dadbe4101ec682aa034c7cebc59cfaea9ea9076ede7f4af152e8b2fa9cb6")

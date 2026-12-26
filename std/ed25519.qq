@@ -96,7 +96,7 @@ fe_from_bytes(s str,f *uint[5]):
  w0=_u64_le(s,0); w1=_u64_le(s,8); w2=_u64_le(s,16); w3=_u64_le(s,24)&0x7fff_ffff_ffff_ffff
  (*f)[0]=w0&_M51; (*f)[1]=((w0>>51)|(w1<<13))&_M51; (*f)[2]=((w1>>38)|(w2<<26))&_M51; (*f)[3]=((w2>>25)|(w3<<39))&_M51; (*f)[4]=(w3>>12)&_M51
 
-_fe_from_strict(s []byte,f *uint[5]) bool:
+_fe_from_strict(s const []byte,f *uint[5]) bool:
  fe_from_bytes(s as str,f)
  !((*f)[4]==_M51&&(*f)[3]==_M51&&(*f)[2]==_M51&&(*f)[1]==_M51&&(*f)[0]>=_P0_MAX)
 
@@ -227,7 +227,7 @@ _pt_encode_zi(p const *_Pt,zi const *uint[5],out []byte):
 
 _pt_encode(p const *_Pt,out []byte) { zi uint[5]; fe_inv(&zi,&p.z); _pt_encode_zi(p,&zi,out) }
 
-_pt_decode_strict(pk []byte,out *_Pt) bool:
+_pt_decode_strict(pk const []byte,out *_Pt) bool:
  if pk.len<32: return false
  y uint[5]; if !_fe_from_strict(pk,&y): return false
  y2 uint[5]; u uint[5]; v uint[5]; v2 uint[5]; v3 uint[5]; uv7 uint[5]; t uint[5]; t2 uint[5]; x uint[5]
@@ -303,7 +303,7 @@ _sc_reduce_u8(x const *uint[8],out *uint[4]):
  b2=(z2<b1) as uint; d2=z2-b1; t=_L3+b2; b3=((t<b2) as uint)|((z3<t) as uint); d3=z3-t; m=0-b3
  (*out)[0]=d0^((z0^d0)&m); (*out)[1]=d1^((z1^d1)&m); (*out)[2]=d2^((z2^d2)&m); (*out)[3]=d3^((z3^d3)&m)
 
-_sc_reduce64(in64 []byte,out *uint[4]) { x uint[8]; s=in64 as str; for i..8 { x[i]=_u64_le(s,i<<3) }; _sc_reduce_u8(&x,out) }
+_sc_reduce64(in64 const []byte,out *uint[4]) { x uint[8]; s=in64 as str; for i..8 { x[i]=_u64_le(s,i<<3) }; _sc_reduce_u8(&x,out) }
 
 _sc_muladd(out *uint[4],a,b,c const *uint[4]):
  x uint[8]=[(*c)[0],(*c)[1],(*c)[2],(*c)[3],0,0,0,0]
@@ -313,7 +313,7 @@ _sc_muladd(out *uint[4],a,b,c const *uint[4]):
   x[i+4]+=carry
  _sc_reduce_u8(&x,out)
 
-_sc_is_canonical(s []byte) bool:
+_sc_is_canonical(s const []byte) bool:
  b=s as str; s0=_u64_le(b,0); s1=_u64_le(b,8); s2=_u64_le(b,16); s3=_u64_le(b,24)
  if s3!=_L3: return s3<_L3
  if s2!=0: return false
@@ -357,7 +357,7 @@ montgomery_base(sk str,out []byte)!badlen:
  crypto.ct_zero_slice(e[..]); crypto.ct_zero_slice(a[..])
 
 /// Derives the 32-byte Ed25519 public key from a 32-byte secret `seed`.
-pk_from_seed(seed,pk []byte)!badlen:
+pk_from_seed(seed const []byte,pk []byte)!badlen:
  if seed.len!=SEED_BYTES||pk.len!=PK_BYTES: fail badlen
  h byte[64]; sha512.sha512(seed,h[..])?
  h[0]&=248; h[31]=(h[31]&127)|64
@@ -371,7 +371,7 @@ keygen(seed,pk []byte)!badlen|rand uses io:
  rand.fill_random(seed)?; pk_from_seed(seed,pk)?
 
 /// Computes the deterministic 64-byte RFC 8032 Ed25519 signature of `msg` (verifies `pk` against `seed`).
-sign(seed,pk,msg,sig []byte)!badlen:
+sign(seed const []byte,pk const []byte,msg const []byte,sig []byte)!badlen:
  if seed.len!=SEED_BYTES||pk.len!=PK_BYTES||sig.len!=SIG_BYTES: fail badlen
  h byte[64]; rh byte[64]; kh byte[64]; dpk byte[32]; sha512.sha512(seed,h[..])?
  h[0]&=248; h[31]=(h[31]&127)|64
@@ -392,7 +392,7 @@ sign(seed,pk,msg,sig []byte)!badlen:
  crypto.ct_zero_slice(h[..]); crypto.ct_zero_slice(rh[..]); crypto.ct_zero_slice(kh[..]); crypto.ct_zero_slice(a[..]); crypto.ct_zero_slice(r[..]); crypto.ct_zero_slice(k[..]); crypto.ct_zero_slice(s[..]); crypto.ct_zero_slice(dpk[..])
 
 /// Strictly verifies a 64-byte RFC 8032 Ed25519 signature (rejects `S >= L`, non-canonical `y >= p`, small-order `A`, invalid points).
-verify(pk,msg,sig []byte) bool:
+verify(pk,msg,sig const []byte) bool:
  if pk.len!=PK_BYTES||sig.len!=SIG_BYTES||!_sc_is_canonical(sig[32..64]): return false
  ap=_Pt{}
  if !_pt_decode_strict(pk,&ap): return false
@@ -427,11 +427,11 @@ _from_hex(hx str,out []byte):
  if hx.len<out.len*2: return
  for i..out.len { k=i*2; if k+1>=hx.len: break; h=hx[k]; l=hx[k+1]; out[i]=((((if h>='a': h-'a'+10 else: h-'0') as uint)<<4)|((if l>='a': l-'a'+10 else: l-'0') as uint)) as byte }
 
-_hex_eq(b []byte,hx str) bool:
+_hex_eq(b const []byte,hx str) bool:
  if hx.len!=b.len*2: return false
  dig="0123456789abcdef"; for i..b.len { v=b[i] as uint; k=i*2; if k+1>=hx.len||hx[k]!=dig[v>>4]||hx[k+1]!=dig[v&15]: return false }; true
 
-_check_vec(seed_hx,pk_hx str,msg []byte,sig_hx str) bool:
+_check_vec(seed_hx,pk_hx str,msg const []byte,sig_hx str) bool:
  seed byte[32]; pk byte[32]; sig byte[64]; _from_hex(seed_hx,seed[..])
  pk_from_seed(seed[..],pk[..]) catch { _: return false }
  if !_hex_eq(pk[..],pk_hx): return false

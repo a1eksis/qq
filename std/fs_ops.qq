@@ -170,11 +170,15 @@ _stage_name(dir str,tbuf bytes) bytes!io:
 
 // Check the entry while the stage handle is still open. A reused name belongs to another file.
 _finish_stage(fd,parent int,stage,dst str,commit,replace_link bool)!write|io uses io:
- owned=parent<0&&!fs_at.windows()||fs_at.same_file(fd,stage,if parent>=0: parent else: 0)==1
- rc=close_fd(fd as uint)
- owned else io
+ same=if parent<0&&!fs_at.windows(): 1 else: fs_at.same_file(fd,stage,if parent>=0: parent else: 0)
+ // `same == 0` proves the stage name now points at a different inode (never unlink it).
+ // `same == -2` means the identity lookup itself failed (e.g. closed/bad fd or stat error);
+ // unlink only when `stage` is still a regular file (never unlinking a directory/symlink) or `same == 1`.
+ cleanup=same==1||(same!=0&&_kind(parent,stage)==fs.PK_FILE)
  published=false
- defer { if !published: _discard(parent,stage) }
+ defer { if cleanup&&!published: _discard(parent,stage) }
+ rc=close_fd(fd as uint)
+ same==1 else io
  rc==0 else write
  if !commit: return
  _publish(parent,stage,dst,replace_link)?
@@ -418,3 +422,32 @@ pkg temp_dir_new_impl(prefix str) str.Buf!io uses io alloc:
   if sys_path_kind(dp)!=fs.PK_MISSING: continue
   if mkdir(dp)==0&&sys_path_kind(dp)==fs.PK_DIR: return b
  fail io
+
+test "fs stage lookup error cleans stage while replaced stage stays intact":
+ if !fs_at.supported(): return
+ dir=fs.temp_dir_new("qq_fs_stage_err_")?
+ root=dir.as_str()
+ defer { _=fs.remove_all(root); dir.close() }
+ dst_path=f"{root}/dst"
+ pair=fs_at.parent(dst_path.as_str())?
+ defer fs_at.close(pair.0)
+ // Case 1: same_file returns -2 (lookup error on bad fd) -> regular stage file is cleaned up.
+ stage=".qqcp.forced_lookup_error"
+ fd=fs_at.create_at(pair.0,stage,0o600)
+ fd>=0 else io
+ fs_at.close(fd)
+ rejected=false
+ _finish_stage(-1,pair.0,stage,"dst",true,false) !io: rejected=true !write: assert(false)
+ assert(rejected&&fs_at.kind_at(pair.0,stage)==fs.PK_MISSING)
+ // Case 2: same_file returns 0 (stage replaced by another inode) -> replacement file is NOT unlinked.
+ other=".qqcp.replaced_other"
+ fd_orig=fs_at.create_at(pair.0,".qqcp.orig_fd",0o600)
+ fd_orig>=0 else io
+ fd_other=fs_at.create_at(pair.0,other,0o600)
+ fd_other>=0 else io
+ fs_at.close(fd_other)
+ rejected2=false
+ _finish_stage(fd_orig,pair.0,other,"dst",true,false) !io: rejected2=true !write: assert(false)
+ assert(rejected2&&fs_at.kind_at(pair.0,other)==fs.PK_FILE)
+ _=fs_at.unlink_at(pair.0,".qqcp.orig_fd")
+ _=fs_at.unlink_at(pair.0,other)

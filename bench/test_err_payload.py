@@ -102,6 +102,36 @@ def unique_keys(pairs):
     return result
 
 
+def nominal_conflicts(case, compilers):
+    (case.parent / "schema.qq").write_text("struct Packet<T>: value T\n")
+    header = "import schema\nstruct Code: n uint\n"
+    for payload, value, actual, previous in (
+        ("Code", "Code{17}", "rival.Code", "source.Code"),
+        ("schema.Packet<Code>", "schema.Packet<Code>{Code{17}}",
+         "schema.Packet<rival.Code>", "schema.Packet<source.Code>"),
+    ):
+        for name in ("source", "rival"):
+            (case.parent / f"{name}.qq").write_text(
+                header + f"type Read=missing|bad({payload})\nfetch() uint!Read: fail bad({value})\n"
+            )
+        prefix = "import source as api\nimport rival\ntype Public=api.Read-missing\n"
+        case.write_text(prefix + "forward() uint!Public: api.fetch() catch {missing: 0}?\n")
+        for compiler in compilers:
+            sigs = run(compiler, "sigs", "--json", "--layout", "--no-deps", case)
+            module, = json.loads(sigs)["modules"]
+            alias, = module["err_aliases"]
+            fn, = module["fns"]
+            short = payload.replace("schema.", "")
+            assert (alias["name"], alias["tags"], alias["err_payloads"]) == ("Public", ["bad"], {"bad": short}), alias
+            assert (fn["name"], fn["errs"], fn["err_payloads"]) == ("forward", ["bad"], {"bad": short}), fn
+        case.write_text(prefix + "forward() uint!Public: rival.fetch() catch {missing: 0}?\n")
+        for compiler in compilers:
+            bad, = json.loads(run(compiler, "check", "--json", case, status=1))["errors"]
+            assert (bad["code"], bad["line"], bad["col"]) == ("E116", 4, 24), bad
+            assert bad["msg"].startswith(f"error 'bad({actual})' conflicts with 'bad({previous})' at "), bad
+            assert "source.qq:3. Use a different tag or remap the error in a handler" in bad["msg"], bad
+
+
 def check(*compilers):
     with tempfile.TemporaryDirectory(prefix="qq_errors_") as root:
         case = Path(root) / "main.qq"
@@ -147,6 +177,7 @@ def check(*compilers):
                 if 'test "' in src:
                     t = subprocess.run([compiler, "test", "-t", "interp", case], text=True, capture_output=True, timeout=20)
                     assert t.returncode == 1 and "typed error payloads are not yet supported in codegen/run" in (t.stdout + t.stderr), (compiler, src, t.returncode, t.stdout, t.stderr)
+        nominal_conflicts(case, compilers)
         for code, line, src in INVALID:
             case.write_text(src + "\n")
             previous = None

@@ -2,6 +2,7 @@
 import ast.*
 import tys.*
 import chk: FnCtx
+import ty_text
 
 pkg struct ErrMember: slot,ty uint, origin SourceLoc
 pkg struct Raised: tag str, ty uint, origin SourceLoc
@@ -36,19 +37,32 @@ _typed(items const *Vec<Raised>,tag str) uint:
  idx=_find(items,tag)
  if idx==NO: NO else: items[idx].ty
 
-pkg write(sm *Sema,sb *Buf,tag str,t uint) uses alloc mem:
+_write_member(sb *Buf,tag,label str):
  sb.push(tag)
- if t!=NO { sb.push_byte('('); sb.push(sm.fmt_ty(t)); sb.push_byte(')') }
+ if label.len>0 { sb.push_byte('('); sb.push(label); sb.push_byte(')') }
+
+pkg write(sm *Sema,sb *Buf,tag str,t uint) uses alloc mem:
+ _write_member(sb,tag,if t==NO: "" else: sm.fmt_ty(t))
 
 pkg write_set(sm *Sema,s,n uint,sb *Buf) uses alloc mem:
  for i..n:
   if i>0: sb.push_byte('|')
   write(sm,sb,sm.strs[s+i],ty(sm,s+i))
 
+_display_member(sm *Sema,t uint,qualified bool=false) Buf:
+ if t==NO: return Buf{}
+ str.buf_from(ty_text.format(sm,t,none,none,qualified))
+
 _conflict(sm *Sema,prev Raised,t uint,at SourceLoc):
  if prev.ty==t||prev.ty==T_ERR||t==T_ERR: return
- msg=Buf{}; msg.push("error '"); write(sm,&msg,prev.tag,t)
- msg.push("' conflicts with '"); write(sm,&msg,prev.tag,prev.ty)
+ actual=_display_member(sm,t)
+ previous=_display_member(sm,prev.ty)
+ if t!=NO&&prev.ty!=NO&&actual.as_str()==previous.as_str():
+  a=_display_member(sm,t,qualified=true)
+  b=_display_member(sm,prev.ty,qualified=true)
+  if a.as_str()!=b.as_str() { actual=a; previous=b }
+ msg=Buf{}; msg.push("error '"); _write_member(&msg,prev.tag,actual.as_str())
+ msg.push("' conflicts with '"); _write_member(&msg,prev.tag,previous.as_str())
  msg.push("' at "); msg.push(sm.ctx.files[prev.origin.file].path); msg.push_byte(':'); msg.push_u64(prev.origin.line)
  msg.push(". Use a different tag or remap the error in a handler")
  err_code(sm.ctx,"E116",at.file,at.line,at.col,sm.ctx.sp.take(&msg))

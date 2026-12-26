@@ -3,11 +3,17 @@ use super::{collect::Checker, fx::*, *};
 
 impl Checker<'_> {
     fn conflict(&mut self, tag: &str, prev: (Option<TyId>, Span), ty: Option<TyId>, span: Span) {
-        let label = |t: Option<TyId>| t.map_or_else(|| tag.to_owned(), |t| format!("{tag}({})", self.types.display(t)));
+        let (mut actual, mut previous) = (ty.map(|t| self.types.display(t)), prev.0.map(|t| self.types.display(t)));
+        if let (Some(a), Some(b)) = (ty, prev.0) && actual == previous {
+            let module = |mi: usize| self.modules.get(mi).map(|m| m.name.as_str());
+            let (a, b) = (self.types.display_qualified(a, &module), self.types.display_qualified(b, &module));
+            if a != b { (actual, previous) = (Some(a), Some(b)); }
+        }
+        let label = |name: Option<String>| name.map_or_else(|| tag.to_owned(), |name| format!("{tag}({name})"));
         let loc = self.sm.get(prev.1.file);
         let line = loc.line_number(prev.1.start);
         self.diags.error("E116", span, format!("error '{}' conflicts with '{}' at {}:{line}. Use a different tag or remap the error in a handler",
-            label(ty), label(prev.0), loc.name));
+            label(actual), label(previous), loc.name));
     }
 
     fn insert_member(&mut self, set: &mut ErrSet, tag: &str, ty: Option<TyId>, span: Span, report: bool) {

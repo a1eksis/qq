@@ -55,7 +55,7 @@ module.exports = grammar({
     $.cast_type_arguments_start, $.generic_type_arguments_start, $._in_separator,
     $._hard_braced_block_start,
     $._match_colon_block_start, $._match_arrow_block_start,
-    $._if_braced_block_start],
+    $._if_braced_block_start, $._catch_head],
   extras: $ => [/[ \t\n\r]/, $.comment],
   conflicts: $ => [
     [$._expr, $.error_binding],
@@ -281,7 +281,7 @@ module.exports = grammar({
     call_expression: $ => prec(14, seq(field('function', $._expr), $.arguments)),
     arguments: $ => seq(token.immediate('('), list($.argument), ')'),
     argument: $ => seq(optional(seq(named($._identifier), choice('=', ':'))), bound($._value)),
-    catch_expression: $ => prec.right(15, seq($._expr, choice(seq('!', $.catch_arm),
+    catch_expression: $ => prec.right(15, seq($._expr, choice(seq($._catch_head, '!', $.catch_arm),
       seq('catch', choice($.catch_arm, $._statement,
         braced($, $.catch_arm, optional(choice(',', $._sep)))))))),
     catch_arm: $ => seq(optional(separated(choice($._identifier, $.error_binding), '|')),

@@ -2,15 +2,18 @@
 // end at the same offset, including the end of an unterminated last line.
 #include "tree_sitter/alloc.h"
 #include "tree_sitter/parser.h"
+#include <string.h>
 
 enum Token { INDENT, DEDENT, NEWLINE, BRACED_BLOCK_START, SEMICOLON_ELIF,
     CAST_TYPE_ARGUMENTS_START, GENERIC_TYPE_ARGUMENTS_START,
     IN_SEPARATOR, HARD_BRACED_BLOCK_START, MATCH_COLON_BLOCK_START,
-    MATCH_ARROW_BLOCK_START, IF_BRACED_BLOCK_START };
+    MATCH_ARROW_BLOCK_START, IF_BRACED_BLOCK_START, CATCH_HEAD };
+enum { MAX_LAYOUT_DEPTH = TREE_SITTER_SERIALIZATION_BUFFER_SIZE / sizeof(uint16_t) };
 typedef struct {
-    uint16_t col[TREE_SITTER_SERIALIZATION_BUFFER_SIZE / sizeof(uint16_t)];
-    unsigned depth;
-    bool pending_newline;
+    uint16_t col[MAX_LAYOUT_DEPTH];
+    uint8_t catch_layout[(MAX_LAYOUT_DEPTH + 7) / 8];
+    unsigned depth, catch_layout_size;
+    bool pending_newline, catch_indent_pending, after_catch_dedent;
 } Layout;
 
 void *tree_sitter_qq_external_scanner_create(void) {
@@ -23,7 +26,7 @@ void tree_sitter_qq_external_scanner_destroy(void *p) {
 
 unsigned tree_sitter_qq_external_scanner_serialize(void *p, char *buf) {
     Layout *s = p;
-    if (s->depth > sizeof(s->col) / sizeof(uint16_t)) return 0;
+    if (s->depth > MAX_LAYOUT_DEPTH) return 0;
     unsigned size = 0;
     unsigned prev = 0;
     for (unsigned i = 0; i < s->depth; i++) {
@@ -39,42 +42,91 @@ unsigned tree_sitter_qq_external_scanner_serialize(void *p, char *buf) {
         if (size >= TREE_SITTER_SERIALIZATION_BUFFER_SIZE - 1) return 0;
         buf[size++] = (char)delta;
     }
-    if (size >= TREE_SITTER_SERIALIZATION_BUFFER_SIZE) return 0;
-    buf[size++] = s->pending_newline ? 1 : 0;
+    unsigned catch_size = s->catch_layout_size;
+    if (size + catch_size + (catch_size != 0) >= TREE_SITTER_SERIALIZATION_BUFFER_SIZE) return 0;
+    if (catch_size) {
+        memcpy(buf + size, s->catch_layout, catch_size);
+        size += catch_size;
+        buf[size++] = (char)catch_size;
+    }
+    buf[size++] = s->pending_newline | (s->after_catch_dedent << 1) |
+        (s->catch_indent_pending << 2) | ((catch_size != 0) << 3);
     return size;
 }
 
 void tree_sitter_qq_external_scanner_deserialize(void *p, const char *buf, unsigned len) {
     Layout *s = p;
     s->depth = 0;
+    s->catch_layout_size = 0;
     s->pending_newline = false;
-    if (len == 0 || len > TREE_SITTER_SERIALIZATION_BUFFER_SIZE ||
-        (unsigned char)buf[len - 1] > 1) return;
-    s->pending_newline = (unsigned char)buf[len - 1] != 0;
+    s->after_catch_dedent = false;
+    s->catch_indent_pending = false;
+    if (len == 0 || len > TREE_SITTER_SERIALIZATION_BUFFER_SIZE) return;
+    unsigned end = len - 1;
+    unsigned flags = (unsigned char)buf[end];
+    if (flags > 15) return;
+    if ((flags & 8) != 0) {
+        if (end == 0) return;
+        unsigned catch_size = (unsigned char)buf[--end];
+        if (catch_size == 0 || catch_size > sizeof(s->catch_layout) || catch_size > end) return;
+        end -= catch_size;
+        memcpy(s->catch_layout, buf + end, catch_size);
+        s->catch_layout_size = catch_size;
+    }
+    s->pending_newline = (flags & 1) != 0;
+    s->after_catch_dedent = (flags & 2) != 0;
+    s->catch_indent_pending = (flags & 4) != 0;
     unsigned pos = 0;
     unsigned prev = 0;
-    while (pos + 1 < len) {
+    while (pos < end) {
         unsigned delta = 0;
         unsigned shift = 0;
         unsigned byte;
         do {
-            if (pos + 1 >= len || shift > 14) goto invalid;
+            if (pos >= end || shift > 14) goto invalid;
             byte = (unsigned char)buf[pos++];
             delta |= (byte & 0x7f) << shift;
             shift += 7;
         } while ((byte & 0x80) != 0);
         if (delta == 0 || delta > UINT16_MAX - prev ||
-            s->depth >= sizeof(s->col) / sizeof(uint16_t)) goto invalid;
+            s->depth >= MAX_LAYOUT_DEPTH) goto invalid;
         prev += delta;
         s->col[s->depth++] = (uint16_t)prev;
     }
-    if (pos + 1 != len) goto invalid;
+    if (s->catch_layout_size > (s->depth + 7) / 8) goto invalid;
     return;
 
 invalid:
     s->depth = 0;
+    s->catch_layout_size = 0;
     s->pending_newline = false;
+    s->after_catch_dedent = false;
+    s->catch_indent_pending = false;
 }
+
+static void push_col(Layout *s, unsigned col) {
+    unsigned index = s->depth / 8;
+    unsigned mask = 1u << (s->depth % 8);
+    if (s->catch_indent_pending) {
+        while (s->catch_layout_size <= index) s->catch_layout[s->catch_layout_size++] = 0;
+        s->catch_layout[index] |= mask;
+    }
+    s->col[s->depth++] = col;
+    s->catch_indent_pending = false;
+    s->after_catch_dedent = false;
+}
+
+static void pop_col(Layout *s) {
+    s->depth--;
+    unsigned index = s->depth / 8;
+    unsigned mask = 1u << (s->depth % 8);
+    s->after_catch_dedent = index < s->catch_layout_size && (s->catch_layout[index] & mask) != 0;
+    if (!s->after_catch_dedent) return;
+    s->catch_layout[index] &= ~mask;
+    while (s->catch_layout_size && !s->catch_layout[s->catch_layout_size - 1]) s->catch_layout_size--;
+}
+
+static bool catch_head(TSLexer *l, bool *starts_layout);
 
 static void step(TSLexer *l) {
     l->advance(l, false);
@@ -336,6 +388,8 @@ bool tree_sitter_qq_external_scanner_scan(void *p, TSLexer *l, const bool *valid
     if (s->pending_newline) {
         s->pending_newline = false;
         if (valid[NEWLINE]) {
+            s->after_catch_dedent = false;
+            s->catch_indent_pending = false;
             l->result_symbol = NEWLINE;
             return true;
         }
@@ -345,19 +399,30 @@ bool tree_sitter_qq_external_scanner_scan(void *p, TSLexer *l, const bool *valid
         l->mark_end(l);
         spaces(l);
     }
+    if (valid[CATCH_HEAD] && l->lookahead == '!') {
+        l->mark_end(l);
+        bool starts_layout = false;
+        if (!catch_head(l, &starts_layout)) return false;
+        s->catch_indent_pending = starts_layout;
+        s->after_catch_dedent = false;
+        l->result_symbol = CATCH_HEAD;
+        return true;
+    }
     bool line = newline(l);
     if (!line && !l->eof(l)) return false;
     unsigned top = s->depth ? s->col[s->depth - 1] : 0;
     if (valid[INDENT] && line) {
         l->mark_end(l);
         unsigned col = next_line(l);
-        if (col > top && col <= UINT16_MAX && s->depth < sizeof(s->col) / sizeof(uint16_t) && !l->eof(l)) {
-            s->col[s->depth++] = col;
+        if (col > top && col <= UINT16_MAX && s->depth < MAX_LAYOUT_DEPTH && !l->eof(l)) {
+            push_col(s, col);
             l->result_symbol = INDENT;
             return true;
         }
         if (valid[NEWLINE]) {
             s->pending_newline = true;
+            s->after_catch_dedent = false;
+            s->catch_indent_pending = false;
             l->result_symbol = NEWLINE;
             return true;
         }
@@ -367,13 +432,62 @@ bool tree_sitter_qq_external_scanner_scan(void *p, TSLexer *l, const bool *valid
     unsigned col = spaces(l);
     while (newline(l)) col = spaces(l);
     if (valid[DEDENT] && s->depth && (l->eof(l) || (col < top && l->lookahead != '/'))) {
-        s->depth--;
+        pop_col(s);
         l->result_symbol = DEDENT;
         return true;
     }
-    if (!valid[NEWLINE] || !line) return false;
+    if (!line || (!valid[NEWLINE] && !valid[CATCH_HEAD])) return false;
     l->mark_end(l);
-    if (branch_after_layout(l)) return false;
+    int head = l->lookahead;
+    unsigned next_col = next_line(l);
+    if (head != '/') next_col = col;
+    bool candidate = s->after_catch_dedent && valid[CATCH_HEAD] && next_col == top && l->lookahead == '!';
+    bool starts_layout = false;
+    if (candidate && catch_head(l, &starts_layout)) {
+        s->catch_indent_pending = starts_layout;
+        s->after_catch_dedent = false;
+        l->result_symbol = CATCH_HEAD;
+        return true;
+    }
+    if (!valid[NEWLINE] || (!candidate && branch_after_layout(l))) return false;
+    s->after_catch_dedent = false;
+    s->catch_indent_pending = false;
     l->result_symbol = NEWLINE;
     return true;
+}
+
+static bool catch_tag(TSLexer *l) {
+    spaces(l);
+    if (!ident_start(l->lookahead)) return false;
+    do step(l); while (ident_continue(l->lookahead));
+    return true;
+}
+
+// Distinguish a continued arm from a new unary expression.
+static bool catch_head(TSLexer *l, bool *starts_layout) {
+    if (!take(l, '!')) return false;
+    bool payload = false;
+    for (;;) {
+        if (!catch_tag(l)) return false;
+        unsigned gap = spaces(l);
+        if (take(l, '(')) {
+            if (!catch_tag(l)) return false;
+            spaces(l);
+            if (!take(l, ')')) return false;
+            payload = true;
+            gap = spaces(l);
+        }
+        if (take(l, '|')) continue;
+        if (take(l, 'a')) {
+            if (!take(l, 's') || ident_continue(l->lookahead) || !catch_tag(l)) return false;
+            gap = spaces(l);
+        }
+        if (take(l, ':')) {
+            spaces(l);
+            skip_line_comment(l);
+            *starts_layout = l->lookahead == '\n' || l->lookahead == '\r';
+            return true;
+        }
+        return l->lookahead == '{' && !payload && gap > 0;
+    }
 }

@@ -349,9 +349,9 @@ impl Walk<'_> {
                     self.assign(target, value);
                     EMPTY
                 }
-                // Incrementing a copy of a scalar field does not mutate its source.
+                // A local scalar or pointer step changes only the copied value.
                 Stmt::IncDec { target, .. } if matches!(self.c.expr_res.get(&target), Some(ExprRes::Local(_)))
-                    && is_scalar(self.c, self.c.ty_of(target)) => EMPTY,
+                    && (is_scalar(self.c, self.c.ty_of(target)) || matches!(self.c.types.get(self.c.ty_of(target)), Ty::Ptr { .. })) => EMPTY,
                 Stmt::IncDec { target, .. } => {
                     let m = self.expr(target);
                     self.cur.glob_mut |= self.global_root(target);

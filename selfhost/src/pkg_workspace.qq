@@ -13,15 +13,23 @@ read_members(sp *Pool, root str, out *Vec<str>, err *str, check_root bool=false)
   if !pkg_manifest.parse_deps_str(sp,text,&deps,err,none):
    *err="bad_workspace_manifest"
    return false
+ // The map records missing manifests, present manifests, and declared members.
  use seen=map.str_new()
- for member in out:
-  dir = pkg_cache.require_under(sp,root,member,true,err)
+ windows=source_path.volume(root)>0
+ for i..out.len:
+  member=out[i]
+  dir=pkg_cache.require_under(sp,root,member,true,err)
   if dir.len==0: return false
+  if windows:
+   dir=pkg_cache.canon(sp,dir)
+   if dir.len<=root.len||!pkg_cache.path_within(dir,root) { *err="workspace_path_canon"; return false }
+  member_dir=dir
   first=true
   // A listed member must discover this root from its own directory.
   while dir!=root:
    if present=seen.get(dir):
     if first&&present==0 { *err=join3(sp,"missing:",dir,"/qq.toml"); return false }
+    if first&&present==2 { *err=join2(sp,"workspace_duplicate_member:",member); return false }
     break
    manifest=pkg_cache.join_raw(sp,dir,"qq.toml")
    if fs.path_kind(manifest)==fs.PK_MISSING:
@@ -35,7 +43,11 @@ read_members(sp *Pool, root str, out *Vec<str>, err *str, check_root bool=false)
     if has_workspace(body) { *err=join2(sp,"workspace_nested_member:",member); return false }
     seen.set(dir,1)
    first=false
-   dir=str.path_dir(dir)
+   dir=source_path.parent(dir,windows)
+  seen.set(member_dir,2)
+  if windows:
+   prefix=root.len+(if root[root.len-1]=='/': 0 else: 1)
+   out[i]=member_dir[prefix..]
  true
 
 // On malformed input only, distinguish a broken workspace from an unrelated ancestor.

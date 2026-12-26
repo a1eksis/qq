@@ -135,10 +135,13 @@ fn parse_members(text: &str) -> Result<Option<Vec<String>>, String> {
 fn member_dirs(root: &Path, members: &[String]) -> Result<Vec<PathBuf>, String> {
     let mut dirs = Vec::with_capacity(members.len());
     let mut seen = BTreeMap::<PathBuf, bool>::new();
+    let mut declared = BTreeSet::new();
     for member in members {
         let path = super::safe_manifest_path(root, member)
             .ok_or_else(|| format!("workspace_unsafe_member:{member}"))?;
         if !path.is_dir() { return Err(format!("workspace_missing_member:{member}")); }
+        let path = fs::canonicalize(path).map_err(|e| e.to_string())?;
+        if !declared.insert(path.clone()) { return Err(format!("workspace_duplicate_member:{member}")); }
         // A listed member must discover this root from its own directory.
         for dir in path.ancestors().take_while(|dir| *dir != root) {
             if let Some(&present) = seen.get(dir) {
@@ -162,7 +165,7 @@ fn member_dirs(root: &Path, members: &[String]) -> Result<Vec<PathBuf>, String> 
                 return Err(format!("workspace_missing_member:{member}"));
             }
         }
-        dirs.push(fs::canonicalize(path).map_err(|e| e.to_string())?);
+        dirs.push(path);
     }
     Ok(dirs)
 }

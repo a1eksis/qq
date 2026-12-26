@@ -199,6 +199,32 @@ def reject_drive_relative_pin(run, check_error, root: Path) -> None:
     assert lock.read_bytes() == invalid, "locked sync rewrote the pin"
 
 
+def workspace_member_identity(run, check_error, root: Path, duplicate: bool) -> None:
+    app = root / "Apps" / "App"
+    package(root / "units", "units", "value() int: 17\n")
+    app_source = ('import units\nmain() int: units.value()\n'
+                  'test "member uses units": assert(units.value() == 17)\n')
+    package(app, "app", app_source, ("units", "../../units"), app=True)
+    manifest, lock = root / "qq.toml", root / "qq.lock"
+    member = "Apps/App" if duplicate else "apps/app"
+    contents = f'[workspace]\nmembers = ["{member}"]\n'.encode()
+    manifest.write_bytes(contents)
+    checked_json(run, app / "src", "sync", count=1)
+    before = verify_lock(run, root, lock, 1)
+    run(app, "run", "-t", "interp", code=17)
+    report = json.loads(run(root, "test", "--workspace", "-t", "interp", "--json"))
+    assert report["total"] == report["passed"] == 1, report
+    assert manifest.read_bytes() == contents
+    if duplicate:
+        contents = b'[workspace]\nmembers = ["Apps/App", "apps/app"]\n'
+        manifest.write_bytes(contents)
+        error = "workspace_duplicate_member:apps/app"
+        rejected_json(run, root, "sync", "--locked", error=error)
+        check_error(app, error)
+        assert manifest.read_bytes() == contents
+    assert lock.read_bytes() == before and list(root.rglob("qq.lock")) == [lock]
+
+
 def check(qq: Path, qqc: Path | None, wine: str, prefix: Path, sdk: Path, root: Path, c_tmp: Path) -> bool:
     drive_c = prefix / "drive_c"
     # A short cache path keeps staged copy paths within the Windows path limit.
@@ -259,6 +285,10 @@ def check(qq: Path, qqc: Path | None, wine: str, prefix: Path, sdk: Path, root: 
          lambda: reject_drive_relative_manifest(run, check_error, c_tmp / "invalid-manifest")),
         ("drive-relative pin is rejected before locked sync",
          lambda: reject_drive_relative_pin(run, check_error, root / "invalid-pin")),
+        ("workspace member resolves on-disk case",
+         lambda: workspace_member_identity(run, check_error, c_tmp / "member-case", False)),
+        ("case variants of one workspace directory are rejected",
+         lambda: workspace_member_identity(run, check_error, c_tmp / "member-repeat", True)),
     )
     ok = True
     for label, case in cases:

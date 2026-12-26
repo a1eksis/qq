@@ -82,7 +82,7 @@ impl Checker<'_> {
         let Expr::Field { base, name: variant } = arena.get_expr(*value).0 else { return None };
         if super::reflect::is_any_type_prop(variant) { return None; }
         let Expr::Field { base: module, name } = arena.get_expr(*base).0 else { return None };
-        let (mi, _) = self.as_mod_prefix(arena, ctx, *module)?;
+        let (mi, _) = self.as_mod_prefix(arena, ctx, *module, name)?;
         if self.hidden(ctx.module, mi, name) { return None; }
         let eid = *self.enum_map[mi].get(name)?;
         let en = &self.types.enums[eid.0 as usize];

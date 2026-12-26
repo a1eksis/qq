@@ -1,0 +1,132 @@
+/// Thread-boundary type diagnostics.
+
+import ast.*; import tys.*
+
+struct ThreadIssue:
+ ty, container uint
+ prefix, suffix str
+ trace, shared, close_reason bool
+ fields Vec<uint>
+
+ThreadIssue.typed(ty uint, prefix, suffix str) bool:
+ self.ty=ty; self.prefix=prefix; self.suffix=suffix
+ true
+
+ThreadIssue.send_element(ty, container uint) bool:
+ self.ty=ty; self.container=container
+ true
+
+ThreadIssue.shared_failure(ty uint, close_reason bool) bool:
+ self.ty=ty; self.shared=true; self.close_reason=close_reason
+ true
+
+// Collect names only as a failed check returns. An opaque field resets the path.
+ThreadIssue.at_field(field uint) bool uses alloc:
+ if trace && shared:
+  if field==NO: fields.clear() else: fields.push(field)
+ true
+
+_source_record(sm *Sema, ty uint) bool:
+ sid=sm.source_record(ty)
+ if sid==NO: return false
+ s=sm.structs[sid]; mi=if s.is_mono: s.orig_mod else: s.module
+ mi<sm.ctx.mods.len && !safety_util.is_std_mod(sm.ctx,mi) && !str.starts_with(s.name,"__tup$") && erased.signature(sm,ty)==NO
+
+_typed_message(sm *Sema, ty uint, prefix, suffix str) str uses alloc mem:
+ if ty==NO: return sm.ctx.sp.dup(suffix)
+ trust { pool.join3(&sm.ctx.sp,prefix,owned.diagnostic_type(sm,ty),suffix) }
+
+ThreadIssue.message(sm *Sema) str uses alloc mem:
+ if container!=NO:
+  prefix=trust { pool.join3(&sm.ctx.sp,"'",sm.structs[container].orig_name,"<") }
+  return _typed_message(sm,ty,prefix,">' requires a Send element type")
+ if !shared: return _typed_message(sm,ty,prefix,suffix)
+ reason=if close_reason: " defines close() and does not support shared reads (requires Sync)" else: " does not support shared reads (requires Sync)"
+ use b=str.buf_from("'")
+ b.push(owned.diagnostic_type(sm,ty))
+ b.push("'")
+ if fields.len>0:
+  b.push(" in field '")
+  for i..fields.len:
+   if i>0: b.push_byte('.')
+   b.push(sm.sfields[fields[fields.len-1-i]].name)
+  b.push("'")
+ b.push(reason)
+ sm.ctx.sp.dup(b.as_str())
+
+_fresh(sc *safety_state.SCtx, fi, ln, col uint) bool uses alloc mem:
+ fi!=NO && safety_util.set_has_add(&sc.seen_e134,(fi << 36) ^ (ln << 12) ^ col)
+
+pkg emit_typed(sc *safety_state.SCtx, ty, fi, ln, col uint, prefix, suffix str) bool uses alloc mem io:
+ if _fresh(sc,fi,ln,col): err_code(sc.sm.ctx,"E134",fi,ln,col,_typed_message(sc.sm,ty,prefix,suffix))
+ true
+
+// The same payload can occur behind a lock and in a directly shared field.
+// mode: 0 = ordinary, 1 = local Chan, 2 = across thread boundary (Send), 3 = shared reads (Sync).
+_thread_type(sm *Sema, ty, mode uint, seen *Vec<uint>, issue *ThreadIssue) bool uses alloc mem:
+ if ty == NO || ty == T_ERR: return false
+ if mode == 0 && ty < sm.ty_flags.len && (sm.ty_flags[ty] & safety_flags.SEND) == 0: return false
+ key = (ty << 2) | mode
+ if safety_util.has_u(seen, key): return false
+ seen.push(key)
+ shared = mode == 3
+ t = sm.tys[ty]; k = t.kind
+ if lambda.is_send_container(sm, ty):
+  si = sm.structs[t.a]; name = si.orig_name
+  for i..si.orig_n:
+   et = sm.tids[si.orig_s + i]
+   if !safety_util.is_send_ty0(sm,et): return issue.send_element(et,t.a)
+  if shared && !(name in "Shared","SharedLock","OneShot","SyncCell","Chan"):
+   return issue.shared_failure(ty,false)
+  // SharedLock, OneShot and Chan serialize access. SyncCell is an audited Sync boundary.
+  next=if name=="Shared": 3 elif mode==0 && name=="Chan": 1 else: 2
+  for i..si.orig_n:
+   et=sm.tids[si.orig_s+i]
+   if _thread_type(sm,et,next,seen,issue): return true
+  return false
+ if k == K_STRUCT:
+  vb = sm.vec_buf_elem(ty)
+  if vb != NO: return _thread_type(sm,vb,mode,seen,issue)
+  ce = safety_flags.cell_generic_elem(sm, t.a, "Cell")
+  if ce != NO:
+   if !safety_flags.is_view_free_ty0(sm, ce): return issue.typed(ce,"'Cell<",">' requires a view-free element type (cannot hold borrowed views or pointers)")
+   return if shared: issue.shared_failure(ty,false) else: _thread_type(sm,ce,mode,seen,issue)
+ if shared && k==K_STRUCT:
+  if safety_flags.is_no_sync_struct(sm,t.a): return issue.shared_failure(ty,false)
+  if drop_plan.explicit_close(sm,ty): return issue.shared_failure(ty,issue.trace && _source_record(sm,ty))
+ if mode >= 2 && safety_flags.close_uses_state(sm, ty):
+  return issue.typed(ty,"'","' has a 'close()' method with 'uses state' and cannot run across threads (synchronize global state with atomics or a mutex)")
+ if k == K_FNPTR:
+  if mode > 0 && safety_flags.fnptr_uses_state(sm, ty):
+   return issue.typed(ty,"'","' may access mutable global state ('uses state') across threads")
+  if mode < 2 || !_thread_type(sm,t.c,2,seen,issue): return false
+  return issue.at_field(NO)
+ if k in K_PTR,K_OPT,K_SLICE,K_ARRAY: return _thread_type(sm,t.a,mode,seen,issue)
+ if k == K_STRUCT:
+  inv = owned.invoke(sm, t.a)
+  if mode > 0 && inv != NO && (safety_util.fn_eff(sm.fns[inv]) & EFF_STATE) != 0:
+   return issue.typed(NO,"","owned closure with 'uses state' cannot run across threads (use par.SharedLock)")
+  si = sm.structs[t.a]
+  for i..si.f_n:
+   field=si.f_s+i
+   ft=sm.sfields[field].ty
+   if _thread_type(sm,ft,mode,seen,issue):
+    return issue.at_field(if issue.trace && issue.shared && _source_record(sm,ty): field else: NO)
+ elif k == K_ENUM:
+  ei = sm.enums[t.a]
+  for i..ei.v_n:
+   vi = sm.evars[ei.v_s+i]
+   for j..vi.f_n:
+    ft=sm.vfields[vi.f_s+j].ty
+    if _thread_type(sm,ft,mode,seen,issue): return issue.at_field(NO)
+ false
+
+pkg check_type(sc *safety_state.SCtx, ty, fi, ln, col, mode, callee uint) bool uses alloc mem io:
+ use seen=vec.new<uint>()
+ use issue=ThreadIssue{container=NO trace=fi!=NO fields=vec.new<uint>()}
+ if !_thread_type(sc.sm,ty,mode,&seen,&issue): return false
+ if !_fresh(sc,fi,ln,col): return true
+ msg=issue.message(sc.sm)
+ if callee!=NO && safety_borrow.can_lock_shared_payload(sc,callee): msg=trust { pool.join2(&sc.sm.ctx.sp,msg," (use par.shared_lock and read via .with)") }
+ err_code(sc.sm.ctx,"E134",fi,ln,col,msg)
+ true

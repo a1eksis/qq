@@ -40,17 +40,20 @@ _eq_ci(s str, lo, hi uint, word str) bool:
 _reserved(s str, lo, hi uint) bool:
     _eq_ci(s, lo, hi, "chunked") || _eq_ci(s, lo, hi, "compress") || _eq_ci(s, lo, hi, "deflate") || _eq_ci(s, lo, hi, "gzip") || _eq_ci(s, lo, hi, "x-compress") || _eq_ci(s, lo, hi, "x-gzip")
 
-/// Checks transfer-coding syntax, parameter values, and the final chunked position.
-pkg valid(s str) bool:
-    i = 0; count = 0; commas = 0; chunked = false
+/// Carries transfer coding list checks across repeated HTTP field lines.
+pkg struct State: count, commas uint, chunked bool
+
+/// Appends one field value, joining it with a comma when a prior field exists.
+pkg feed(st *State, s str, separator bool) bool:
+    if separator: st.commas++
+    i = 0
     while true:
         i = _ws(s, i)
         if i == s.len: break
         if s[i] == ',':
-            commas++
-            i++
+            st.commas++; i++
             continue
-        if chunked: return false
+        if st.chunked: return false
         lo = i
         i = _token(s, i) else return false
         is_chunked = _eq_ci(s, lo, i, "chunked")
@@ -66,34 +69,29 @@ pkg valid(s str) bool:
             if i == s.len: return false
             if s[i] == '"': i = _quoted(s, i) else return false
             else: i = _token(s, i) else return false
-        count++
-        if is_chunked: chunked = true
+        st.count++
+        if is_chunked: st.chunked = true
         i = _ws(s, i)
         if i == s.len: break
         if s[i] != ',': return false
-        commas++; i++
-    if count == 0 || commas + 1 < count: return false
-    commas + 1 - count <= _MAX_EMPTY_LIST
+        st.commas++; i++
+    true
+
+pkg valid_state(st State) bool:
+    st.count > 0 && st.commas + 1 >= st.count && st.commas + 1 - st.count <= _MAX_EMPTY_LIST
+
+pkg only_chunked_state(st State) bool:
+    st.count == 1 && st.chunked && st.commas + 1 >= st.count && st.commas + 1 - st.count <= _MAX_EMPTY_LIST
+
+/// Checks transfer-coding syntax, parameter values, and the final chunked position.
+pkg valid(s str) bool:
+    st = State{}
+    feed(&st, s, false) && valid_state(st)
 
 /// Accepts one supported chunked coding with ignorable empty list elements.
 pkg only_chunked(s str) bool:
-    i = 0; count = 0; commas = 0
-    while true:
-        i = _ws(s, i)
-        if i == s.len: break
-        if s[i] == ',':
-            commas++; i++
-            continue
-        lo = i
-        i = _token(s, i) else return false
-        if !_eq_ci(s, lo, i, "chunked") || count > 0: return false
-        count++
-        i = _ws(s, i)
-        if i == s.len: break
-        if s[i] != ',': return false
-        commas++; i++
-    if count != 1 || commas + 1 < count: return false
-    commas + 1 - count <= _MAX_EMPTY_LIST
+    st = State{}
+    feed(&st, s, false) && only_chunked_state(st)
 
 test "transfer coding list grammar":
     assert(valid("gzip, chunked"))
@@ -120,3 +118,7 @@ test "transfer coding list grammar":
     assert(!valid("x-gzip; level=1"))
     assert(!valid("x-gzip \t; level=1"))
     assert(valid("custom \t; mode=fast, chunked"))
+    split = State{}
+    assert(feed(&split, "gzip", false) && feed(&split, "chunked", true) && valid_state(split) && !only_chunked_state(split))
+    bad_split = State{}
+    assert(feed(&bad_split, "chunked", false) && !feed(&bad_split, "gzip", true))

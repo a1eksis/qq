@@ -95,3 +95,25 @@ test "end-to-end scan with gitignore, types, exclude, and json":
  ranked=walk.scan_targets(t,&cfg)
  assert(ranked.rows.len==1&&ranked.rows[0].entries.len==2)
  assert(ranked.rows[0].entries[0].file_path==notes)
+
+test "explicit exclusions survive nested ignore exceptions":
+ root=fs.temp_dir_new("flexloc_exclude")?
+ defer: _=fs.remove_all(root)
+ sub=path.join(root,"sub")
+ fs.mkdir_all(sub)?
+ fs.write_all(path.join(root,".gitignore"),"*.qq\n")?
+ fs.write_all(path.join(sub,".gitignore"),"!generated.qq\n!keep.qq\n")?
+ for name in ["generated.qq","keep.qq","ignored.qq"]:
+  fs.write_all(path.join(sub,name),"main(): 0\n")?
+ targets=[root.as_str()]
+ cfg=walk.Config{show_files=true max_bytes=1024 excludes="generated.qq"}
+ report=walk.scan_targets(targets,&cfg)
+ assert(report.total_files==1)
+ assert(report.rows[0].entries[0].file_path==path.join(sub,"keep.qq"))
+ cfg.excludes=""
+ control=walk.scan_targets(targets,&cfg)
+ assert(control.total_files==2)
+ cfg.excludes="generated.qq"
+ cfg.no_ignore=true
+ unfiltered=walk.scan_targets(targets,&cfg)
+ assert(unfiltered.total_files==2)

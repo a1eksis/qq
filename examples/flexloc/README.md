@@ -6,7 +6,7 @@ flexloc counts lines of code, comments and blank lines. It uses the qq standard 
 
 - Recognises 30 file types by extension or filename, including `Makefile` and `Dockerfile`.
 - Looks for a NUL byte in the first 512 bytes to skip binary files. The scanner recognises line and block comments, quoted strings and Python docstrings. It counts nested comments in Rust, Kotlin, Swift and WAT.
-- Applies `.gitignore` rules as it descends into directories. Use `--exclude` to skip paths and `--types` to select languages.
+- Applies `.gitignore` rules as it descends into directories. Use `--exclude` to skip entries even when a local `.gitignore` includes them. Use `--types` to select languages.
 - One reusable buffer for file contents. The scanner skips files over 64 MiB and checks the limit as it reads.
 - Prints a table, a single line (`--compact`) or JSON (`--json`). With `--files`, `--sort lines` orders both languages and files by line count, largest first. Ties use the language name or file path.
 

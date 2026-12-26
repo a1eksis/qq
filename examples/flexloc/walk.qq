@@ -99,13 +99,15 @@ _join_rel(rel_dir,name str) str.Buf uses alloc:
  b.push(rel_dir);b.push_byte('/');b.push(name)
  b
 
-_walk_dir(dir_path,rel_dir str,cfg const *Config,ign *ignore.IgnoreStack,rep *Report,lang_map *map.U64Map,scratch *str.Buf) uses io alloc:
+struct _Rules: git,cli ignore.IgnoreStack
+
+_walk_dir(dir_path,rel_dir str,cfg const *Config,rules *_Rules,rep *Report,lang_map *map.U64Map,scratch *str.Buf) uses io alloc:
  if !cfg.no_ignore:
   gi_path=path.join(dir_path,".gitignore")
-  ign.push_dir(rel_dir,gi_path)
+  rules.git.push_dir(rel_dir,gi_path)
  entries=fs.list_dir(dir_path) !io:
   rep.skipped_errors++
-  if !cfg.no_ignore: ign.pop_dir()
+  if !cfg.no_ignore: rules.git.pop_dir()
   return
  for name, k in entries:
   if name.len==0||name=="."||name=="..": continue
@@ -117,10 +119,11 @@ _walk_dir(dir_path,rel_dir str,cfg const *Config,ign *ignore.IgnoreStack,rep *Re
   if kind==fs.PK_LINK: continue
   is_dir=kind==fs.PK_DIR
   rel=_join_rel(rel_dir,name)
-  if ign.is_ignored(rel,name,is_dir): continue
-  if is_dir: _walk_dir(full,rel,cfg,ign,rep,lang_map,scratch)
+  if rules.git.is_ignored(rel,name,is_dir): continue
+  if cfg.excludes.len!=0&&rules.cli.is_ignored(rel,name,is_dir): continue
+  if is_dir: _walk_dir(full,rel,cfg,rules,rep,lang_map,scratch)
   elif kind==fs.PK_FILE: _scan_file(full,full,cfg,rep,lang_map,scratch)
- if !cfg.no_ignore: ign.pop_dir()
+ if !cfg.no_ignore: rules.git.pop_dir()
 
 _metric<T>(key SortKey,row const *T,files uint=1) uint:
  match key:
@@ -144,12 +147,12 @@ _sort_report(rep *Report,key SortKey,show_files bool):
 scan_targets(targets const []str,cfg const *Config) Report uses io alloc:
  rep=report_new()
  lang_map=map.u64_with_cap(32)
- ign=ignore.stack_new()
- ign.add_excludes(cfg.excludes)
+ rules=_Rules{git=ignore.stack_new() cli=ignore.stack_new()}
+ if cfg.excludes.len!=0: rules.cli.add_excludes(cfg.excludes)
  scratch=str.buf_with_cap(65536)
  for t in targets:
   kind=fs.path_kind(t)
-  if kind==fs.PK_DIR: _walk_dir(t,"",cfg,&ign,&rep,&lang_map,&scratch)
+  if kind==fs.PK_DIR: _walk_dir(t,"",cfg,&rules,&rep,&lang_map,&scratch)
   elif kind==fs.PK_FILE: _scan_file(t,t,cfg,&rep,&lang_map,&scratch)
   else: rep.skipped_errors++
  _sort_report(&rep,cfg.sort_key,cfg.show_files)

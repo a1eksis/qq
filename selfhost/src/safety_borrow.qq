@@ -379,10 +379,16 @@ check_binding_send(sc *SCtx, id, ty, fi, ln, col uint) uses alloc mem io:
   if from==ty || (from!=NO && ty!=NO && sc.sm.unwrap_opts(from)==sc.sm.unwrap_opts(ty)): return
  check_chan_send(sc,ty,fi,ln,col)
 
-check_chan_send(sc *SCtx, ty, fi, ln, col uint) uses alloc mem io:
+check_chan_send(sc *SCtx, ty, fi, ln, col uint, callee uint=NO) uses alloc mem io:
  if sc.in_trust || sc.fn_has_mem || sc.skip_send || ty == NO || ty == T_ERR || sc.sm.tys[ty].kind <= K_BYTES: return
  if ty < sc.sm.ty_flags.len && (sc.sm.ty_flags[ty] & safety_flags.SEND) == 0: return
- _ = lambda.check_thread_type(sc, ty, fi, ln, col, 0)
+ _ = lambda.check_thread_type(sc,ty,fi,ln,col,0,callee)
+
+pkg can_lock_shared_payload(sc *safety_state.SCtx, fid uint) bool uses alloc mem io:
+ sm=sc.sm; f=sm.fns[fid]
+ if f.sub_n!=1 || !(f.name=="shared" || str.starts_with(f.name,"shared$")) || !lambda.is_par_mod(sm.ctx,f.module): return false
+ ty=sm.substs[f.sub_s].ty
+ safety_util.is_send_ty0(sm,ty) && !lambda.check_thread_type(sc,ty,NO,0,0,2)
 
 pkg param_kind(sc *SCtx, pty uint) byte uses alloc:
  sm = sc.sm

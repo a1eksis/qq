@@ -1,4 +1,6 @@
 //! E134 at SDK boundaries. Send also informs cleanup and does not imply shared access.
+mod shared;
+
 use super::*;
 
 pub(in super::super) fn is_view_free_ty(types: &TypeArena, m: ModMeta<'_>, ty: TyId, seen: &mut Vec<TyId>) -> bool {
@@ -35,15 +37,6 @@ impl Checker<'_> {
             if from == ty || from != NO_TY && ty != NO_TY && self.types.unwrap_opts(from) == self.types.unwrap_opts(ty) { return; }
         }
         self.check_chan_send(ty, span, sc);
-    }
-
-    pub(in super::super) fn check_chan_send(&mut self, ty: TyId, span: Span, sc: &mut SCtx) {
-        if sc.in_trust || sc.fn_has_mem || sc.skip_send { return; }
-        if let Some(msg) = self.thread_error(ty, 0, &mut Vec::new())
-            && sc.seen_e134.insert((span.file.0, span.start))
-        {
-            self.diags.error("E134", span, msg);
-        }
     }
 
     fn fnptr_uses_state(&self, ty: TyId) -> bool {

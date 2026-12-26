@@ -128,5 +128,15 @@ pkg check_type(sc *safety_state.SCtx, ty, fi, ln, col, mode, callee uint) bool u
  if !_fresh(sc,fi,ln,col): return true
  msg=issue.message(sc.sm)
  if callee!=NO && safety_borrow.can_lock_shared_payload(sc,callee): msg=trust { pool.join2(&sc.sm.ctx.sp,msg," (use par.shared_lock and read via .with)") }
- err_code(sc.sm.ctx,"E134",fi,ln,col,msg)
+ sm=sc.sm; ctx=sm.ctx; at=SourceLoc{fi,ln,col}
+ // Later implicit cleanup specializations can have different origins across stages.
+ if sm.legacy_safety_runs==1 && sc.fid!=NO && fi<ctx.files.len && str.starts_with(ctx.files[fi].sdk_name,"std/"):
+  idx=sm.fn_inst.get(sc.fid)??0
+  if idx>0:
+   loc=sm.inst_locs[idx-1]
+   if loc.file<ctx.files.len && !str.starts_with(ctx.files[loc.file].sdk_name,"std/"):
+    for d in ctx.diags:
+     if d.code=="E134" && d.file==loc.file && d.line==loc.line && d.col==loc.col && d.msg==msg: return true
+    at=loc
+ err_code(ctx,"E134",at.file,at.line,at.col,msg)
  true

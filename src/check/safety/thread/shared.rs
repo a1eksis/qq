@@ -28,7 +28,17 @@ impl Checker<'_> {
             if callee.is_some_and(|f| self.can_lock_shared_payload(f)) {
                 msg.push_str(" (use par.shared_lock and read via .with)");
             }
-            self.diags.error("E134", span, msg);
+            // Later implicit cleanup specializations can have different origins across stages.
+            let at = sc.auto.caller.filter(|_| self.legacy_safety_runs == 1)
+                .and_then(|f| self.fn_inst_span.get(&f).copied()).filter(|at|
+                    self.sm.files.get(span.file.0 as usize).is_some_and(|f| f.in_sdk)
+                        && self.sm.files.get(at.file.0 as usize).is_some_and(|f| !f.in_sdk));
+            if let Some(at) = at && self.diags.items.iter().any(|d|
+                d.code == "E134" && d.span.file == at.file && d.span.start == at.start && d.msg == msg)
+            {
+                return;
+            }
+            self.diags.error("E134", at.unwrap_or(span), msg);
         }
     }
 

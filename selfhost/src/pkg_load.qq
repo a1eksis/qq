@@ -2,25 +2,53 @@
 
 import pkg_lock; import pkg_manifest; import pool.*
 
+_push(mask *Vec<bool>,pending *Vec<uint>,i uint) uses alloc:
+ if i==ast.NO || mask[i]: return
+ mask[i]=true; pending.push(i)
+
+_reach(pins const *Vec<pkg_lock.LockedPkg>,mask *Vec<bool>,pending *Vec<uint>) uses alloc:
+ while i=pending.pop():
+  for name in pins[i].deps: _push(mask,pending,pkg_lock.find_pkg(pins,name))
+
 _mark(pins const *Vec<pkg_lock.LockedPkg>,deps const *Vec<pkg_manifest.Dep>,mask *Vec<bool>) uses alloc:
  pending=vec.new<uint>()
- for d in *deps:
-  i=pkg_lock.find_pkg(pins,d.name)
-  if i==ast.NO||mask[i]: continue
-  mask[i]=true; pending.push(i)
- while i=pending.pop():
-  for name in pins[i].deps:
-   child=pkg_lock.find_pkg(pins,name)
-   if child==ast.NO||mask[child]: continue
-   mask[child]=true; pending.push(child)
+ for d in *deps: _push(mask,&pending,pkg_lock.find_pkg(pins,d.name))
+ _reach(pins,mask,&pending)
 
-// Only a root lookup outside the active graph needs to distinguish a
-// sibling's pin from a lock-only snapshot. Each mask lives for one load.
+_registry_matches(pin const *pkg_lock.LockedPkg,d pkg_manifest.Dep) bool:
+ registry=str.starts_with(pin.source,"registry:")
+ if d.kind!=pkg_manifest.SPEC_VER: return !registry
+ registry && pkg_semver.satisfies(pin.ver,d.val)
+
+// A stale range cannot make its descendants visible. Collect both sets of
+// roots so a current route wins and a stale route is not a lock-only snapshot.
+_active(ps *load.PkgState) uses alloc:
+ current=vec.new<uint>(); stale=vec.new<uint>()
+ ps.active.grow_fill(ps.pkgs.len,false)
+ i=0
+ while i<ps.deps.len:
+  name=ps.deps[i].name
+  pi=pkg_lock.find_pkg(&ps.pkgs,name)
+  matches=true
+  while i<ps.deps.len && ps.deps[i].name==name:
+   if pi!=ast.NO && matches: matches=_registry_matches(&ps.pkgs[pi],ps.deps[i])
+   i++
+  if pi==ast.NO: continue
+  if matches: _push(&ps.active,&current,pi)
+  else:
+   if ps.inactive.len==0: ps.inactive.grow_fill(ps.pkgs.len,false)
+   _push(&ps.inactive,&stale,pi)
+ _reach(&ps.pkgs,&ps.active,&current)
+ if ps.inactive.len>0:
+  for j..ps.dev.len: _push(&ps.inactive,&stale,pkg_lock.find_pkg(&ps.pkgs,ps.dev[j].name))
+  _reach(&ps.pkgs,&ps.inactive,&stale)
+
+// Leave direct requirements to the source loader. Only an orphan lookup
+// needs to inspect the other members' declarations.
 pkg visible(ps *load.PkgState,i uint) bool uses io alloc mem:
- if ps.dev.len==0 && ps.siblings.len==0: return true
- if ps.active.len==0:
-  ps.active.grow_fill(ps.pkgs.len,false)
-  _mark(&ps.pkgs,&ps.deps,&ps.active)
+ if ps.deps.len==0 && ps.dev.len==0 && ps.siblings.len==0: return true
+ if pkg_lock.find_pkg(&ps.deps,ps.pkgs[i].name)!=ast.NO: return true
+ if ps.active.len==0: _active(ps)
  if ps.active[i]: return true
  if ps.inactive.len==0:
   ps.inactive.grow_fill(ps.pkgs.len,false)

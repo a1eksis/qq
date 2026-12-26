@@ -175,7 +175,7 @@ _resolve_specs(sp *Pool, specs const *Vec<LinkSpec>, dirs, libs *Vec<str>, group
   dir=spec.dir
   for search in spec.search:
    p=pkg_paths.join(sp,dir,search)
-   _push_unique(sp,dirs,if spec.name==".": p else: norm_path(sp,p))
+   _push_unique(sp,dirs,if spec.name==".": p else: source_path.logical(sp,p,source_path.volume(dir)>0))
   for lib in spec.libs: libs.push(sp.dup(lib))
   for name in spec.pkg_config:
    flags=_cached_flags(sp,name,"--libs",&seen,&outputs,err)
@@ -372,3 +372,11 @@ test "pkg-config flag parsing preserves quoted search paths and rejects broken q
  assert(dirs.len==1 && dirs[0]=="/opt/qq libs" && libs.len==1 && libs[0]=="sqlite3")
  dirs=vec.new<str>(); libs=vec.new<str>(); err=""
  assert(!_scan_flags(&sp,"-L'/opt/qq libs -lsqlite3",&dirs,&libs,&err) && err=="link_pkg_config_quoting")
+
+test "dependency search paths keep the UNC share":
+ sp=pool_new(); specs=vec.new<LinkSpec>(); spec=new_spec()
+ spec.name="dep"; spec.dir="//fixture.invalid/share/dep"
+ spec.search.push("./lib/"); spec.search.push("lib"); specs.push(spec)
+ dirs=vec.new<str>(); libs=vec.new<str>(); groups=vec.new<SourceGroup>(); err=""
+ assert(_resolve_specs(&sp,&specs,&dirs,&libs,&groups,&err,true,false))
+ assert(dirs.len==1 && dirs[0]=="//fixture.invalid/share/dep/lib")

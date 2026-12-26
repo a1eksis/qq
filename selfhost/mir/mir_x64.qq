@@ -17,10 +17,14 @@ Emit.if_zero(r uint) uint uses alloc { a.test_(r,r); a.jcc_rel32(CC_E) }
 Emit.patch(off,target uint) bool: a.patch_rel32(off,target)
 Emit.literal(dst,n uint) uses alloc: a.mov_ri64(dst,n)
 
+Emit.compare(op,x,y uint) uint uses alloc:
+ codes=[CC_E,CC_NE,CC_B,CC_BE,CC_A,CC_AE]
+ a.cmp(x,y); codes[op-ast.BO_EQ]
+Emit.unless(op,x,y uint) uint uses alloc { cc=compare(op,x,y); a.jcc_rel32(cc^1) }
+
 Emit.binary_op(op,dst,x,y uint) uint uses alloc:
  if ast.is_cmp(op):
-  codes=[CC_E,CC_NE,CC_B,CC_BE,CC_A,CC_AE]
-  a.cmp(x,y); a.setcc(codes[op-ast.BO_EQ],dst); a.movzx8(dst,dst)
+  cc=compare(op,x,y); a.setcc(cc,dst); a.movzx8(dst,dst)
  elif op in ast.BO_DIV,ast.BO_REM:
   a.mov_rr(RAX,x); a.xor32(RDX,RDX); a.div(y)
   dst=if op==ast.BO_DIV: RAX else: RDX
@@ -51,10 +55,10 @@ Emit.outside(y uint) uint uses alloc:
 Emit.index_byte(dst,y uint) uses alloc { a.load(RAX,RAX,0,8); a.load_idx(dst,RAX,y,0,0,1) }
 
 Emit.start(regs,slots,count uint) bool uses alloc:
- if regs>9 || slots>=480 || count>0xffffff: return false
- frame=(slots+1)*8
+ if regs>9 || slots>480 || count>0xffffff: return false
+ frame=slots*8
  for i in 4..regs: a.push(reg(i))
- a.sub_i(RSP,frame as int)
+ if frame!=0: a.sub_i(RSP,frame as int)
  true
 
 Emit.argument(i,ty uint) uint uses alloc:
@@ -66,7 +70,7 @@ Emit.begin_body() uses alloc: a.mov_rr(RSI,RDX)
 Emit.output(x uint) uses alloc: a.store(RDI,0,x,8)
 Emit.status(code uint) uses alloc: a.mov_ri64(RAX,code)
 Emit.finish(regs uint) bool uses alloc:
- a.add_i(RSP,frame as int)
+ if frame!=0: a.add_i(RSP,frame as int)
  i=regs
  while i>4 { i--; a.pop(reg(i)) }
  a.ret_()

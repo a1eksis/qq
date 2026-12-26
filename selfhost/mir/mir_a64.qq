@@ -30,10 +30,14 @@ Emit.patch(off,target uint) bool:
  else: return false
  true
 
+Emit.compare(op,x,y uint) uint uses alloc:
+ codes=[CC_EQ,CC_NE,CC_LO,CC_LS,CC_HI,CC_HS]
+ a.cmp(x,y); codes[op-ast.BO_EQ]
+Emit.unless(op,x,y uint) uint uses alloc { cc=compare(op,x,y); when(cc^1) }
+
 Emit.binary_op(op,dst,x,y uint) uint uses alloc:
  if ast.is_cmp(op):
-  codes=[CC_EQ,CC_NE,CC_LO,CC_LS,CC_HI,CC_HS]
-  a.cmp(x,y); a.cset(dst,codes[op-ast.BO_EQ])
+  cc=compare(op,x,y); a.cset(dst,cc)
  else:
   match op:
    ast.BO_ADD: a.add(dst,x,y)
@@ -55,9 +59,9 @@ Emit.outside(y uint) uint uses alloc { length(ARGS); a.cmp(y,ARGS); when(CC_HS) 
 Emit.index_byte(dst,y uint) uses alloc { a.ldr_uoff(TMP,TMP,8,0); a.ldr_reg(dst,TMP,y,1) }
 
 Emit.start(regs,slots,count uint) bool uses alloc:
- if regs>12 || slots>=480 || count>4096: return false
- frame=((slots+2)&~1)*8
- a.sub_imm(SP,SP,frame)
+ if regs>12 || slots>480 || count>4096: return false
+ frame=((slots+1)&~1)*8
+ if frame!=0: a.sub_imm(SP,SP,frame)
  true
 Emit.argument(i,ty uint) uint uses alloc:
  a.ldr_uoff(TMP,ARGS,8,i*8)
@@ -67,7 +71,9 @@ Emit.argument(i,ty uint) uint uses alloc:
 Emit.begin_body() {}
 Emit.output(x uint) uses alloc: a.str_uoff(x,X0,8,0)
 Emit.status(code uint) uses alloc: a.movz(X0,code,0)
-Emit.finish(regs uint) bool uses alloc { a.add_imm(SP,SP,frame); a.ret(); !a.overflow }
+Emit.finish(regs uint) bool uses alloc:
+ if frame!=0: a.add_imm(SP,SP,frame)
+ a.ret(); !a.overflow
 Emit.assembly(out *str.Buf) uses alloc: mir_native.words(out,a.words[..])
 
 _new() Emit uses alloc: Emit{a=asm_with_cap(128)}

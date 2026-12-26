@@ -50,8 +50,10 @@ Scan.place(p *Plan,id uint,param bool) Step uses alloc:
    active[reg]=id
    return Step{dst=reg save=ABSENT}
   if best==ABSENT || last[cur]>last[active[best]]: best=reg
+ // A spilled result can reuse either last-use input. A save must have
+ // its own slot because the save precedes the operand reads.
+ if best==ABSENT || last[id]>=last[active[best]]: return Step{dst=ABSENT save=ABSENT}
  spill=slot()
- if best==ABSENT || last[id]>=last[active[best]]: return Step{dst=spill save=ABSENT}
  old=active[best]; home[old]=spill; active[best]=id
  if param: p.steps[old].dst=spill
  Step{dst=best save=if param: ABSENT else: spill}
@@ -65,12 +67,16 @@ _scan(m const *Mir,s *Scan,p *Plan) uses alloc:
   for r..p.regs: s.active[r]=ABSENT
   for id in b.first..b.end:
    v=m.code[id]; n=arity(v.op)
+   // Capture the inputs before place splits a live interval. The saved
+   // value is still in its original register until this step writes dst.
+   x=if n>0: s.home[v.x] else: 0
+   y=if n>1: s.home[v.y] else: 0
    step=s.place(p,id,v.op==PARAM)
-   if n>0: step.x=s.home[v.x]
-   if n>1: step.y=s.home[v.y]
-   s.home[id]=step.dst; p.steps.push(step)
    if n>0: s.release(v.x,id)
    if n>1 && v.y!=v.x: s.release(v.y,id)
+   if step.dst==ABSENT: step.dst=s.slot()
+   step.x=x; step.y=y
+   s.home[id]=step.dst; p.steps.push(step)
    if v.op!=PARAM: s.release(id,id)
   if s.slots>p.slots: p.slots=s.slots
   t=b.term
@@ -115,7 +121,12 @@ allocate(m const *Mir,regs uint) ?Plan uses alloc:
  use s=Scan{active=vec.new<uint>() home=vec.zeros<uint>(m.code.len) last=_last(input.body)}
  s.active.reset_zeros(regs)
  _scan(input.body,&s,&p)
- n=regs+p.slots
+ // Without spills the scan used a contiguous register prefix. Trim it
+ // before numbering the cycle temporary and generating edge moves.
+ if p.slots==0:
+  p.regs=0
+  for step in p.steps: p.regs max=step.dst+1
+ n=p.regs+p.slots
  use c=Copies{source=vec.filled<uint>(n,ABSENT) reads=vec.zeros<uint>(n)}
  for i,b in m.blocks:
   t=b.term

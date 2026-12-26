@@ -11,9 +11,9 @@ from test_shared_mir import ROOT, SOURCE, harness, run, vectors
 # The cross-target harness needs only a Linux exit call. No target libc or
 # sysroot is needed. The ABI passes the return status to exit in x0 or a0.
 TARGETS = (
-    ("x64", "x86_64", 9, 479, "", ()),
-    ("a64", "aarch64", 12, 479, "bl main\nmov x8,#93\nsvc #0", ()),
-    ("rv64", "riscv64", 8, 253, "call main\nli a7,93\necall", ("-march=rv64im", "-mabi=lp64")),
+    ("x64", "x86_64", 9, 480, "", ()),
+    ("a64", "aarch64", 12, 480, "bl main\nmov x8,#93\nsvc #0", ()),
+    ("rv64", "riscv64", 8, 254, "call main\nli a7,93\necall", ("-march=rv64im", "-mabi=lp64")),
 )
 
 

@@ -67,6 +67,32 @@ odd(a,b,c uint) uint:
  q=((a|12)<<(b&3))/12
  a/x+b/y+c/z+c/(1<<b)+b/((a|0x8000000000000000)>>c)+c/q
 wrapping(a,b uint) uint: a/((b<<1)+2)
+guard_first(s,t str,n uint,flip bool) uint:
+ if n>s.len: return 0
+ if flip: s=t
+ total=0
+ for i..n: total+=s[i] as uint
+ total
+
+guard_selected(s,t str,n uint,flip bool) uint:
+ if flip: s=t
+ if n>s.len: return 0
+ total=0
+ for i..n: total+=s[i] as uint
+ total
+order(a,b uint) uint:
+ r=0
+ if a==b: r+=1
+ if a!=b: r+=2
+ if a<b: r+=4
+ if a<=b: r+=8
+ if a>b: r+=16
+ if a>=b: r+=32
+ r
+keep(a,b uint) bool:
+ flag=a<b
+ if flag: return flag
+ a==b
 """
 
 
@@ -117,6 +143,17 @@ def vectors():
         yield 12, (x, y, z), quotient + (z >> (y & 63)) + y // ((x | (1 << 63)) >> (z & 63))
         divisor = ((x << 1) + 2) & MASK
         yield 13, (y, x), y // divisor if divisor else None
+        if k%4==0:
+            y=x
+        yield 16, (x, y), 14 if x < y else 41 if x == y else 50
+        yield 17, (x, y), int(x <= y)
+    for s, t, flip in ((0, 1, 1), (1, 0, 1), (0, 1, 0), (1, 0, 0)):
+        selected = DATA if (t if flip else s) == 0 else b""
+        for n in range(len(DATA) + 2):
+            args = s, t, n, flip
+            result = sum(selected[:n]) if n <= len(selected) else None
+            yield 14, args, 0 if n > (0 if s else len(DATA)) else result
+            yield 15, args, result or 0
     yield 7, (0,), sum(DATA)
     yield 7, (1,), 0
     yield 8, (0, 0), sum(DATA)
@@ -138,7 +175,7 @@ def expected():
             status = 2
         elif result is None:
             # f3 indexes before dividing, f9 divides before indexing.
-            status = 1 if fid == 8 or (fid == 3 and args[1] >= len(DATA)) or args[2] else 2
+            status = 1 if fid in (8, 14) or (fid == 3 and args[1] >= len(DATA)) or args[2] else 2
         yield fid, args, status, (result or 0) & MASK
 
 
@@ -195,8 +232,8 @@ def main():
         body, count = harness()
         for regs in (0, 1, 2, 8):
             output = run(driver, src, regs)
-            if output.count("return 1;") != 3 or output.count("return 2;") != 3:
-                raise ValueError("expected three bound checks and three division checks")
+            if output.count("return 1;") != 4 or output.count("return 2;") != 3:
+                raise ValueError("expected four bound checks and three division checks")
             c.write_text(output + body)
             run("clang", "-O2", "-std=c11", "-fsanitize=undefined", "-fno-sanitize-recover=all",
                 c, "-o", exe)

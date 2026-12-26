@@ -1,12 +1,25 @@
 /// All scalar consumers use the same verified plan. Each arm executes its
 /// own parallel copy schedule before transferring control to the target.
-import mir_ir.*; import mir_alloc.*; import mir_source; import mir_opt; import mir_locations
+import ast; import mir_ir.*; import mir_alloc.*; import mir_source; import mir_opt; import mir_locations
 import std/fs; import std/io; import std/os; import std/str
 
 _route<T>(g *T,p const *Plan,r Route,e Edge,next uint) uses alloc:
  for i in r.first..r.end:
   mv=p.moves[i]; g.move(mv.src,mv.dst)
  g.jump(e.target,next)
+
+// A final comparison needs no Boolean destination when its only use
+// is the branch. Preserve it if either arm forwards the value, including
+// an identity transfer for which the allocation plan emits no move.
+_test(m const *Mir,p const *Plan,b Block,tail Tail) bool:
+ t=b.term
+ if t.kind!=BRANCH || t.value+1!=b.end || !ast.is_cmp(m.code[t.value].op): return false
+ for i in t.yes.first..t.no.first+t.no.count:
+  if m.args[i]==t.value: return false
+ // The symbolic checker also admits redundant transfers.
+ for i in tail.yes.first..tail.no.end:
+  if p.moves[i].src==tail.value: return false
+ true
 
 _emit<T>(g *T,m const *Mir,p const *Plan) bool uses alloc:
  if !mir_locations.valid(m,p) || !g.start(m,p): return false
@@ -17,15 +30,17 @@ _emit<T>(g *T,m const *Mir,p const *Plan) bool uses alloc:
  g.body()
  for bi,b in m.blocks:
   g.block(bi)
+  tail=p.tails[bi]; direct=_test(m,p,b,tail)
   for id in b.first+b.params..b.end:
    s=p.steps[id]
    if s.save!=ABSENT: g.move(s.dst,s.save)
+   if direct && id+1==b.end: break
    if !g.step(m.code[id],s): return false
-  t=b.term; tail=p.tails[bi]
+  t=b.term
   if t.kind==RET: g.result(tail.value)
   elif t.kind==JUMP: _route(g,p,tail.yes,t.yes,bi+1)
   else:
-   mark=g.condition(tail.value)
+   mark=if direct: g.compare(m.code[t.value].op,p.steps[t.value]) else: g.condition(tail.value)
    _route(g,p,tail.yes,t.yes,ABSENT)
    if !g.otherwise(mark): return false
    _route(g,p,tail.no,t.no,bi+1)

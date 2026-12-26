@@ -6,7 +6,7 @@ import mir_ir.*; import mir_flow; import mir_alloc.*; import std/str; import std
 struct Patch: off, label uint
 struct Function<T>:
  cpu T
- regs, blocks uint
+ regs, blocks, cycle uint
  fix Vec<Patch>
  labels Vec<uint>
 Function<T>.close() uses alloc { cpu.close(); fix.close(); labels.close() }
@@ -22,9 +22,16 @@ Function<T>.write(loc,r uint) uses alloc:
 
 Function<T>.move(src,dst uint) uses alloc:
  if src==dst: return
+ // During an edge transfer tmp(0) suffices for stack-to-stack moves.
+ // Reserve tmp(1) for the verifier's single cycle-breaking location.
+ if src==cycle { write(dst,cpu.tmp(1)); return }
+ if dst==cycle:
+  r=cpu.tmp(1); x=read(src,r)
+  if x!=r: cpu.copy(r,x)
+  return
  reg=if dst<regs: cpu.reg(dst) else: cpu.tmp(0)
  x=read(src,reg)
- write(dst,x)
+ if dst>=regs || x!=reg: write(dst,x)
 
 Function<T>.exit(off,code uint) uses alloc: fix.push(Patch{=off label=blocks+code})
 
@@ -56,7 +63,7 @@ Function<T>.step(v Inst,s Step) bool uses alloc:
  true
 
 Function<T>.start(m const *Mir,p const *Plan) bool uses alloc:
- regs=p.regs; blocks=m.blocks.len
+ regs=p.regs; blocks=m.blocks.len; cycle=p.regs+p.slots
  if !cpu.start(regs,p.slots,m.blocks[0].params): return false
  labels.reset_zeros(blocks+4)
  true
@@ -71,6 +78,9 @@ Function<T>.block(bi uint) { at=cpu.pos(); labels[bi]=at }
 Function<T>.result(src uint) uses alloc:
  x=read(src,cpu.tmp(0)); cpu.output(x)
  off=cpu.jump(); exit(off,DONE)
+Function<T>.compare(op uint,s Step) uint uses alloc:
+ x=read(s.x,cpu.tmp(0)); y=read(s.y,cpu.tmp(1))
+ cpu.unless(op,x,y)
 Function<T>.condition(src uint) uint uses alloc:
  x=read(src,cpu.tmp(0)); cpu.if_zero(x)
 Function<T>.otherwise(off uint) bool:

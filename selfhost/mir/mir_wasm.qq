@@ -65,9 +65,15 @@ Emit.body() uses alloc:
 Emit.block(bi uint) uses alloc:
  current=bi
  if bi!=0 || cyclic: w.op(&b,w.END)
-Emit.condition(src uint) uint uses alloc:
- w.lget(&b,FIRST+src); w.op(&b,w.I32_WRAP); w.op(&b,w.IF); w.op(&b,w.VOID)
- nested=1; 0
+Emit.operation(op uint,s Step) uses alloc:
+ ops=[w.I64_EQ,w.I64_NE,w.I64_LT_U,w.I64_LE_U,w.I64_GT_U,w.I64_GE_U,
+      w.I64_OR,w.I64_XOR,w.I64_AND,w.I64_SHL,w.I64_SHR_U,w.I64_ADD,w.I64_SUB,
+      w.I64_MUL,w.I64_DIV_U,w.I64_REM_U]
+ w.lget(&b,FIRST+s.x); w.lget(&b,FIRST+s.y); w.op(&b,ops[op-ast.BO_EQ])
+Emit.begin_if() uint uses alloc:
+ w.op(&b,w.IF); w.op(&b,w.VOID); nested=1; 0
+Emit.compare(op uint,s Step) uint uses alloc { operation(op,s); begin_if() }
+Emit.condition(src uint) uint uses alloc { w.lget(&b,FIRST+src); w.op(&b,w.I32_WRAP); begin_if() }
 Emit.otherwise(mark uint) bool uses alloc { w.op(&b,w.END); nested=0; true }
 Emit.jump(target,next uint) uses alloc:
  if target==next: return
@@ -90,10 +96,7 @@ Emit.step(v Inst,s Step) bool uses alloc:
  elif binary(v.op):
   if can_trap(v.op) && v.proof==CHECKED:
    w.lget(&b,FIRST+s.y); w.op(&b,w.I64_EQZ); fail_if(DIV_ZERO)
-  ops=[w.I64_EQ,w.I64_NE,w.I64_LT_U,w.I64_LE_U,w.I64_GT_U,w.I64_GE_U,
-       w.I64_OR,w.I64_XOR,w.I64_AND,w.I64_SHL,w.I64_SHR_U,w.I64_ADD,w.I64_SUB,
-       w.I64_MUL,w.I64_DIV_U,w.I64_REM_U]
-  w.lget(&b,FIRST+s.x); w.lget(&b,FIRST+s.y); w.op(&b,ops[v.op-ast.BO_EQ])
+  operation(v.op,s)
   if ast.is_cmp(v.op): w.op(&b,w.I64_ZEXT32)
  else: return false
  w.lset(&b,FIRST+s.dst)

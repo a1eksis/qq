@@ -22,6 +22,12 @@ Emit.patch(off,target uint) bool:
  a.words[off]=enc_j(ZERO,d*4) as word
  true
 
+Emit.unless(op,x,y uint) uint uses alloc:
+ if op==ast.BO_EQ: return a.b_fwd(BR_NE,x,y)
+ if op==ast.BO_NE: return a.b_fwd(BR_EQ,x,y)
+ if op in ast.BO_LE,ast.BO_GT { t=x; x=y; y=t }
+ a.b_fwd(if op in ast.BO_LT,ast.BO_GT: BR_GEU else: BR_LTU,x,y)
+
 Emit.binary_op(op,dst,x,y uint) uint uses alloc:
  match op:
   ast.BO_EQ { a.xor_(dst,x,y); a.seqz(dst,dst) }
@@ -49,10 +55,10 @@ Emit.outside(y uint) uint uses alloc { length(T2); a.b_fwd(BR_GEU,y,T2) }
 Emit.index_byte(dst,y uint) uses alloc { a.ld(T0,T0,0); a.add(T0,T0,y); a.lbu(dst,T0,0) }
 
 Emit.start(regs,slots,count uint) bool uses alloc:
- // Include the parallel-copy temporary and the aligned positive restore.
- if regs>8 || slots>253 || count>256: return false
- frame=((slots+2)&~1)*8
- a.addi(SP,SP,-(frame as int))
+ // The positive restore must fit in a signed 12-bit immediate.
+ if regs>8 || slots>254 || count>256: return false
+ frame=((slots+1)&~1)*8
+ if frame!=0: a.addi(SP,SP,-(frame as int))
  true
 Emit.argument(i,ty uint) uint uses alloc:
  a.ld(T0,A1,(i*8) as int)
@@ -62,7 +68,9 @@ Emit.argument(i,ty uint) uint uses alloc:
 Emit.begin_body() {}
 Emit.output(x uint) uses alloc: a.sd(x,A0,0)
 Emit.status(code uint) uses alloc: a.li(A0,code)
-Emit.finish(regs uint) bool uses alloc { a.addi(SP,SP,frame as int); a.ret(); !a.overflow }
+Emit.finish(regs uint) bool uses alloc:
+ if frame!=0: a.addi(SP,SP,frame as int)
+ a.ret(); !a.overflow
 Emit.assembly(out *str.Buf) uses alloc: mir_native.words(out,a.words[..])
 
 _new() Emit uses alloc: Emit{a=asm_new(true,128)}

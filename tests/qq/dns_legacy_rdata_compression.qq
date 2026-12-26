@@ -1,0 +1,33 @@
+import std/bytes
+import std/dns
+
+_legacy_rdata_ok(kind uint,complete bool) bool uses alloc:
+ w=bytes.writer()
+ w.u16_be(5); w.u16_be(0x8180); w.u16_be(1); w.u16_be(if complete: 2 else: 1); w.u32_be(0)
+ w.str("\x01x\x00"); w.u16_be(dns.TYPE_A); w.u16_be(dns.CLASS_IN)
+ w.u16_be(0xc00c); w.u16_be(kind); w.u16_be(dns.CLASS_IN); w.u32_be(60)
+ w.u16_be(if complete: 7 else: 5)
+ target=w.len()
+ if complete: w.str("\x04mail\xc0\x0c") else: w.str("\x04mail")
+ if complete:
+  w.u16_be(0xc000|target); w.u16_be(dns.TYPE_A); w.u16_be(dns.CLASS_IN)
+  w.u32_be(60); w.u16_be(4); w.u32_be(0x01020304)
+ rejected=false
+ if complete:
+  _=dns.decode(w.as_str()) !bad_dns: return false
+  true
+ else:
+  _=dns.decode(w.as_str()) !bad_dns: rejected=true
+  rejected
+
+test "RFC 1035 MD RDATA remains a compression target": assert(_legacy_rdata_ok(3,true))
+test "RFC 1035 MF RDATA remains a compression target": assert(_legacy_rdata_ok(4,true))
+test "RFC 1035 MB RDATA remains a compression target": assert(_legacy_rdata_ok(7,true))
+test "RFC 1035 MG RDATA remains a compression target": assert(_legacy_rdata_ok(8,true))
+test "RFC 1035 MR RDATA remains a compression target": assert(_legacy_rdata_ok(9,true))
+
+test "RFC 1035 MD RDATA rejects a truncated name": assert(_legacy_rdata_ok(3,false))
+test "RFC 1035 MF RDATA rejects a truncated name": assert(_legacy_rdata_ok(4,false))
+test "RFC 1035 MB RDATA rejects a truncated name": assert(_legacy_rdata_ok(7,false))
+test "RFC 1035 MG RDATA rejects a truncated name": assert(_legacy_rdata_ok(8,false))
+test "RFC 1035 MR RDATA rejects a truncated name": assert(_legacy_rdata_ok(9,false))

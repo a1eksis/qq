@@ -1,0 +1,51 @@
+/// RFC 1035 MINFO names can compress into each other and remain targets.
+import std/bytes
+import std/dns
+import std/str
+
+_minfo_rejected(rdata str) bool uses alloc:
+ w = bytes.writer()
+ w.u16_be(7); w.u16_be(0x8180); w.u16_be(0); w.u16_be(1); w.u32_be(0)
+ w.u8(0); w.u16_be(14); w.u16_be(dns.CLASS_IN); w.u32_be(60)
+ w.u16_be(rdata.len); w.str(rdata)
+ _ = dns.decode(w.as_str()) !bad_dns: return true
+ false
+
+test "MINFO EMAILBX may target RMAILBX and later names may target EMAILBX":
+ w = bytes.writer()
+ w.u16_be(7); w.u16_be(0x8180); w.u16_be(1); w.u16_be(2); w.u32_be(0)
+ w.str("\x01x\x00"); w.u16_be(dns.TYPE_A); w.u16_be(dns.CLASS_IN)
+ w.u16_be(0xc00c); w.u16_be(14); w.u16_be(dns.CLASS_IN); w.u32_be(60); w.u16_be(9)
+ rmail_off = w.len()
+ w.str("\x05rmail\x00")
+ email_off = w.len()
+ w.u16_be(0xc000 | rmail_off)
+ w.u16_be(0xc00c); w.u16_be(dns.TYPE_CNAME); w.u16_be(dns.CLASS_IN); w.u32_be(60)
+ w.u16_be(2); w.u16_be(0xc000 | email_off)
+ m = dns.decode(w.as_str())?
+ assert(m.answers.len == 2)
+ target = str.buf_new()
+ email_end = dns.decode_name(w.as_str(), m.answers[0].rdata_off + 7, &target)?
+ assert(email_end == m.answers[0].rdata_off + 9 && target.as_str() == "rmail")
+ target.clear()
+ later_end = dns.decode_name(w.as_str(), m.answers[1].rdata_off, &target)?
+ assert(later_end == m.answers[1].rdata_off + 2 && target.as_str() == "rmail")
+ target.close()
+
+test "MINFO requires exactly two bounded domain names":
+ assert(_minfo_rejected("\x05rmail\x00"))
+ assert(_minfo_rejected("\x05rmail\x00\x00\x00"))
+
+test "MINFO does not expose its first name when the second has trailing bytes":
+ w=bytes.writer()
+ w.u16_be(7); w.u16_be(0x8180); w.u16_be(0); w.u16_be(1); w.u32_be(0)
+ w.u8(0); w.u16_be(14); w.u16_be(dns.CLASS_IN); w.u32_be(60); w.u16_be(10)
+ first=w.len()
+ w.str("\x05rmail\x00")
+ second=w.len()
+ w.u16_be(0xc000|first); w.u8(0)
+ out=str.buf_new()
+ rejected=false
+ _=dns.decode_name(w.as_str(),second,&out) !bad_dns: rejected=true
+ assert(rejected)
+ out.close()

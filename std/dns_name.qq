@@ -160,8 +160,8 @@ Names._clear_range(pkt const []byte,off,end uint):
 pkg Names.mark_rdata(pkt const []byte,rtype,p,rdlen,limit uint) uses alloc:
  if p>=limit||p>=0x4000||rdlen>pkt.len-p: return
  rd_end=p+rdlen
- if rd_end>limit&&rtype!=6: return
- if rtype in 2,5,12:
+ if rd_end>limit&&rtype!=6&&rtype!=14: return
+ if rtype in 2,3,4,5,7,8,9,12:
   end=_walk(pkt,p,rd_end,none,false) !bad_dns: return
   if end==rd_end: _commit_range(pkt,p,end)
  elif rtype==6:
@@ -172,6 +172,13 @@ pkg Names.mark_rdata(pkt const []byte,rtype,p,rdlen,limit uint) uses alloc:
   r=_walk(pkt,q,rd_end,none,false) !bad_dns { _clear_range(pkt,p,q); return }
   if rd_end-r!=20: _clear_range(pkt,p,q)
   elif rd_end<=limit: _commit_range(pkt,q,r)
+ elif rtype==14:
+  first=_walk(pkt,p,rd_end,none,false) !bad_dns: return
+  if rd_end>limit&&first!=limit: return
+  _commit_range(pkt,p,first)
+  second=_walk(pkt,first,rd_end,none,false) !bad_dns { _clear_range(pkt,p,first); return }
+  if second!=rd_end { _clear_range(pkt,p,first); return }
+  if rd_end<=limit: _commit_range(pkt,first,second)
  elif rtype==15&&rdlen>=3:
   end=_walk(pkt,p+2,rd_end,none,false) !bad_dns: return
   if end==rd_end: _commit_range(pkt,p+2,end)
@@ -185,7 +192,7 @@ pkg Names.mark_rdata(pkt const []byte,rtype,p,rdlen,limit uint) uses alloc:
 pkg Names.validate_rdata(pkt const []byte,rtype,p,rdlen uint)!bad_dns uses alloc:
  if p>pkt.len||rdlen>pkt.len-p: fail bad_dns
  end=p+rdlen
- if rtype in 2,5,12:
+ if rtype in 2,3,4,5,7,8,9,12:
   nxt=_walk(pkt,p,end,none,false)?
   nxt==end else bad_dns
   mark_rdata(pkt,rtype,p,rdlen,pkt.len)
@@ -203,6 +210,12 @@ pkg Names.validate_rdata(pkt const []byte,rtype,p,rdlen uint)!bad_dns uses alloc
   mname=_walk(pkt,p,end,none)?
   rname=_walk(pkt,mname,end,none)?
   end-rname==20 else bad_dns
+ elif rtype==14:
+  first=_walk(pkt,p,end,none,false)?
+  _commit_range(pkt,p,first)
+  second=_walk(pkt,first,end,none,false) !bad_dns { _clear_range(pkt,p,first); fail bad_dns }
+  if second!=end { _clear_range(pkt,p,first); fail bad_dns }
+  _commit_range(pkt,first,second)
  elif rtype==39:
   nxt=_walk(pkt,p,end,none,true,false)?
   nxt==end else bad_dns

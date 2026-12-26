@@ -27,6 +27,19 @@ f() byte uses alloc:
  _=moved.len
  view[0]
 '''
+POINTER = '''import std/str
+detach(b *str.Buf) str.Buf: b.take()
+reuse(b *str.Buf) uses alloc:
+ moved=detach(b)
+ b.push(moved.as_str())
+check(b *str.Buf) byte uses alloc:
+ moved=b.take()
+ view=moved.as_str()
+ b.push("other")
+ _=view.len
+ moved.push("x")
+ view[0]
+'''
 
 
 def check(binary, path, sdk):
@@ -56,6 +69,8 @@ def main():
         reuse, stale = (Path(tmp) / name for name in ("reuse.qq", "stale.qq"))
         reuse.write_text(REUSE)
         stale.write_text(STALE)
+        pointer = Path(tmp) / "pointer.qq"
+        pointer.write_text(POINTER)
         for compiler in (args.stage0.resolve(), args.selfhost.resolve()):
             marker, errors = check(compiler, source, sdk)
             body = [row for row in errors if Path(row["file"]).resolve() == source and start <= row["line"] < end]
@@ -66,7 +81,11 @@ def main():
             local = Counter((row["code"], row["line"], row["col"]) for row in errors
                             if Path(row["file"]).name == stale.name)
             assert local == {("E130", len(STALE.splitlines()), 2): 1}, (compiler, errors)
-            print(f"{compiler.name} checked {marker['fns_checked']} bodies and passed both caller checks")
+            _, errors = check(compiler, pointer, sdk)
+            local = Counter((row["code"], row["line"], row["col"]) for row in errors
+                            if Path(row["file"]).name == pointer.name)
+            assert local == {("E130", len(POINTER.splitlines()), 2): 1}, (compiler, errors)
+            print(f"{compiler.name} checked {marker['fns_checked']} bodies and passed all caller checks")
 
 
 if __name__ == "__main__":

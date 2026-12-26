@@ -429,3 +429,18 @@ pkg memcpy_copies_views(w *SumWalk, dst SumMask, dst_eid, src_eid, count uint) b
  ty=sm.einfo[cur].ty
  if ty<sm.tys.len && sm.tys[ty].kind==K_PTR: return is_view_ty(sm, sm.tys[ty].a)
  true
+
+// Buf.take transfers the allocation. Earlier views still observe the receiver write.
+pkg detach_buffer(w *SumWalk):
+ if w.cur.ret_a!=0 || w.cur.is_arena || w.cur.ret_all || w.cur.wide!=0: return
+ sm=w.sm; f=sm.fns[w.fid]
+ if f.name!="take" || f.par_n!=0 || f.fallible || f.err_n!=0 || f.recv>=sm.structs.len: return
+ if f.ret>=sm.tys.len || sm.tys[f.ret].kind!=K_STRUCT || sm.tys[f.ret].a!=f.recv: return
+ t=sm.structs[f.recv]
+ if t.module!=f.module || t.name!="Buf" || t.is_mono || t.f_n!=3 || safety_util.std_short_name(sm.ctx,t.module)!="str": return
+ p=sm.sfields[t.f_s]; n=sm.sfields[t.f_s+1]; cap=sm.sfields[t.f_s+2]
+ if p.name!="ptr" || !sm.is_ptr(p.ty) || sm.is_const_ptr(p.ty) || sm.tys[p.ty].a!=T_U8: return
+ if n.name!="len" || n.ty!=T_U64 || cap.name!="cap" || cap.ty!=T_U64: return
+ w.cur.ret_b=0
+ w.cur.ret_self_fmask=0
+ w.cur.ret_self_anchor=0

@@ -462,7 +462,8 @@ fn build_summaries_impl<const CACHE_LEAVES: bool>(c: &Checked, facts: &super::Fa
             let old_rows = rows(&sum);
             let mut ast = if let Some(&ty) = helper { super::cleanup::summary(c, &sum, ty) }
                 else {
-                    let (ast, calls) = super::summary_ast::scan_ast(c, &mut sum, facts, sig, body);
+                    let (mut ast, calls) = super::summary_ast::scan_ast(c, &mut sum, facts, sig, body);
+                    ast.detach_buffer(c, sig);
                     has_calls[fid.0 as usize] |= calls;
                     ast
                 };

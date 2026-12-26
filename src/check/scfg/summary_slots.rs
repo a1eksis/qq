@@ -24,6 +24,29 @@ pub(crate) struct SlotFacts {
     pub invoke_p: bool,
 }
 
+fn buf_take(c: &Checked, sig: &crate::check::FnSig) -> bool {
+    if sig.name != "take" || !sig.params.is_empty() || sig.fallible || !sig.errs.is_empty() { return false; }
+    let Ty::Struct(sid) = *c.types.get(sig.ret) else { return false };
+    let ty = &c.types.structs[sid.0 as usize];
+    if sig.recv != Some(sid) || sig.module != ty.module || ty.generic_origin.is_some() || !c.is_str_buf_ty(sig.ret) { return false; }
+    let [ptr, len, cap] = ty.fields.as_slice() else { return false };
+    matches!(c.types.get(ptr.ty), Ty::Ptr { inner, is_const: false } if *inner == c.types.u8_)
+        && len.ty == c.types.u64_ && cap.ty == c.types.u64_ && cap.name == "cap"
+}
+
+impl FnSummary {
+    // Buf.take transfers the allocation. Earlier views still observe the receiver write.
+    pub(super) fn detach_buffer(&mut self, c: &Checked, sig: &crate::check::FnSig) {
+        if self.ret_b != 1 || self.ret_a != 0 || self.is_arena || self.ret_all || self.wide != 0 || self.mut_p & 1 == 0 {
+            return;
+        }
+        if !buf_take(c, sig) { return; }
+        self.ret_b = 0;
+        self.ret_self_fmask = 0;
+        self.ret_self_anchor = 0;
+    }
+}
+
 impl SlotFacts {
     pub(in crate::check::scfg) fn write_flags(self) -> u16 {
         let mut flags = 0;

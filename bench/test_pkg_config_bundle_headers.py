@@ -94,10 +94,42 @@ def check_offline(qq, seed, root, env, trace):
     print("PASS paired offline linking and locked vendored headers")
 
 
+def check_link_preflight(qq, seed, app, manifest, env, trace):
+    tools = app.parent / "link-tools"
+    tools.mkdir()
+    real_clang = shutil.which("clang", path=env["PATH"])
+    assert real_clang
+    compiled = tools / "clang-ran"
+    clang = tools / "clang"
+    clang.write_text(
+        '#!/bin/sh\nprintf "%s\\n" "$@" >> "$QQ_TEST_CLANG_LOG"\n'
+        'exec "$QQ_TEST_REAL_CLANG" "$@"\n'
+    )
+    clang.chmod(0o755)
+    settings = dict(env, QQ_TEST_REAL_CLANG=real_clang, QQ_TEST_CLANG_LOG=str(compiled),
+                    PATH=f"{tools}{os.pathsep}{env['PATH']}")
+    original = manifest.read_text()
+    args = ["run", "-t", "native", "src/main.qq"]
+    for tool in (qq, seed):
+        run(tool, args, app, settings)
+        assert any(line.endswith("/bridge.c") for line in compiled.read_text().splitlines())
+        compiled.unlink()
+        trace.unlink()
+        manifest.write_text(original + 'pkg_config = ["qq-fixture-missing-sdk"]\n')
+        try:
+            run(tool, args, app, settings, error="link_pkg_config_failed:qq-fixture-missing-sdk")
+            assert not compiled.exists(), (tool, compiled.read_text())
+            assert trace.read_text().splitlines()[-1] == "--libs qq-fixture-missing-sdk"
+        finally:
+            manifest.write_text(original)
+            trace.unlink(missing_ok=True)
+    print("PASS missing SDK reported before either compiler runs Clang")
+
+
 def check(qq, qqc, pkg_config, cc, ar, root):
     sdk, lib = make_sdk(root, cc, ar)
     first = make_bridge(root, "first", 19, link_sdk=True)
-    make_bridge(root, "second", 4, link_sdk=False)
+    second = make_bridge(root, "second", 4, link_sdk=False)
     app = root / "app"
     (app / "src").mkdir(parents=True)
     (app / "src/main.qq").write_text(
@@ -165,6 +197,7 @@ def check(qq, qqc, pkg_config, cc, ar, root):
             assert trace.read_text().splitlines() == [f"--cflags-only-I {MODULE}"]
             trace.unlink()
         print(f"PASS {tool.name} custom SDK, per-package headers, static archive and audit")
+    check_link_preflight(qq, seed, app, second / "qq.toml", env, trace)
     check_offline(qq, seed, root, env, trace)
 
 

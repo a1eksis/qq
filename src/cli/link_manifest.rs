@@ -22,7 +22,6 @@ struct Spec {
     pkg_config_headers: Vec<String>,
     c_sources: Vec<String>,
     include_dirs: Vec<String>,
-    objects: Vec<String>,
     bundle_root: Option<String>,
 }
 
@@ -153,15 +152,14 @@ impl Flags {
     fn append(
         &mut self,
         dir: &Path,
-        spec: Spec,
+        spec: &mut Spec,
         queries: &mut BTreeMap<String, String>,
     ) -> Result<(), String> {
-        for path in spec.search {
-            self.search(dir, &path)?;
+        for path in &spec.search {
+            self.search(dir, path)?;
         }
-        self.objects.extend(spec.objects);
         self.libs.extend(spec.libs.iter().map(|s| format!("-l{s}")));
-        for package in spec.pkg_config {
+        for package in spec.pkg_config.drain(..) {
             // Share the query but rebase its flags at each declaring package.
             let output = pkg_config::cached(queries, package, Mode::Libs)?;
             self.scan(dir, output)?;
@@ -239,22 +237,26 @@ pub(super) fn collect(mf: &Manifest, packages: &[String], opt: &str, debug: bool
             specs.push((dir, spec));
         }
     }
-    // Run pkg-config only after validating every declaration and grant.
+    // Validate every declaration and grant before querying pkg-config.
+    let mut flags = Flags::default();
     let mut header_queries = BTreeMap::new();
-    for (_, spec) in &mut specs {
+    let mut queries = BTreeMap::new();
+    for (dir, spec) in &mut specs {
         if let Some(root) = spec.bundle_root.as_deref() {
-            let root = Path::new(root);
             for name in spec.pkg_config_headers.drain(..) {
                 let output = pkg_config::cached(&mut header_queries, name, Mode::Headers)?;
-                append_headers(root, &mut spec.include_dirs, output)?;
+                append_headers(Path::new(root), &mut spec.include_dirs, output)?;
             }
-            spec.objects = stage.compile_sources(root, &spec.c_sources, &spec.include_dirs, opt, debug)?;
         }
+        flags.append(dir, spec, &mut queries)?;
     }
-    let mut flags = Flags::default();
-    let mut queries = BTreeMap::new();
-    for (dir, spec) in specs {
-        flags.append(&dir, spec, &mut queries)?;
+    // Resolve every SDK before handing bundled sources to the C compiler.
+    for (_, spec) in specs {
+        if let Some(root) = spec.bundle_root.as_deref() {
+            flags.objects.extend(stage.compile_sources(
+                Path::new(root), &spec.c_sources, &spec.include_dirs, opt, debug,
+            )?);
+        }
     }
     let (objects, args) = flags.finish();
     Ok(Collected { args, objects, stage })
@@ -370,11 +372,11 @@ helper = ["extern"]
     fn preserves_archive_order_and_resolves_quoted_search_paths() {
         let root = Path::new("project");
         let dep = root.join("dep");
-        let spec = parse("[link]\nsearch = ['lib dir']\nlibs = ['first']")
+        let mut spec = parse("[link]\nsearch = ['lib dir']\nlibs = ['first']")
             .unwrap()
             .unwrap();
         let mut flags = Flags::default();
-        flags.append(root, spec, &mut BTreeMap::new()).unwrap();
+        flags.append(root, &mut spec, &mut BTreeMap::new()).unwrap();
         flags.scan(root, "-L'lib dir' -lsecond").unwrap();
         flags.scan(&dep, r#"-Llib\ dir "-lfirst""#).unwrap();
         let path = |dir: &Path| format!("-L{}", dir.join("lib dir").display());

@@ -116,6 +116,7 @@ test "each worker increments once":
 ## Verify a change
 
 - Run `qq check --warn-leaks --dead FILE`, `qq test -t interp --strict-borrows FILE` and `qq d FILE`.
+- In a test for one expected tag, write `_=parse("bad") catch { invalid: return }?` and then `assert(false)`. The trailing `?` fails the test on other tags.
 - Use `qq fmt --check FILE` to validate formatting and `qq fmt -w FILE` to rewrite it. Add `--no-cache` for a fresh compile. Inspect `qq safety --json FILE` for unresolved obligations.
 - For packages, run `qq add SOURCE --dry-run --json`, grant only needed effects under `[allow-unsafe]` and verify with `qq pkg-verify --json`.
 

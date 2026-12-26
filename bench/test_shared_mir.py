@@ -165,6 +165,21 @@ member_order(s str,i,d,k uint) uint:
  1
 
 wide_member(n uint) bool: n in 255,65535,4294967295,0xffff_ffff_ffff_ffff
+
+exit_leaf(s str,i,d uint) uint:
+ if i==0: return 81/d
+ d!=0 else return s[i] as uint
+ v=s[i] as uint
+ v+40/d
+
+exit_nested(s str,i,d uint,skip bool) uint:
+ if skip: return 9
+ y=exit_leaf(d=d,s=s,i=i)
+ if i==1: return y+7
+ y+71
+
+exit_caller(s str,i,d uint,skip bool) uint:
+ (s[0] as uint)+exit_nested(s,i,if i==2: 60/d else: d,skip)
 """
 
 
@@ -187,6 +202,28 @@ def tests(compiler, target):
             or report["failed"] or any(c["ok"] is not True or c.get("skipped") for c in cases)):
         raise ValueError(out)
     print(f"{target} passed {seen.total()} MIR tests", flush=True)
+
+
+def call_exit(fid, args):
+    s, i, d = args[:3]
+    lead = 0
+    if fid == 38:
+        if s:
+            return 1, None
+        lead = DATA[0]
+        if i == 2:
+            if not d:
+                return 2, None
+            d = 60 // d
+    if fid != 36:
+        if args[3]:
+            return 0, lead + 9
+        lead += 7 if i == 1 else 71
+    if i == 0:
+        return (0, lead + 81 // d) if d else (2, None)
+    if s or i >= len(DATA):
+        return 1, None
+    return 0, lead + DATA[i] + (40 // d if d else 0)
 
 
 def vectors():
@@ -321,6 +358,14 @@ def vectors():
     members = (255, 65535, (1 << 32) - 1, MASK)
     for n in sorted({(x + d) & MASK for x in members for d in (-1, 0, 1)}):
         yield 35, (n,), int(n in members)
+    for args in ((0, 0, 0), (1, 0, 0), (1, 0, 3), (0, 0, 1), (0, 1, 0),
+                 (0, 1, 6), (0, 2, 0), (0, 2, 99), (1, 2, 0), (0, 4, 7),
+                 (0, len(DATA), 2), (0, MASK, 0)):
+        yield 36, args, call_exit(36, args)[1]
+        for fid in (37, 38):
+            for skip in (0, 1):
+                inputs = (*args, skip)
+                yield fid, inputs, call_exit(fid, inputs)[1]
 
 
 def expected():
@@ -336,6 +381,8 @@ def expected():
             status = 2 if args[1] else 1
         elif result is None and fid == 34:
             status = 2 if not args[0] and args[1] < len(DATA) and not args[2] else 1
+        elif result is None and fid in (36, 37, 38):
+            status = call_exit(fid, args)[0]
         elif result is None and fid == 23:
             status = 1 if args[1] >= len(DATA) else 2
         elif result is None and fid in (25, 26):
@@ -395,8 +442,8 @@ def main():
             "unsupported(x int) int: x\n",
             "signed_chain(x uint) bool: -7<(x as int)<7\n",
             "identity<T>(x T) T: x\n",
-            "early_helper(x uint) uint:\n x!=0 else return 8\n y=x+1\n y\n"
-            "early_call(x uint) uint: 100+early_helper(x)\n",
+            "update(x uint) uint:\n y=x\n if x>1: y=9\n y\n"
+            "unsupported_branch(x uint) uint: x+update(x)\n",
             "const OMITTED=3\n",
             "exit_arm(n uint) uint:\n v=match n:\n  0: return 9\n  _: 1\n v+7\n",
         )
@@ -409,8 +456,8 @@ def main():
         for regs in (0, 1, 2, 8):
             output = run(driver, src, regs)
             checks = output.count("return 1;"), output.count("return 2;")
-            if checks != (14, 13):
-                raise ValueError(f"expected 14 bounds checks and 13 division checks, got {checks}")
+            if checks != (21, 17):
+                raise ValueError(f"expected 21 bounds checks and 17 division checks, got {checks}")
             c.write_text(output + body)
             run("clang", "-O2", "-std=c11", "-fsanitize=undefined", "-fno-sanitize-recover=all",
                 c, "-o", exe)

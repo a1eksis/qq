@@ -2,11 +2,15 @@
 /// before a completed body is passed to verification.
 import mir_ir.*; import mir_owner; import std/vec
 
+pkg struct Cycle: saved const []uint, stop, skip uint
+pkg struct InlineReturn: target uint, active bool
+
 pkg struct Walk:
  m *Mir
  locals Vec<uint>
  owner mir_owner.Shape
  base, depth, expanded uint
+ returns InlineReturn
 Walk.close() uses alloc: locals.close()
 
 pkg Walk.here() uint: m.blocks.len-1
@@ -55,3 +59,30 @@ pkg Walk.fork(cond uint,first,second const []uint,taken,missed *uint) uses alloc
 
 pkg Walk.branch(cond uint,saved const []uint,taken,missed *uint) uses alloc:
  self.fork(cond,saved,saved,taken,missed)
+
+
+// The callee's locals die on return. Its caller bindings and the result
+// are the only incoming parameters to the synthetic return block.
+pkg Walk.return_value(value uint) bool uses alloc:
+ if value==ABSENT: return false
+ if returns.active:
+  use caller=vec.from(locals[..base])
+  returns.target=self.jump(caller[..],returns.target,value)*2
+ else:
+  if owner.ty!=0: mir_owner.finish(m,&locals,[])
+  b=self.here(); m.blocks[b].term=Exit{kind=RET =value}
+ true
+
+pkg Walk.call_result(start,value uint) uint uses alloc:
+ if value==ABSENT || returns.target==ABSENT: return value
+ use caller=vec.from(locals[..start])
+ at=self.jump(caller[..],returns.target,value)*2
+ join=self.enter(caller[..])
+ self.resolve(at,join)
+ m.param(m.code[value].ty)
+
+pkg Walk.leave_loop(c *Cycle,stop bool) uses alloc:
+ if owner.ty!=0: mir_owner.finish(m,&locals,c.saved)
+ at=self.jump(c.saved,if stop: c.stop else: c.skip)
+ if stop: c.stop=at*2
+ else: c.skip=at*2

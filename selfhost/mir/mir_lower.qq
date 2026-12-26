@@ -98,12 +98,19 @@ _match(sm const *Sema,w *Walk,scrut,s,n uint) uint uses alloc:
 _supported(f FnInfo) bool:
  (_type(f.ret) in NUM,BIT) && !f.fallible && f.recv==NO && f.cap_n==0 && f.req_n==0 && f.ens_n==0 && f.par_n<=f.nlocals
 
-// A local prefix cannot exit the callee. Its tail contributes a value
-// to the caller, including when the source spells an explicit return.
+// A prefix can update its locals or return directly to the caller.
 _inline_prefix(sm const *Sema,w *Walk,s,end uint) bool uses alloc:
+ c=Cycle{}
  for i in s..end:
   id=sm.ctx.ids[i]; st=sm.ctx.stmts[id]
-  if !(st.kind in SK_DECL,SK_ASSIGN,SK_INCDEC) || !_assign(sm,w,id,st,sm.sinfo[id]): return false
+  if st.kind==SK_GUARD && st.b==GK_RETURN:
+   if !_guard(sm,w,&c,st.a,st.b,st.c): return false
+  elif st.kind==SK_IF:
+   guard=sm.ctx.ifs[st.a]
+   if guard.has_bind || guard.el_n!=0 || guard.eb_n!=0 || guard.th_n!=1: return false
+   ret=sm.ctx.stmts[sm.ctx.ids[guard.th_s]]
+   if ret.kind!=SK_RETURN || !_guard(sm,w,&c,guard.cond,GK_RETURN,ret.a,true): return false
+  elif !(st.kind in SK_DECL,SK_ASSIGN,SK_INCDEC) || !_assign(sm,w,id,st,sm.sinfo[id]): return false
  true
 
 // Bind arguments in source order to the declared slots. Earlier values
@@ -130,11 +137,13 @@ _call(sm const *Sema,w *Walk,ex Expr,info ExprInfo) uint uses alloc:
   if value==ABSENT || w.m.code[value].ty!=_type(param.ty): return ABSENT
   w.locals[start+p]=value
  for _ in f.par_n..f.nlocals: w.locals.push(ABSENT)
- saved=w.base; w.base=start
+ saved=w.base; returns=w.returns
+ w.base=start; w.returns=InlineReturn{target=ABSENT active=true}
  value=if _inline_prefix(sm,w,f.body_s,end): _value(sm,w,body) else: ABSENT
- w.base=saved; w.depth--
+ result=w.call_result(start,value)
+ w.base=saved; w.returns=returns; w.depth--
  w.locals.truncate(start)
- value
+ result
 
 _conditional(sm const *Sema,w *Walk,d IfData) uint uses alloc:
  if d.has_bind || d.el_n!=0 || d.th_n!=1 || d.eb_n!=1: return ABSENT
@@ -239,35 +248,21 @@ _condition(sm const *Sema,w *Walk,saved const []uint,id uint,taken,missed *uint)
  w.branch(v,saved,taken,missed)
  true
 
-struct Cycle: saved const []uint, stop, skip uint
-
-_exit(w *Walk,c *Cycle,stop bool) uses alloc:
- if w.owner.ty!=0: mir_owner.finish(w.m,&w.locals,c.saved)
- at=w.jump(c.saved,if stop: c.stop else: c.skip)
- if stop: c.stop=at*2
- else: c.skip=at*2
-
-_ret_value(w *Walk,v uint) bool uses alloc:
- if v==ABSENT: return false
- if w.owner.ty!=0: mir_owner.finish(w.m,&w.locals,[])
- b=w.here(); w.m.blocks[b].term=Exit{kind=RET value=v}
- true
-
 _ret(sm const *Sema,w *Walk,id uint) bool uses alloc:
  v=_expr(sm,w,id)
- _ret_value(w,v)
+ w.return_value(v)
 
-// Evaluate the exit action only on the false edge. A successful guard
-// preserves local bindings, including those declared inside the loop.
-_guard(sm const *Sema,w *Walk,c *Cycle,id,kind,rhs uint) bool uses alloc:
+// Evaluate the exit action only on its selected edge.
+_guard(sm const *Sema,w *Walk,c *Cycle,id,kind,rhs uint,on_true bool=false) bool uses alloc:
  use saved=vec.from(w.locals[..])
  taken=ABSENT; missed=ABSENT
  if !_condition(sm,w,saved[..],id,&taken,&missed): return false
+ if on_true { old=taken; taken=missed; missed=old }
  w.resolve(missed,w.m.blocks.len)
  _=w.enter(saved[..])
  if kind==GK_RETURN:
   if !_ret(sm,w,rhs): return false
- elif kind in GK_BREAK,GK_CONT: _exit(w,c,kind==GK_BREAK)
+ elif kind in GK_BREAK,GK_CONT: w.leave_loop(c,kind==GK_BREAK)
  else: return false
  w.resolve(taken,w.m.blocks.len)
  _=w.enter(saved[..])
@@ -456,10 +451,10 @@ _stmts(sm const *Sema,w *Walk,c *Cycle,s,n uint,tail bool) bool uses alloc:
   last=tail && i+1==n
   if st.kind==SK_RETURN || (last && (st.kind in SK_EXPR,SK_MATCH)):
    v=_value(sm,w,st)
-   if !_ret_value(w,v): return false
+   if !w.return_value(v): return false
   elif st.kind==SK_EXPR && w.owner.ty!=0:
    if !mir_owner.explicit(sm,w.owner,w.m,&w.locals,st.a): return false
-  elif st.kind in SK_BREAK,SK_CONT: _exit(w,c,st.kind==SK_BREAK)
+  elif st.kind in SK_BREAK,SK_CONT: w.leave_loop(c,st.kind==SK_BREAK)
   elif st.kind==SK_GUARD:
    if !_guard(sm,w,c,st.a,st.b,st.c): return false
   elif st.kind in SK_DECL,SK_ASSIGN,SK_INCDEC,SK_USE:

@@ -468,7 +468,7 @@ def render_markdown(report):
     lines.append("The `05_crc32` task uses bundled `std/bytes.crc32`. Rust and C update a 256-entry table one byte at a time, while Go and Python use their standard-library CRC-32 helpers.")
     if m.get("platform") == "Linux x86_64":
         lines.append("")
-        lines.append("On Linux x86-64, the default qq C11 runtime includes a CPUID-gated PCLMULQDQ/SSE4.1 path for inputs of 64 bytes or more and a slicing-by-8 fallback.")
+        lines.append("On Linux x86-64, the default qq C11 runtime uses a CPUID-gated PCLMULQDQ/SSSE3/SSE4.1 CRC-32 path for inputs of 18 bytes or more, with slicing-by-8 as the fallback.")
     if qq_code_o is not None and qq_o is not None:
         lines.append("")
         lines.append(f"qq source totaled `{qq_code_o:,}` `o200k_base` tokens for code alone and `{qq_o:,}` including tests.")

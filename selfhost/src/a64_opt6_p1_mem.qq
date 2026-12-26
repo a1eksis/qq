@@ -16,6 +16,11 @@ pkg struct P1Aux:
  xl_w uint[4]
  xl_r byte[4]
 
+pkg struct P1BoundEdge:
+ at, n uint
+ b uint[8]
+ a, f byte[8]
+
 pkg struct P1Scratch:
  ivals, cidx, fp_off, fo_idx, fp_idx uint[31]
  ds_o, ds_i uint[8]
@@ -75,6 +80,39 @@ pkg p1_kill_bc(bca *byte, bcb *uint, bcf *byte, n, r uint) uint:
     if wn != q { bca[wn] = bca[q]; bcb[wn] = bcb[q]; bcf[wn] = bcf[q] }
     wn++
  wn
+
+// Materialize equivalent comparisons while the matching register copy is live.
+// Each fact then survives or dies according to its own operand registers.
+pkg p1_expand_bc(ax *P1Aux, sc *P1Scratch, cmask uint):
+ if ax.bc_n == 0 || ax.bc_n == 8: return
+ trust:
+  n = ax.bc_n; cm = cmask
+  while cm != 0 && ax.bc_n < 8:
+   to = ctz(cm); cm &= cm - 1; from_reg = sc.csrc[to] as uint
+   if to == from_reg: continue
+   for q..n:
+    a = ax.bc_a[q] as uint; b = ax.bc_b[q]; f = ax.bc_f[q]
+    if a == from_reg && ax.bc_n < 8:
+     k = ax.bc_n; ax.bc_a[k] = to as byte; ax.bc_b[k] = b; ax.bc_f[k] = f; ax.bc_n++
+    elif (f & 1) == 0 && (b & 31) == from_reg && ax.bc_n < 8:
+     k = ax.bc_n; ax.bc_a[k] = a as byte; ax.bc_b[k] = (b & ~31) | to; ax.bc_f[k] = f; ax.bc_n++
+
+// Keep only facts known on both paths into a conditional branch target.
+pkg p1_merge_bc(ax *P1Aux, edge *P1BoundEdge) uint:
+ n = 0
+ trust:
+  for q..ax.bc_n:
+   for k..edge.n:
+    if ax.bc_a[q] == edge.a[k] && ax.bc_b[q] == edge.b[k] && ax.bc_f[q] == edge.f[k]:
+     if n != q { ax.bc_a[n] = ax.bc_a[q]; ax.bc_b[n] = ax.bc_b[q]; ax.bc_f[n] = ax.bc_f[q] }
+     n++
+     break
+ n
+
+pkg p1_save_bc(ax *P1Aux, edge *P1BoundEdge, at uint):
+ edge.at = at; edge.n = ax.bc_n
+ trust:
+  for q..edge.n { edge.a[q] = ax.bc_a[q]; edge.b[q] = ax.bc_b[q]; edge.f[q] = ax.bc_f[q] }
 
 pkg p1_keep_bc_cs(bca *byte, bcb *uint, bcf *byte, n uint) uint:
  if n == 0: return 0

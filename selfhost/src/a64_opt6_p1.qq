@@ -89,8 +89,23 @@ _p1_handle_imm(
    if v <= 0xffffffff: st.z32 |= rbit else: st.z32 &= ~rbit
  j
 
+// There must be a single explicit predecessor in addition to fallthrough.
+_p1_bc_join_target(wp *word, tp *uint, tot, nw, i, w uint, marked *bool) uint:
+ d = (w >> 5) & (if (w & 0x7e000000) == 0x36000000: 0x3fff else: 0x7ffff)
+ if d <= 1 || d > 24 || d >= tot - i: return tot
+ j = i + d
+ trust:
+  k = j >> 6; bit = 1 << (j & 63)
+  if wp[j] == 0 || (tp[2 * nw + k] & bit) == 0: return tot
+  // An interior entry could bypass the saved check and reach the join by fallthrough.
+  for q in (i + 1)..j:
+   if (tp[2 * nw + (q >> 6)] & (1 << (q & 63))) != 0: return tot
+  if !*marked { peep_mark_multi(wp, tp, tot, nw); *marked = true }
+  if (tp[4 * nw + k] & bit) != 0: return tot
+ j
+
 /// Pass 1: FP-off prop, imm CSE, 31-reg copy-prop, STLF, FP-fwd, bounds-check elim, ALU & load CSE.
-pkg peep_p1(wp *word, tp *uint, sb *byte, fx_p *Fixup, tr_p *uint, sw_sf, body_rx, tot_fxn, tr_sn uint, mn_p *uint) uint:
+pkg peep_p1(wp *word, tp *uint, sb *byte, fx_p *Fixup, tr_p *uint, sw_sf, body_rx, tot_fxn, tr_sn uint, mn_p *uint, has_jtab bool) uint:
  sw = sw_sf & 0xffffffff; fi_cur = sw_sf >> 32
  i = body_rx & 0xffffffff; ret_x1 = (body_rx >> 63) != 0
  tot = tot_fxn & 0xffffffff
@@ -100,7 +115,7 @@ pkg peep_p1(wp *word, tp *uint, sb *byte, fx_p *Fixup, tr_p *uint, sw_sf, body_r
  sc = trust { (sb as uint + 256) as *P1Scratch }
  ax = trust { (sb as uint + 1792) as *P1Aux }
  p1_clr_aux(ax)
- body0 = i
+ body0 = i; edge = P1BoundEdge{at=tot}; marked_bc = false
  trust:
   while i < tot:
    w = wp[i] as uint
@@ -120,11 +135,18 @@ pkg peep_p1(wp *word, tp *uint, sb *byte, fx_p *Fixup, tr_p *uint, sw_sf, body_r
       st.fomask = 0; st.fpmask = 0; st.vzm = 0; st.ds_n = 0; ax.amask = 0; ax.nl_n = 0; ax.xl_n = 0
       if ax.bc_n != 0: ax.bc_n = p1_keep_bc_cs(ax.bc_a.ptr, ax.bc_b.ptr, ax.bc_f.ptr, ax.bc_n)
       fi_cur++; i++; continue
-    p1_clr_all(&st, ax)
+    keep_bc = if i == edge.at { p1_expand_bc(ax, sc, st.cmask); p1_merge_bc(ax, &edge) } else: 0
+    p1_clr_all(&st, ax); ax.bc_n = keep_bc
+   if i >= edge.at: edge.at = tot
    if w == 0xd503201f { i++; continue }
    if (w & 0x1c000000) == 0x14000000:
-    if (w & 0xff000010) == 0x54000000 || (w & 0x7e000000) == 0x36000000 { st.ds_n = 0; i++; continue }
-    if (w & 0x7e000000) == 0x34000000:
+    bcc = (w & 0xff000010) == 0x54000000 || (w & 0x7e000000) == 0x36000000
+    cb = (w & 0x7e000000) == 0x34000000
+    if (bcc || cb) && !has_jtab && ax.bc_n != 0 && edge.at == tot && tr_n > ti_cur && (tr_p[tr_n - 1] >> 16) > sw + i:
+     target = _p1_bc_join_target(wp, tp, tot, nw, i, w, &marked_bc)
+     if target < tot { p1_expand_bc(ax, sc, st.cmask); p1_save_bc(ax, &edge, target) }
+    if bcc { st.ds_n = 0; i++; continue }
+    if cb:
      rt = w & 31; st.ds_n = 0
      if st.cmask != 0 && rt < 31 && (st.cmask & (1 << rt)) != 0:
       orig = sc.csrc[rt] as uint; wp[i] = ((w & 0xffffffe0) | orig) as word

@@ -1,5 +1,5 @@
 /// Exact SDK documentation for one or more symbols.
-import ast.*; import cli_aux.*; import doc.*; import pool.*; import sigs.*
+import ast.*; import cli_aux.*; import doc.*; import doc_record; import pool.*; import sigs.*
 
 struct Selector: arg, recv, symbol str, root uint
 
@@ -154,6 +154,33 @@ _push_methods(sm *tys.Sema,mi uint,recv str,out *Buf) uses alloc mem:
   if !opened { out.push("Methods:\n"); opened=true }
   out.push("  "); out.push(msig.as_str()); out.push_byte('\n')
 
+_record_notes(sm *tys.Sema,mi uint,dl Decl,out *Buf) uses io alloc mem:
+ initializers=false; all_literals=false; omitted=false
+ if sid=sm.struct_map.get(key_mi(&sm.ctx.sp,mi,dl.name)):
+  si=sm.structs[sid]
+  initializers=si.f_n>0 && safety_chk.is_foreign_std_invariant(sm,NO,sid)
+  all_literals=safety_chk.is_foreign_std_no_empty(sm,NO,sid)
+  if !all_literals:
+   for i..si.f_n:
+    if safety_chk.has_no_empty_std(sm,NO,sm.sfields[si.f_s+i].ty,0) { omitted=true; break }
+ elif dl.b>0:
+  initializers=dl.d>0 && !safety_chk.is_std_pod(sm.ctx,mi,dl.name,generic=true)
+  all_literals=safety_chk.std_record_needs_init(sm.ctx,mi,dl.name)
+  omitted=!all_literals&&doc_record.omits_required_field(sm,mi,dl)
+ if all_literals || (initializers && omitted):
+  out.push("Record literals require the mem effect outside this module.\n")
+ elif initializers:
+  out.push("Record literals with field initializers require the mem effect outside this module.\n")
+ elif omitted:
+  out.push("Omitting a field that requires explicit initialization adds the mem effect outside this module.\n")
+ has_pkg=false; has_private=false
+ for i..dl.d:
+  field=sm.ctx.fields[dl.c+i]
+  if is_priv(field.name): has_private=true
+  elif field.is_pkg: has_pkg=true
+ if has_pkg: out.push("Some fields are visible only within the package.\n")
+ if has_private: out.push("Some fields are private to this module.\n")
+
 _render(sm *tys.Sema,mi,di uint) uses io alloc mem:
  dl=sm.ctx.decls[di]
  sig=Buf{}; out=Buf{}; effects=Buf{}; errs=Buf{}
@@ -170,6 +197,7 @@ _render(sm *tys.Sema,mi,di uint) uses io alloc mem:
  out.push(f"Signature: {sig.as_str()}\n")
  if effects.len>0: out.push(f"Effects: {effects.as_str()}\n")
  if errs.len>0: out.push(f"Error triggers: {errs.as_str()}\n")
+ if dl.kind==DK_STRUCT: _record_notes(sm,mi,dl,&out)
  if dl.file<sm.ctx.files.len:
   src=sm.ctx.files[dl.file].src; li=build_lines(src); notes=Buf{}
   if doc.emit_doc_above(src,&li,dl.line,dl.col,&notes):

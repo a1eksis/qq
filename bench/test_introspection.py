@@ -47,7 +47,6 @@ const _offset = 3; const OFFSET = _offset + 2
 test "test_only": assert(OFFSET==5)
 """)
     public = {
-        "Pair": "struct Pair<T> {first, second T}\nDocumentation: A public pair.\nMethods:\n  Pair<T>.get() T\n  Pair<T>.read() T",
         "Pair.get": "Pair<T>.get() T",
         "Pair.read": "Pair<T>.read() T",
         "read": "read() uint",
@@ -62,8 +61,11 @@ test "test_only": assert(OFFSET==5)
         result = run(qq, sdk, "doc", "std/doc_case." + name)
         assert result.returncode == 0 and result.stdout.strip() == "Signature: " + expected, result
     documented = run(qq, sdk, "doc", "std/doc_case.Pair")
+    assert documented.returncode == 0 and not documented.stderr, documented
     assert documented.stdout == (
         "Signature: struct Pair<T> {first, second T}\n"
+        "Record literals with field initializers require the mem effect outside this module.\n"
+        "Some fields are private to this module.\n"
         "Documentation: A public pair.\n"
         "Methods:\n  Pair<T>.get() T\n  Pair<T>.read() T\n\n"
     ), documented

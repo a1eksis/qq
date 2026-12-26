@@ -165,7 +165,8 @@ check_arr_flags(fc *chk.FnCtx, id, ty uint):
  if (pf&PLACE_CONST)!=0: fc.sm.einfo[id].arr_flags |= ARR_CONST
  if (pf&PLACE_PACKED)!=0 && fc.sm.ty_align(fc.sm.tys[ty].a)>1: fc.sm.einfo[id].arr_flags |= ARR_PACKED
 
-_is_std_pod(ctx *Ctx, mi uint, nm str) bool:
+pkg is_std_pod(ctx *Ctx, mi uint, nm str, generic bool=false) bool:
+ if generic: return false
  m = std_short_name(ctx, mi)
  if m == "http": nm == "Header"
  elif m == "url": nm == "Url"
@@ -189,7 +190,7 @@ is_foreign_std_invariant(sm *Sema, from_m, sid uint) bool uses alloc:
  si = sm.structs[sid]
  if si.module == from_m || !is_std_mod(sm.ctx, si.module): return false
  for i..si.f_n { if sm.is_ptr(sm.sfields[si.f_s + i].ty) { return true } }
- if is_foreign_std_no_empty(sm, from_m, sid) || !_is_std_pod(sm.ctx, si.module, si.name): return true
+ if is_foreign_std_no_empty(sm, from_m, sid) || !is_std_pod(sm.ctx, si.module, si.name): return true
  kb byte[128]
  if fid = trust { sm.method_map.get(pool.key_mi_buf(kb, sid, "close", &sm.ctx.sp)) }:
   if sm.fns[fid].par_n == 0: return true
@@ -199,7 +200,10 @@ is_foreign_std_no_empty(sm *Sema, from_m, sid uint) bool:
  if sid >= sm.structs.len: return false
  si = sm.structs[sid]
  if si.module == from_m: return false
- m = std_short_name(sm.ctx, si.module); nm = if si.is_mono: si.orig_name else: si.name
+ std_record_needs_init(sm.ctx, si.module, if si.is_mono: si.orig_name else: si.name)
+
+pkg std_record_needs_init(ctx *Ctx, mi uint, nm str) bool:
+ m = std_short_name(ctx, mi)
  if m == "sync": nm == "Mutex" || nm == "Cond" || nm == "Thread" || nm == "Barrier" || nm == "RwLock" || nm == "Semaphore" || nm == "Pool" || nm == "MutexGuard" || nm == "RwReadGuard" || nm == "RwWriteGuard" || nm == "SemGuard"
  elif m == "par": nm == "Future" || nm == "Scope" || nm == "LockGuard" || nm == "Locked" || nm == "Shared" || nm == "SharedLock" || nm == "OneShot"
  elif m == "async": nm == "Waker"

@@ -1,0 +1,117 @@
+/// Explain record literal requirements using checked types and generic declarations.
+import ast.*; import pool.*; import std/vec
+
+struct Scope:
+ mi, args, subs uint
+ decl Decl
+ parent ?const *Scope
+
+_unknown(sm *tys.Sema,sc const *Scope,name str) bool:
+ mono.subst_lookup(sm,sc.subs,sc.decl.b,name)==tys.T_ERR
+
+// Keep type-dependent bounds out of notes for an uninstantiated record.
+_closed_bound(sm *tys.Sema,id uint,sc const *Scope,type_operand bool=false) bool:
+ ctx=sm.ctx; e=ctx.exprs[id]
+ if e.kind in EK_INT,EK_FLOAT,EK_BOOL,EK_CHAR,EK_STR: return true
+ if e.kind==EK_IDENT: return !type_operand || !_unknown(sm,sc,e.s)
+ if e.kind==EK_FIELD:
+  if type_operand: return true
+  if reflect.is_any_ty_prop(e.s)&&!_closed_bound(sm,e.a,sc,true): return false
+  return _closed_bound(sm,e.a,sc)
+ if e.kind==EK_DEREF: return _closed_bound(sm,e.a,sc,true)
+ if e.kind==EK_UNARY: return _closed_bound(sm,e.b,sc)
+ if e.kind==EK_BINARY: return _closed_bound(sm,e.b,sc)&&_closed_bound(sm,e.c,sc)
+ if e.kind==EK_CAST: return _closed_type(sm,e.a,sc)&&_closed_bound(sm,e.b,sc)
+ if e.kind==EK_CALL:
+  callee=ctx.exprs[e.a]
+  by_type=callee.kind==EK_IDENT && callee.s in "sizeof","alignof"
+  for j..e.ival: if !_closed_bound(sm,ctx.cargs[e.d+j].val,sc,by_type): return false
+  return true
+ if e.kind==EK_STRUCT&&e.flag:
+  for j..e.c: if !_closed_bound(sm,ctx.lfields[e.b+j].val,sc,true): return false
+  return true
+ false
+
+_closed_length(sm *tys.Sema,t TyExpr,sc const *Scope) bool:
+ if !t.flag: return true
+ if t.c>0: return _closed_bound(sm,t.c-1,sc)
+ !(t.s2 in "size","align" && _unknown(sm,sc,t.s))
+
+// Resolve closed field types without choosing arguments for a generic declaration.
+_closed_type(sm *tys.Sema,ti uint,sc const *Scope) bool:
+ ctx=sm.ctx; t=ctx.tys[ti]
+ if t.kind==TE_NAMED: return !_unknown(sm,sc,t.s)
+ if t.kind in TE_PTR,TE_SLICE,TE_OPT,TE_ARRAY:
+  if t.kind==TE_ARRAY&&!_closed_length(sm,t,sc): return false
+  return _closed_type(sm,t.a,sc)
+ elif t.kind in TE_GENERIC,TE_TUPLE,TE_FNPTR,TE_CLOSURE:
+  for j..t.b: if !_closed_type(sm,ctx.ids[t.a+j],sc): return false
+  if t.kind in TE_FNPTR,TE_CLOSURE && t.c!=NO: return _closed_type(sm,t.c,sc)
+ true
+
+_resolved(sm *tys.Sema,sc const *Scope,ti,line,col uint) uint uses io alloc mem:
+ mono.resolve_ty(sm,sc.mi,ti,sc.subs,sc.decl.b,sc.decl.file,line,col,false)
+
+_generic_module(sm *tys.Sema,mi uint,t TyExpr) uint uses io alloc mem:
+ if t.s.len>0: return sm.lookup_mod(mi,t.s)
+ if imports.has_sym(sm,mi,t.s2,imports.PK_GTYPE): return mi
+ found=imports.resolve_imported(sm,mi,t.s2,imports.PK_GTYPE,0,0,0,false)
+ if found!=NO: return found
+ imports.resolve_prelude(sm,mi,t.s2,imports.PK_GTYPE)
+
+_fields(sm *tys.Sema,sc const *Scope,start,count,depth uint) bool uses io alloc mem:
+ for i..count:
+  field=sm.ctx.fields[start+i]
+  if _requires_init(sm,sc,field.ty,field.line,field.col,depth): return true
+ false
+
+// Resolve the fixed arguments of an open type while retaining the source scope for the rest.
+_open_generic(sm *tys.Sema,sc const *Scope,t TyExpr,line,col,depth uint) bool uses io alloc mem:
+ target=_generic_module(sm,sc.mi,t)
+ ctx=sm.ctx
+ if target>=ctx.mods.len || imports.hidden(ctx,sc.mi,target,t.s2): return false
+ key=key_mi(&ctx.sp,target,t.s2)
+ di=NO
+ if id=sm.gstruct_map.get(key): di=sm.gstructs[id].decl_idx
+ elif id=sm.genum_map.get(key): di=sm.genums[id].decl_idx
+ if di==NO: return false
+ dl=ctx.decls[di]
+ if dl.b!=t.b: return false
+ if dl.kind==DK_STRUCT:
+  if safety_flags.is_uninit_name(ctx,target,dl.b,dl.name): return false
+  if safety_chk.std_record_needs_init(ctx,target,dl.name): return true
+ elif dl.d==0: return false
+ use known=vec.with_cap<uint>(t.b)
+ for i..t.b:
+  arg=ctx.ids[t.a+i]
+  known.push(if _closed_type(sm,arg,sc): _resolved(sm,sc,arg,line,col) else: tys.T_ERR)
+ child=Scope{mi=target args=t.a subs=mono.push_subst(sm,dl.a,known[..]) decl=dl parent=sc}
+ if dl.kind==DK_STRUCT: return _fields(sm,&child,dl.c,dl.d,depth+1)
+ v=ctx.variants[dl.c]
+ _fields(sm,&child,v.f_s,v.f_n,depth+1)
+
+_requires_init(sm *tys.Sema,sc const *Scope,ti,line,col,depth uint) bool uses io alloc mem:
+ if depth>16: return false
+ ctx=sm.ctx; t=ctx.tys[ti]
+ if t.kind==TE_NAMED:
+  if parent=sc.parent:
+   for i..sc.decl.b:
+    if t.s==ctx.strs[sc.decl.a+i]: return _requires_init(sm,parent,ctx.ids[sc.args+i],line,col,depth)
+ if t.kind==TE_ARRAY:
+  if !_closed_length(sm,t,sc): return false
+  n=if t.flag: layout.array_len(sm,sc.mi,&t,sc.subs,sc.decl.b,sc.decl.file,line,col,false) ?? 0 else: t.b
+  return n>0&&_requires_init(sm,sc,t.a,line,col,depth+1)
+ if t.kind==TE_TUPLE:
+  for i..t.b: if _requires_init(sm,sc,ctx.ids[t.a+i],line,col,depth+1): return true
+  return false
+ if !(t.kind in TE_NAMED,TE_QUAL,TE_GENERIC): return false
+ if _closed_type(sm,ti,sc):
+  ty=_resolved(sm,sc,ti,line,col)
+  return safety_chk.has_no_empty_std(sm,NO,ty,depth)
+ t.kind==TE_GENERIC && _open_generic(sm,sc,t,line,col,depth)
+
+pkg omits_required_field(sm *tys.Sema,mi uint,dl Decl) bool uses io alloc mem:
+ use unknown=vec.with_cap<uint>(dl.b)
+ for _..dl.b: unknown.push(tys.T_ERR)
+ sc=Scope{=mi decl=dl subs=mono.push_subst(sm,dl.a,unknown[..])}
+ _fields(sm,&sc,dl.c,dl.d,0)

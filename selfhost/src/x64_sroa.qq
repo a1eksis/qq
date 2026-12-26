@@ -56,6 +56,14 @@ _is_arg_reg(w bool, r uint) bool:
  if w: r == RCX || r == RDX || r == R8 || r == R9
  else: r == RDI || r == RSI || r == RDX || r == RCX || r == R8 || r == R9
 
+_copy_register_arg(g *XGen, src, off, n uint) uses alloc:
+ if n == 16 && off >= 16:
+  // Load both words before storing and keep the frame offsets visible to compaction.
+  g.a.load(R10, src, 0, 8); g.a.load(R11, src, 8, 8)
+  st64_fp(g, R10, off); st64_fp(g, R11, off - 8)
+  return
+ fp_addr(g, R10, off); emit_copy(g, src, n, true)
+
 /// Collision-free incoming parameter unpacking for scalar, SROA `(ptr, len)`, and aggregate params.
 emit_fn_params(g *XGen, f *FnInfo, has_sret, any_agg, big_agg, any_sp bool, nslots, n_arg, sbase uint) uses alloc:
  if !any_agg && !any_sp { x64_call.emit_params_reg(g, f, has_sret, nslots, n_arg, sbase); return }
@@ -67,7 +75,9 @@ emit_fn_params(g *XGen, f *FnInfo, has_sret, any_agg, big_agg, any_sp bool, nslo
    sl = (if has_sret: 1 else: 0) + (if f.recv != NO: 1 else: 0)
    for i..f.par_n:
     pt = g.sm.fparams[f.par_s + i].ty
-    if !is_scalar(g.sm, pt) && !is_sp_param(g, i) { sr = x64_rt_linux.arg_reg(w, sl); if sr == RCX { sr = RAX }; fp_addr(g, R10, g.loc_off[i]); emit_copy(g, sr, g.sm.ty_size(pt), true) }
+    if !is_scalar(g.sm, pt) && !is_sp_param(g, i):
+     sr = x64_rt_linux.arg_reg(w, sl)
+     _copy_register_arg(g, if sr == RCX: RAX else: sr, g.loc_off[i], g.sm.ty_size(pt))
     sl++
    if sv_rcx: g.a.mov_rr(RCX, RAX)
   // Emit parallel moves (`kind=0`) and SROA indirect loads (`kind=1` -> [src+0], `kind=2` -> [src+8]).

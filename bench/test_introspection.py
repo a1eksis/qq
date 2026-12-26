@@ -69,6 +69,32 @@ test "test_only": assert(OFFSET==5)
     ), documented
     method = run(qq, sdk, "doc", "std/doc_case.Pair.get")
     assert method.stdout == "Signature: Pair<T>.get() T\n\n", method
+    (sdk / "doc_case.extless").write_text("extless_marker() uint: 1\n")
+    (sdk / "doc_case.dotted.qq").write_text("dotted_marker() uint: 2\n")
+    files = run(qq, sdk, "doc", "std/doc_case.extless", "std/doc_case.dotted.qq")
+    assert files.returncode == 0 and not files.stderr, files
+    assert "extless_marker()" in files.stdout and "dotted_marker()" in files.stdout, files
+    for name, marker in (("real", "first_marker"), ("other", "second_marker")):
+        module = sdk / name
+        module.mkdir()
+        (module / "example.qq").write_text(f"{marker}() uint: 1\n")
+    first = "std/real/example.first_marker"
+    second = "std/other/example.second_marker"
+    distinct = run(qq, sdk, "doc", first, second)
+    assert distinct.returncode == 0 and not distinct.stderr, distinct
+    assert distinct.stdout == (f"{first}\nSignature: first_marker() uint\n\n"
+                               f"{second}\nSignature: second_marker() uint\n\n"), distinct
+    try:
+        (sdk / "alias").symlink_to("real", target_is_directory=True)
+    except OSError:
+        if os.name != "nt":
+            raise
+    else:
+        alias = "std/alias/example.first_marker"
+        for queries in ((first, alias), (alias, first)):
+            batch = run(qq, sdk, "doc", *queries)
+            assert batch.returncode == 0 and not batch.stderr, batch
+            assert batch.stdout == "".join(f"{q}\nSignature: first_marker() uint\n\n" for q in queries), batch
     for name in ("Internal", "_Hidden", "_Hidden.read", "_offset", "get", "test_only",
                  "Pair._secret", "Pair.internal", "Pair<T>air", "<T>Pair", "Pair<>",
                  "Pair<T><U>", "Pair<T>.g<U>et"):
@@ -84,6 +110,21 @@ def check(qq: Path, std: Path) -> None:
     assert "Error triggers: io, open, write" in doc.stdout
     assert "Documentation: " in doc.stdout
     assert len(doc.stdout) < 2000
+
+    queries = ("std/json_builder.Obj.finish", "std/fs.write_atomic", "std/json_builder.Obj.add_str")
+    singles = [run(qq, std, "doc", query) for query in queries]
+    assert all(row.returncode == 0 and not row.stderr for row in singles), singles
+    batch = run(qq, std, "doc", *queries)
+    assert batch.returncode == 0 and not batch.stderr, batch
+    assert batch.stdout == "".join(f"{query}\n{row.stdout}" for query, row in zip(queries, singles)), batch
+    bad = "std/json_builder.Obj.member_does_not_exist"
+    missing = run(qq, std, "doc", queries[0], bad)
+    assert missing.returncode == 2 and not missing.stdout, missing
+    assert f"public symbol not found: {bad}" in missing.stderr, missing
+    for mixed in ((queries[0], "std/json_builder.qq"), ("std/json_builder.qq", queries[0])):
+        result = run(qq, std, "doc", *mixed)
+        assert result.returncode == 2 and not result.stdout, result
+        assert "use separate commands" in result.stderr, result
 
     for shown, canonical in (
         ("std/vec.new<T>", "std/vec.new"),

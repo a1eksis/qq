@@ -139,13 +139,13 @@ main() uses mem io:
  print_u(row.count)
  match row.data { .Live(slot): _=slot.take(), .Empty: return }
 """, ["3"], 0x28
+    # An unmatched scalar expression still returns an empty slot.
     yield "unmatched", """import std/mem
-enum Key: Present, Absent
-get(k Key) mem.Uninit<uint>: match k { .Present: mem.init(9 as uint) }
+get(k uint) mem.Uninit<uint>: match k { 1: mem.init(9 as uint) }
 main() uses mem io:
- a=get(Key.Present)
+ a=get(1)
  print_u(a.take())
- b=get(Key.Absent)
+ b=get(0)
  print_u(b.take())
 """, ["9"], 0x28
     depth = 40

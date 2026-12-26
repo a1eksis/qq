@@ -68,15 +68,16 @@ Graph._expand(sm const *Sema,ids,depth *Vec<uint>,start uint):
    if start!=0 && caller<sm.fns.len && sm.fns[caller].is_test && sm.fns[caller].module!=0: continue
    depth[caller] = depth[id] + 1; ids.push(caller)
 
-_decl(ctx const *Ctx,query,short str,start,end uint,alias str) uint:
+_decl(ctx const *Ctx,query,short str,start,end uint,alias str,skip_std bool=false) uint:
  decl = 0
  for i in start..end:
   m = &ctx.mods[i]
+  if skip_std && i != 0 && sigs.is_std_mod(*m): continue
   for j..m.decl_n:
    d = &ctx.decls[m.decl_s + j]
    if d.kind != DK_FN || d.name != short: continue
    // A package-private SDK helper is outside the caller's unqualified namespace.
-   if i!=0 && d.is_pkg && (m.is_std || m.sdk_fallback) && short.len==query.len: continue
+   if i!=0 && d.is_pkg && sigs.is_std_mod(*m) && short.len==query.len: continue
    if short.len != query.len && !sym.matches(if alias.len>0: alias else: m.name, ctx.fndecls[d.a].recv, d.name, query): continue
    if decl != 0: return NO
    decl = d.a + 1
@@ -92,7 +93,9 @@ pkg alias_target(ctx const *Ctx,prefix str) (uint,str):
 
 resolve_fn(ctx const *Ctx,query str) (uint,str):
  short = if dot = str.last_index_of_byte(query,'.'): query[dot+1..] else: query
- decl = _decl(ctx,query,short,0,ctx.mods.len,"")
+ // Prefer user declarations over transitively loaded stdlib modules on bare queries.
+ decl = if short.len == query.len: _decl(ctx,query,short,0,ctx.mods.len,"",true) else: 0
+ if decl == 0: decl = _decl(ctx,query,short,0,ctx.mods.len,"")
  // Keep canonical names authoritative. Only a unique explicit alias can resolve a miss.
  if decl==0 && short.len!=query.len:
   prefix = query[..str.index_of_byte(query,'.') ?? 0]

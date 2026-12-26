@@ -54,6 +54,23 @@ def check(qq, seed=None):
         file.write_text("here() uint: _live()\n_live() uint: 1\n_dead() uint: 2\n"
                         '_tested() uint: 3\ntest "helper": assert(_tested()==3)\n', encoding="utf-8")
         assert query("sym", "here", str(file))["file"] == str(file)
+        # Bare root queries stay unaffected by transitively loaded stdlib methods,
+        # while genuine ambiguity in user modules still errors.
+        clash = Path(temp).resolve() / "clash.qq"
+        clash.write_text(
+            "import std/str\n"
+            "struct A: x uint\nA.pick() uint: x\n"
+            "struct B: x uint\nB.pick() uint: x\n"
+            "swap(a, b *uint) { t = *a; *a = *b; *b = t }\n"
+            "use_swap(b *str.Buf) uses alloc { b.push(\"x\"); x = 1; y = 2; swap(&x, &y) }\n"
+            'test "swap":\n use buf = str.buf_new()\n use_swap(&buf)\n assert(buf.len == 1)\n',
+            encoding="utf-8",
+        )
+        assert query("ownership", "swap", str(clash))["name"] == "clash.swap"
+        assert query("cost", "--fn", "swap", str(clash))["functions"][0]["name"] == "clash.swap"
+        assert [row["name"] for row in query("impact", "swap", str(clash))] == ["clash.use_swap", "swap"]
+        assert "ambiguous" in query("ownership", "pick", str(clash), code=1)["err"]
+        assert "ambiguous" in query("impact", "pick", str(clash), code=1)["err"]
         # Directory spelling never decides which modules count as the SDK.
         for tool in (qq, seed) if seed else (qq,):
             for path, dead in ((file, "dead(1): local._dead"), (ROOT / "std/math.qq", None)):

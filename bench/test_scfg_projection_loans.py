@@ -141,6 +141,11 @@ R.close(): _=n
 struct Pair: left,right R
 struct Holder: slot *R
 """
+    yield "optional_pointer", """struct Box: data byte[1]
+text(b *Box) []byte { b.data[0]='x'; b.data[..] }
+f(p ?*Box) uint: if b=p: text(b).len else: 0
+""", []
+
     # Taking a field address and reading a stored pointer must select the same owner.
     for field in ("left", "right"):
         expected = [("E123", (line, 4), None, (line - 1, 2)) for line in (9, 14)] if field == "left" else []

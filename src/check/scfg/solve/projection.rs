@@ -75,7 +75,14 @@ fn indexed_address(c: &Checked, cfg: &Scfg, st: &mut State, op: ScfgOp, inner: E
 pub(super) fn anchor_external(c: &Checked, st: &mut State, dst: u64, src: u64, op: ScfgOp) {
     if !matches!(root_kind(src), SC_ROOT_PARAM | SC_ROOT_GLOBAL) || st.deps.iter().any(|d| d.place == dst) { return; }
     let Some(ty) = expr_ty(c, op.origin_expr) else { return };
-    let kind = match c.types.get(ty) { Ty::Ptr { .. } => 1, Ty::Slice { .. } => 0, _ => return };
+    // Unwrapping an incoming optional pointer preserves the address of its pointee.
+    let kind = match c.types.get(ty) {
+        Ty::Ptr { .. } => 1,
+        Ty::Slice { .. } => 0,
+        _ if root_kind(src) == SC_ROOT_PARAM && root_only(src) == src && op.kind == SC_COPY
+            && c.types.unwrap_opt(ty).is_some_and(|inner| matches!(c.types.get(inner), Ty::Ptr { .. })) => 1,
+        _ => return,
+    };
     let _ = add_dep(st, Dep { place: dst, target: src, origin: op.span, kind, address: kind == 1, ..Dep::default() });
 }
 

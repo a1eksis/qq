@@ -4,6 +4,7 @@
 import argparse
 import json
 import os
+import re
 import shlex
 import shutil
 import sqlite3
@@ -184,6 +185,25 @@ def build_native(compiler, project, out, env):
     run([compiler, "build", "-t", "native", "-O2", "-o", out, "src/main.qq"], project, env=env)
 
 
+def check_abi(cc, generated, sources, flags, project):
+    aliases = {symbol: name for name, symbol in re.findall(
+        r'\b((?:qqx_|qq_ext)\d+)\([^\n;]*\)\s+QQ_SYM\("(\w+)"\);',
+        generated.read_text(encoding="utf-8"),
+    ) if symbol.startswith(("sqlite3_", "qq_sqlite_"))}
+    assert "sqlite3_step" in aliases, aliases
+    checked = generated.with_suffix(".abi.c")
+    checked.write_text(
+        f'#include "{generated.name}"\n#include <sqlite3.h>\n'
+        + "".join(f'#include {json.dumps(source.as_posix(), ensure_ascii=False)}\n' for source in sources)
+        + "".join(
+            f'_Static_assert(__builtin_types_compatible_p(__typeof__(&{name}), '
+            f'__typeof__(&{symbol})), "{symbol} C signature");\n'
+            for symbol, name in aliases.items()
+        ), encoding="utf-8",
+    )
+    run([cc, "-std=c11", "-fsyntax-only", *flags, checked], project)
+
+
 def check_vendored(qq, compilers, package, version, env):
     root = package.parent
     registry = root / "registry"
@@ -207,9 +227,9 @@ def check_vendored(qq, compilers, package, version, env):
         assert result.stdout.strip() == "42", result.stdout
 
 
-def check(qq: Path, seed: Path | None = None):
-    pkg_config = shutil.which("pkg-config")
-    cc = shutil.which("cc") or shutil.which("clang")
+def check(qq: Path, seed: Path | None = None, cc: str | None = None):
+    pkg_config = shutil.which("pkg-config") or shutil.which("pkgconf")
+    cc = cc or shutil.which("cc") or shutil.which("clang")
     if not pkg_config or not cc:
         print("SKIP SQLite binding test requires pkg-config and a C compiler")
         return False
@@ -229,17 +249,23 @@ def check(qq: Path, seed: Path | None = None):
             QQ_STD=os.environ.get("QQ_STD", str(ROOT / "std")),
         )
         manifest = tomllib.loads((package / "qq.toml").read_text())
-        packages = manifest["link"]["pkg_config"]
+        link = manifest["link"]
+        packages = link["pkg_config"]
         assert packages == ["sqlite3"], packages
+        assert link["pkg_config_headers"] == packages, link
+        sources = [package / path for path in link["c_sources"]]
+        cflags = shlex.split(run([pkg_config, "--cflags", *packages], package).stdout)
+        libs = shlex.split(run([pkg_config, "--libs", *packages], package).stdout)
         run([qq, "sync"], client, env=env)
         verified = run([qq, "pkg-verify", "--json"], client, env=env)
         assert json.loads(verified.stdout) == {"ok": True, "n": 1}, verified.stdout
         run([qq, "check", "--dead", "--warn-leaks", "src/main.qq"], client, env=env)
         safety = json.loads(run([qq, "safety", "--json", "src/main.qq"], client, env=env).stdout)
-        assert safety["ok"] and safety["extern"] == 20, safety
+        assert safety["ok"] and safety["extern"] == 18, safety
+        native, = safety["native_link"]
+        assert native["package"] == "sqlite" and native["c_sources"] == link["c_sources"], native
         assert safety["root_extern"] == safety["root_unsafe_blocks"] == safety["root_uses_mem"] == 0, safety
         assert safety["ownership_errors"] == safety["possible_leaks"] == 0, safety
-        flags = run([pkg_config, "--cflags", "--libs", *packages], package).stdout
         san_env = dict(env, ASAN_OPTIONS="detect_leaks=1:halt_on_error=1", UBSAN_OPTIONS="halt_on_error=1")
         compilers = [(qq, "native")]
         if seed:
@@ -254,13 +280,19 @@ def check(qq: Path, seed: Path | None = None):
                 builds[target] = (out, env)
             c_src = root / f"{name}.c"
             run([qq, "build", "-t", "c11", "-o", c_src, "src/main.qq"], project, env=env)
+            if name == "boundaries":
+                check_abi(cc, c_src, sources, cflags, project)
+                if seed:
+                    seed_src = root / "seed-boundaries.c"
+                    run([seed, "build", "-t", "c11", "-o", seed_src, "src/main.qq"], project, env=env)
+                    check_abi(cc, seed_src, sources, cflags, project)
             san = root / f"{name}-sanitized"
             run([
                 cc, "-std=c11", "-O1", "-g", "-fno-strict-aliasing",
                 "-ffp-contract=off", "-Werror", "-Wno-unused-variable",
                 "-Wno-unused-function", "-fsanitize=address,undefined",
-                "-fno-omit-frame-pointer", c_src, "-pthread", "-lm",
-                *shlex.split(flags), "-o", san,
+                "-fno-omit-frame-pointer", *cflags, c_src, *sources, "-pthread", "-lm",
+                *libs, "-o", san,
             ], project)
             builds["sanitized"] = (san, san_env)
             for target, (executable, config) in builds.items():
@@ -284,6 +316,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--qq", type=Path, default=ROOT / "bin" / "qq")
     parser.add_argument("--seed", type=Path, help="also build and run with the Stage 0 compiler")
+    parser.add_argument("--cc", help="C compiler for the exact signatures and sanitizer checks")
     args = parser.parse_args()
-    if check(args.qq.resolve(), args.seed.resolve() if args.seed else None):
-        print("PASS SQLite demo, local client, C11 sanitizers and offline vendored client")
+    if check(args.qq.resolve(), args.seed.resolve() if args.seed else None, args.cc):
+        print("PASS SQLite demo, local client, exact C11 signatures, sanitizers and offline vendored client")

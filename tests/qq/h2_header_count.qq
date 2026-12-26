@@ -22,3 +22,10 @@ test "HTTP/2 field count follows header-list size instead of a fixed cap":
  rejected=false
  _=_response_fields(513) !badh2: {rejected=true;false} !limit: {rejected=true;false}
  assert(rejected)
+
+test "HTTP/2 accepts and advertises a zero header-list limit":
+ cfg=h2.default_config();cfg.clear_settings();cfg.add_setting(h2.SET_MAX_HDR_LIST,0)
+ ln=net.listen("127.0.0.1",0)?;cli=h2.connect_h2c("127.0.0.1",ln.port()?,&cfg)?;srv=ln.accept()?
+ pre byte[24];srv.read_exact(pre[..])?;f=h2.read_frame(&srv,16384)?
+ assert(cli.local_max_hdr_list==0&&f.ftype==h2.FT_SETTINGS&&f.payload.as_str()=="\x00\x06\x00\x00\x00\x00\x00\x02\x00\x00\x00\x00")
+ cli.close();srv.close();ln.close();cfg.close()

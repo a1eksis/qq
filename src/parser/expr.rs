@@ -101,13 +101,15 @@ impl Parser<'_> {
 
     // Return true when the rejected statement has no operand to consume.
     fn coalesce_statement(&mut self) -> bool {
-        let message = match self.cur().kind {
-            TokKind::Return => "`??` takes a value fallback. To return early, bind with `value = opt else return result`",
-            TokKind::Fail => "`??` takes a value fallback. To fail early, bind with `value = opt else fail tag`",
+        let (message, takes_operand) = match self.cur().kind {
+            TokKind::Return => ("`??` takes a value fallback. To return early, bind with `value = opt else return result`", true),
+            TokKind::Fail => ("`??` takes a value fallback. To fail early, bind with `value = opt else fail tag`", true),
+            TokKind::Break => ("`??` takes a value fallback. Inside a loop, bind with `value = opt else break`", false),
+            TokKind::Continue => ("`??` takes a value fallback. Inside a loop, bind with `value = opt else continue`", false),
             _ => return false,
         };
         let at = self.bump().span; self.diags.error("E010", at, message);
-        self.at_stmt_end() || matches!(self.cur().kind, TokKind::Comma | TokKind::RParen | TokKind::RBrack | TokKind::Else | TokKind::Elif | TokKind::Colon | TokKind::DotDot | TokKind::DotDotEq)
+        !takes_operand || self.at_stmt_end() || matches!(self.cur().kind, TokKind::Comma | TokKind::RParen | TokKind::RBrack | TokKind::Else | TokKind::Elif | TokKind::Colon | TokKind::DotDot | TokKind::DotDotEq)
     }
     fn parse_in_list(&mut self, val: ExprId) -> ExprId {
         let items = if self.eat(&TokKind::LParen) {

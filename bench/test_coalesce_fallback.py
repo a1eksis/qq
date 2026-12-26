@@ -18,6 +18,8 @@ fail_guard(x ?int) int!missing:
 fallback(x ?int) int: x ?? 0
 nested(x ?int, c bool) int:
  x ?? (if c { return 3 } else { 0 })
+break_guard(x ?uint) { for i..2 { value=x else break } }
+continue_guard(x ?uint) { for i..2 { value=x else continue } }
 """
 INVALID = (
     ("return_rhs", "read(x ?int) int:\n value=x ?? return 3\n value\n", 2, 13, "return"),
@@ -27,6 +29,8 @@ INVALID = (
     ("operand_at_comma", "_add(a,b int) int: a+b\nread(x ?int) int!missing:\n _add(x ?? fail, 1)\n", 3, 12, "fail"),
     ("operand_at_block", "read(x ?bool):\n if x ?? return:\n  return\n", 2, 10, "return"),
     ("operand_at_slice", "read(s str, x ?uint) str:\n s[x ?? return ..1]\n", 2, 9, "return"),
+    ("break_in_call", "add(a,b uint) uint: a+b\nread(x ?uint):\n for i..2: _=add((x ?? break), 1)\n", 3, 24, "break"),
+    ("continue_before_body", "read(x ?bool) { for i..2 { if x ?? continue { break } } }\n", 1, 36, "continue"),
 )
 
 

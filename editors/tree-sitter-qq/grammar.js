@@ -32,7 +32,9 @@ const bracedBody = ($, item, separator = $._sep, start = '{', bodyBuilder = body
 const named = name => field('name', name)
 const typed = type => field('type', type)
 const bound = value => field('value', value)
-const range = () => choice('..', '..=')
+// A range operator still takes precedence over the dot of a suffix.
+const rangeToken = mark => alias(token(prec(2, mark)), mark)
+const range = () => choice(rangeToken('..'), rangeToken('..='))
 const binary = [
   ['||'], ['&&'], ['==', '!=', '<', '>', '<=', '>='], ['??'], ['|'],
   ['^'], ['&'], ['<<', '>>'], ['+', '-'], ['*', '/', '%'],
@@ -137,13 +139,15 @@ module.exports = grammar({
       $.tuple_type, $.function_type),
     _cast_type: $ => choice($.cast_named_type, $.pointer_type, $.slice_type, $.array_type,
       $.optional_type, $.tuple_type, $.function_type),
-    cast_named_type: $ => prec.right(1, seq(optional(seq($._identifier, '.')), named($._member),
+    // An adjacent dot starts a member or qualified type before a record can start.
+    _suffix_dot: _ => choice(alias(token.immediate(prec(1, '.')), '.'), '.'),
+    cast_named_type: $ => prec.right(1, seq(optional(seq($._identifier, $._suffix_dot)), named($._member),
       optional($.cast_type_arguments))),
     cast_type_arguments: $ => prec.dynamic(2, seq(alias($.cast_type_arguments_start, '<'),
       separated($._type), optional(','), '>')),
     _generic_type_arguments: $ => seq(alias($.generic_type_arguments_start, '<'),
       separated($._type), optional(','), '>'),
-    named_type: $ => prec.right(seq(optional(seq($._identifier, '.')), named($._member), optional($.type_arguments))),
+    named_type: $ => prec.right(seq(optional(seq($._identifier, $._suffix_dot)), named($._member), optional($.type_arguments))),
     pointer_type: $ => prec.right(seq(choice(seq(optional('const'), '*'), seq('*', 'const')), $._type)),
     slice_type: $ => prec.right(seq(optional('const'), '[', ']', $._type)),
     array_type: $ => prec.right(1, choice(seq('[', $._expr, ']', $._type), seq($.named_type, repeat1(seq('[', $._expr, ']'))))),
@@ -228,7 +232,7 @@ module.exports = grammar({
     parenthesized_expression: $ => seq('(', $._value, ')'),
     tuple: $ => seq('(', $._value, ',', list($._value), ')'),
     array: $ => seq('[', list($._value), ']'),
-    record: $ => prec(14, seq(choice(seq(field('constructor', $._expr), token.immediate('{')), '{'),
+    record: $ => prec(14, seq(choice(seq(field('constructor', $._expr), token.immediate('{')), '{', '.{'),
       repeat(choice($.argument, $.shorthand, ',', ';', $._newline)), '}')),
     shorthand: $ => prec.right(choice(
       seq('=', $._identifier, '=', bound($._value)),
@@ -250,13 +254,13 @@ module.exports = grammar({
       repeat(seq($._in_separator, $._in_tail_item)))),
     cast_expression: $ => prec.left(11, seq($._expr, 'as', $._cast_type)),
     try_expression: $ => prec(14, seq($._expr, '?')),
-    member_expression: $ => prec(14, seq($._expr, choice('.', '?.'),
+    member_expression: $ => prec(14, seq($._expr, choice($._suffix_dot, '?.'),
       field('member', choice($._member, $.integer)))),
     _generic_head: $ => prec(15, choice($._identifier, $.member_expression)),
     generic_expression: $ => prec(14, prec.dynamic(1,
       seq($._generic_head, alias($._generic_type_arguments, $.type_arguments)))),
     index_expression: $ => prec(14, seq($._expr, choice(token.immediate('['), '?['), choice($._expr,
-      seq(optional($._expr), choice('..', ':'), optional($._expr))), ']')),
+      seq(optional($._expr), choice(rangeToken('..'), ':'), optional($._expr))), ']')),
     call_expression: $ => prec(14, seq(field('function', $._expr), $.arguments)),
     arguments: $ => seq(token.immediate('('), list($.argument), ')'),
     argument: $ => seq(optional(seq(named($._identifier), choice('=', ':'))), bound($._value)),

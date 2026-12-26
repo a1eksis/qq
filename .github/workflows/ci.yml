@@ -376,6 +376,29 @@ jobs:
               sys.exit(1)
           PY
 
+      - name: Verify core storage operations with CBMC and Z3
+        timeout-minutes: 6
+        run: |
+          set -euo pipefail
+          tools="$(mktemp -d "$RUNNER_TEMP/qq-core-slots.XXXXXXXX")"
+          (
+            cd "$tools"
+            if ! apt-get download cbmc z3 minisat; then
+              rm -f -- ./*.deb
+              sudo apt-get update -qq
+              apt-get download cbmc z3 minisat
+            fi
+            for package in ./*.deb; do
+              dpkg-deb --extract "$package" root
+            done
+          )
+          # Keep solver discovery local to this step.
+          export PATH="$tools/root/usr/bin:$PATH"
+          export LD_LIBRARY_PATH="$tools/root/usr/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+          cbmc --version
+          z3 --version
+          QQ_STD=std python3 -B -u bench/check_core_slots.py --qq ./bin/qq --qqc ./target/release/qqc
+
       - name: Check the qq skill token budget
         run: |
           npm ci --prefix bench/agent_cost --include=dev --ignore-scripts --no-audit --no-fund

@@ -17,6 +17,18 @@ def run(qq: Path, args: list[str], cwd: Path, env: dict[str, str], code: int = 0
 
 
 def check(qq: Path) -> None:
+    if shutil.which("pkg-config") or shutil.which("pkgconf"):
+        with tempfile.TemporaryDirectory(prefix="qq-link-header-only-") as tmp:
+            root = Path(tmp)
+            env = dict(os.environ, QQ_HOME=str(root / "home"), QQ_CACHE=str(root / "cache"),
+                       QQ_STD=str(ROOT / "std"), PKG_CONFIG_LIBDIR=str(root), PKG_CONFIG_PATH="")
+            (root / "qq.toml").write_text('[link]\npkg_config = ["qq-headers"]\n')
+            (root / "qq-headers.pc").write_text(
+                "Name: qq-headers\nDescription: Header-only C package\nVersion: 1.0.0\nLibs:\n"
+            )
+            (root / "main.qq").write_text("main() int: 0\n")
+            run(qq, ["run", "-t", "native", "main.qq"], root, env)
+
     compiler = shutil.which("clang")
     linker = shutil.which("ld")
     if compiler and linker:

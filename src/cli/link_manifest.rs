@@ -196,9 +196,6 @@ fn tokens(output: &str) -> Result<Vec<String>, String> {
     if active {
         args.push(arg);
     }
-    if args.is_empty() {
-        return Err("link_pkg_config_empty".into());
-    }
     Ok(args)
 }
 
@@ -461,9 +458,13 @@ helper = ["extern"]
             "-L -lbad",
             "-lbad/path",
             "-lfoo ''",
-            "",
         ] {
             assert!(Flags::default().scan(root, bad).is_err(), "{bad}");
+        }
+        for empty in ["", " \t\r\n"] {
+            let mut flags = Flags::default();
+            flags.scan(root, empty).unwrap();
+            assert_eq!(flags.finish(), (Vec::new(), Vec::new()));
         }
     }
 

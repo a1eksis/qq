@@ -63,6 +63,27 @@ impl Guard<'_> {
         self.compare(proof, op, lhs, rhs, truth)
     }
 
+    // Only a guard already accepted by assume can cross its own short-circuit
+    // joins. The left edge names the exact expression and a private RHS block.
+    fn start(&self, mut id: ExprId, mut block: u32, mut stop: usize, end: usize) -> Option<(u32, usize)> {
+        while let Expr::Binary { op: BinOp::LogAnd | BinOp::LogOr, lhs, .. } = *self.c.program.arena.get_expr(id).0 {
+            if self.cfg.blocks.get(block as usize)?.incoming != SC_NO { return None; }
+            let range = end.saturating_sub(256)..stop;
+            let i = range.rev().find(|&i| {
+                let op = self.cfg.ops[i];
+                op.kind == SC_EXIT && op.subkind == SC_BRANCH && op.flags == 0 && op.origin_expr == id.0
+                    && op.target2 == block && op.target != block
+            })?;
+            let edge = self.cfg.ops[i];
+            if self.cfg.blocks.get(edge.target as usize)?.incoming as usize != i + 1
+                || self.cfg.blocks.get(edge.block as usize)?.terminator_op as usize != i { return None; }
+            block = edge.block;
+            stop = i;
+            id = lhs;
+        }
+        Some((block, stop))
+    }
+
     fn compare(&self, proof: &mut Proof, op: BinOp, lhs: ExprId, rhs: ExprId, truth: bool) -> Option<()> {
         let a = proof.slot(self.operand(lhs)?)?;
         let b = proof.slot(self.operand(rhs)?)?;
@@ -89,12 +110,13 @@ pub(super) fn prove(c: &Checked, cfg: &Scfg, st: &State, root: u64, a: u64, b: u
     let mut stop = end;
     let mut proof = Proof::default();
     let guard = Guard { c, cfg, st, root };
-    // Walk only unique predecessors. Stop at joins, back edges or any operation
-    // that might change a guard operand. Work limits only decline a proof.
-    for _ in 0..8 {
+    // Count only guards so early exits can add unconditional jumps.
+    // Each step strictly decreases stop within a window of 256 operations.
+    let mut remaining = 8;
+    while remaining != 0 {
         if block == cfg.entry { break; }
         let incoming = cfg.blocks[block as usize].incoming as usize;
-        if incoming == 0 || incoming > stop || end - incoming > 256 { break; }
+        if incoming == 0 || incoming > stop || end - incoming >= 256 { break; }
         for op in &cfg.ops[incoming..stop] {
             if op.block != block || op.kind == SC_CHECK_SEND { continue; }
             if !matches!(op.kind, SC_COPY | SC_ASSIGN | SC_BORROW)
@@ -105,12 +127,14 @@ pub(super) fn prove(c: &Checked, cfg: &Scfg, st: &State, root: u64, a: u64, b: u
         if edge.kind != SC_EXIT || edge.subkind != SC_BRANCH || (block != edge.target && block != edge.target2) { break; }
         if cfg.blocks.get(edge.block as usize).is_none_or(|s| s.terminator_op as usize != stop) { break; }
         if edge.target != edge.target2 {
+            remaining -= 1;
             if edge.flags != SC_GUARD || guard.assume(&mut proof, ExprId(edge.aux), block == edge.target, 6).is_none() { break; }
             let (Some(x), Some(y)) = (proof.slot(a), proof.slot(if a == b { root } else { b })) else { break };
             if proof.facts.contradiction() { break; }
             if proof.facts.proves(x, y, indices) { return true; }
-        }
-        block = edge.block;
+            let Some(start) = guard.start(ExprId(edge.aux), edge.block, stop, end) else { break };
+            (block, stop) = start;
+        } else { block = edge.block; }
     }
     false
 }

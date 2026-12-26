@@ -44,6 +44,25 @@ Guard._assume(p *Proof, id uint, truth bool, depth uint) bool:
   return _assume(p,e.b,truth,depth-1) && _assume(p,e.c,truth,depth-1)
  _compare(p,e.a,e.b,e.c,truth)
 
+// Cross only a pure guard's own short-circuit joins. Each left edge
+// names the exact expression and the unique entry to the RHS block.
+Guard._start(expr,from,pos,end uint) (uint,uint):
+ id=expr; block=from; stop=pos
+ while id<sm.ctx.exprs.len:
+  e=sm.ctx.exprs[id]
+  if e.kind!=EK_BINARY || !(e.a in BO_LAND,BO_LOR): return (block,stop)
+  if block>=cfg.blocks.len || cfg.blocks[block].incoming!=NO: break
+  found=false
+  while stop>0 && end-stop<256:
+   stop--; op=cfg.ops[stop]
+   if op.kind!=SC_EXIT || op.subkind!=SC_BRANCH || op.flags!=0 || op.origin_expr!=id: continue
+   if op.target2!=block || op.target==block: continue
+   if op.target>=cfg.blocks.len || cfg.blocks[op.target].incoming!=stop+1: break
+   if op.block>=cfg.blocks.len || cfg.blocks[op.block].terminator_op!=stop: break
+   block=op.block; id=e.b; found=true; break
+  if !found: break
+ (NO,0)
+
 Guard._compare(p *Proof, cmp, lhs, rhs uint, truth bool) bool:
  if !is_cmp(cmp): return false
  x=_operand(lhs); y=_operand(rhs)
@@ -60,12 +79,13 @@ pkg prove(sm *Sema, cfg const *Scfg, st const *ScfgState, root, a, b uint, indic
  end=st.current_op-1; stop=end; block=cfg.ops[end].block
  use p=Proof{}
  g=Guard{=sm cfg st root}
- // Only unique predecessors can contribute. Joins, back edges, possible
- // writes and exhausted work budgets all leave the original conflict intact.
- for _..8:
+ // Count only guards so early exits can add unconditional jumps.
+ // Each step strictly decreases stop within a window of 256 operations.
+ remaining=8
+ while remaining!=0:
   if block==cfg.entry || block>=cfg.blocks.len: break
   incoming=cfg.blocks[block].incoming
-  if incoming==0 || incoming>stop || end-incoming>256: break
+  if incoming==0 || incoming>stop || end-incoming>=256: break
   for i in incoming..stop:
    op=cfg.ops[i]
    if op.block!=block || op.kind==SC_CHECK_SEND: continue
@@ -76,9 +96,12 @@ pkg prove(sm *Sema, cfg const *Scfg, st const *ScfgState, root, a, b uint, indic
   if edge.kind!=SC_EXIT || edge.subkind!=SC_BRANCH || (block!=edge.target && block!=edge.target2): break
   if edge.block>=cfg.blocks.len || cfg.blocks[edge.block].terminator_op!=stop: break
   if edge.target!=edge.target2:
+   remaining--
    if edge.flags!=SC_GUARD || !g._assume(&p,edge.aux,block==edge.target,6): break
    x=p._slot(a); y=p._slot(if a==b: root else: b)
    if x==NO || y==NO || p.facts.contradiction(): break
    if p.facts.proves(x,y,indices): return true
-  block=edge.block
+   start=g._start(edge.aux,edge.block,stop,end)
+   block=start.0; stop=start.1
+  else: block=edge.block
  false

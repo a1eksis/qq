@@ -196,6 +196,59 @@ def check_abi_roundtrip(exe: Path, stage: str, directory: Path) -> list[str]:
     return targets
 
 
+def check_c_header_std_typedefs(exe: Path, directory: Path) -> None:
+    directory.mkdir()
+    (directory / "uint8.qq").write_text("struct t: value int\n", encoding="utf-8")
+    (directory / "INT64.qq").write_text("struct MAX: value int\n", encoding="utf-8")
+    (directory / "dynamic.qq").write_text("struct cast: value int\n", encoding="utf-8")
+    source = directory / "library.qq"
+    source.write_text(
+        "import uint8\nimport INT64\nimport dynamic\n"
+        "struct max_align_t: value int\n"
+        "struct int_least16_t: value int\n"
+        "struct uint_fast32_t: value int\n"
+        "struct rsize_t: value int\n"
+        "struct uintmax_t: value int\n"
+        "struct max_align_t_view: value int\n"
+        "read_records(a: max_align_t, b: int_least16_t, c: uint_fast32_t, d: rsize_t, "
+        "e: uintmax_t, f: uint8.t, g: INT64.MAX, h: dynamic.cast, i: max_align_t_view) int:\n"
+        " a.value + 10*b.value + 100*c.value + 1000*d.value + 10000*e.value + 100000*f.value "
+        "+ 1000000*g.value + 10000000*h.value + 100000000*i.value\n"
+        "intmax_t() int: 7\n"
+        "echo_record(box: max_align_t) -> max_align_t: box\n",
+        encoding="utf-8",
+    )
+    library = directory / "librecords.a"
+    built = run(exe, ["build", "-t", "staticlib", "--emit-header", "-o", str(library), str(source)])
+    assert built.returncode == 0, (exe, built.stdout, built.stderr)
+    header = library.with_suffix(".h").read_text(encoding="utf-8")
+    signature = re.search(r"\bextern int64_t read_records\(([^)]+)\);", header)
+    assert signature, header
+    names = [param.split()[0] for param in signature[1].split(", ")]
+    assert len(set(names)) == len(names) == 9 and names[-1] == "max_align_t_view", header
+    assert " intmax_t(" not in header, header
+    bindings = "\n".join(f"    {name} v{i} = {{ {i + 1} }};" for i, name in enumerate(names))
+    arguments = ", ".join(f"v{i}" for i in range(len(names)))
+    consumer = (
+        '#include "librecords.h"\nint main(void) {\n'
+        f"{bindings}\n"
+        f"    return read_records({arguments}) != 987654321 || echo_record(v0).value != 1;\n"
+        "}\n"
+    )
+    for compiler, std, suffix in (("gcc", "c11", ".c"), ("clang", "c11", ".c"), ("clang++", "c++11", ".cpp")):
+        if not shutil.which(compiler):
+            continue
+        path = directory / ("consumer" + suffix)
+        path.write_text(consumer, encoding="utf-8")
+        binary = directory / ("consumer-" + compiler)
+        subprocess.run([compiler, f"-std={std}", "-Wall", "-Wextra", "-Werror",
+                        path, library, "-lm", "-o", binary], check=True, timeout=60)
+        subprocess.run([binary], check=True, timeout=30)
+    reserved = ("max_align_t", "int_least16_t", "uint_fast32_t", "rsize_t", "uintmax_t", "uint8_t",
+                "INT64_MAX", "dynamic_cast")
+    assert set(names).isdisjoint(reserved), header
+
+
 def check_c_header_names(exe: Path, directory: Path) -> None:
     directory.mkdir()
     (directory / "shapes.qq").write_text("struct Point: x int\n", encoding="utf-8")
@@ -361,6 +414,7 @@ def main() -> None:
                 paths.append(("stage0-dispatch", forwarding))
             for route, compiler in paths:
                 check_c_header_names(compiler, directory / f"header-{route}")
+                check_c_header_std_typedefs(compiler, directory / f"typedef-{route}")
                 tools = check_dll_def_name(compiler, directory / f"dll-{route}")
                 print(f"PASS {route} DLL basename with {', '.join(tools)}")
 

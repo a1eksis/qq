@@ -93,6 +93,17 @@ _push_c_field_name(sm const *Sema, sid, fi uint, b *str.Buf) uses alloc:
   if !used: return
   b.push_byte('_')
 
+// C11 and C++11 headers put these typedefs in the ordinary identifier namespace.
+_header_typedef(s str) bool:
+ if !str.ends_with(s, "_t"): return false
+ if s in "max_align_t","nullptr_t","ptrdiff_t","rsize_t","size_t","wchar_t": return true
+ if s in "int8_t","int16_t","int32_t","int64_t","uint8_t","uint16_t","uint32_t","uint64_t": return true
+ if s in "int_least8_t","int_least16_t","int_least32_t","int_least64_t","uint_least8_t","uint_least16_t","uint_least32_t","uint_least64_t": return true
+ if s in "int_fast8_t","int_fast16_t","int_fast32_t","int_fast64_t","uint_fast8_t","uint_fast16_t","uint_fast32_t","uint_fast64_t": return true
+ s in "intmax_t","intptr_t","uintmax_t","uintptr_t"
+
+_header_name_reserved(s str) bool: bad_name(s) || reserved_ty(s) || _header_typedef(s)
+
 _assign_sname(c *_PlanCtx, sid uint) uses alloc mem:
  si = c.sm.structs[sid]; sp = &c.sm.ctx.sp
  prefix = if si.module == 0 || si.module >= c.sm.ctx.mods.len: "" else: c.sm.ctx.mods[si.module].name
@@ -102,13 +113,14 @@ _assign_sname(c *_PlanCtx, sid uint) uses alloc mem:
   prefix=join_u(sp,join3(sp,"std_",prefix[4..],"_"),suffix)
  base = if prefix.len == 0: si.name else: join3(sp,prefix,"_",si.name)
  c.s_names[sid] = base
- if !c.used_sn.has(base): c.used_sn.set(base, sid + 1)
+ if !c.used_sn.has(base) && !_header_name_reserved(base): c.used_sn.set(base, sid + 1)
 
 _finish_sname(c *_PlanCtx, sid uint) uses alloc mem:
  base = c.s_names[sid]
  if (c.used_sn.get(base) ?? 0) == sid + 1: return
  sp = &c.sm.ctx.sp
  nm = join_u(sp, join2(sp, base, "_"), sid)
+ if _header_name_reserved(nm): nm = join2(sp, "qq_abi_", nm)
  while c.used_sn.has(nm): nm = join2(sp, nm, "_")
  c.used_sn.set(nm, sid + 1)
  c.s_names[sid] = nm
@@ -176,7 +188,7 @@ build_plan(sm *Sema) AbiPlan uses alloc mem:
  }
  for fid..sm.fns.len:
   f = sm.fns[fid]
-  if !bk_util.exportable(&f) || bad_name(f.name) || reserved_ty(f.name):
+  if !bk_util.exportable(&f) || _header_name_reserved(f.name):
    continue
   if !abi.ok(sm, f.ret, true): continue
   ok = true

@@ -102,6 +102,7 @@ pub(crate) struct Vm<'a> {
     pub(crate) res: RunResult,
     streams: [Vec<u8>; 2],
     stream: bool,
+    stdin: Option<File>,
 }
 
 struct Frame {
@@ -144,7 +145,7 @@ impl<'a> Vm<'a> {
             heap_base: heap_off, heap_end, heap_live: Vec::new(), sp,
             allow_os, live: HashMap::new(), free_list: Vec::new(), files: HashMap::new(),
             socks: HashMap::new(), next_sync: 1, start: Instant::now(), res: RunResult::default(),
-            streams: Default::default(), stream: false,
+            streams: Default::default(), stream: false, stdin: None,
         })
     }
 
@@ -387,8 +388,9 @@ impl<'a> Vm<'a> {
             ReadFd => {
                 self.require_os()?;
                 let (fd, r) = (arg(0) as i64, self.slice_range(arg(1), arg(2))?);
-                if fd < 3 { return Some(u64::MAX); }
+                if fd < 3 && !(fd == 0 && self.stream) { return Some(u64::MAX); }
                 self.check_write(r.start, r.len())?;
+                if fd == 0 { return Some(crate::interp_rt::read_stdin(&mut self.stdin, &mut self.mem[r])); }
                 if fd >= SOCK_FD_BASE { return Some(self.rt_sock_read(fd, r)); }
                 Some(self.files.get_mut(&fd).and_then(|f| f.read(&mut self.mem[r]).ok()).map_or(u64::MAX, |k| k as u64))
             }

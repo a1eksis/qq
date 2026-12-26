@@ -11,7 +11,9 @@ use std::process::{Command, Stdio};
 
 mod clock;
 mod heap;
+mod stdin;
 pub(crate) use clock::clock_ms;
+pub(crate) use stdin::read_stdin;
 
 pub(crate) enum GuestSock {
     Listener(TcpListener),

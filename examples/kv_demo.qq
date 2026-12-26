@@ -42,7 +42,9 @@ run_demo(path str, n, lookups uint) (word, uint, uint)!DemoErr uses alloc io:
    crc = bytes.crc32(db.get(ks[idx]) ?? "", crc)
   for i..half: db.del(ks[i * 2])? else corrupt
   wal_before = db.stats().wal_bytes; db.compact()?; wal_after = db.stats().wal_bytes
-  db.len() == n - half && db.stats().dead_bytes == 0 && wal_after < wal_before else corrupt
+  // A one-key run deletes nothing, so compaction can preserve the log size.
+  wal_ok = if half == 0: wal_after <= wal_before else: wal_after < wal_before
+  db.len() == n - half && db.stats().dead_bytes == 0 && wal_ok else corrupt
  db2 = kv.open_strict(path)?
  db2.len() == n - half && db2.stats().truncated_tail_bytes == 0 else corrupt
  out_ks = vec.new<str.Buf>(); db2.keys_with_prefix("key_", &out_ks)
@@ -91,6 +93,12 @@ test "kv_demo end-to-end persistence, compaction, and checksum":
  crc1, b1, a1 = run_demo(path, 100, 1000)?
  crc2, b2, a2 = run_demo(path, 100, 1000)?
  assert(crc1 == crc2 && b1 == b2 && a1 == a2 && a1 < b1 && !fs.exists(path))
+
+test "kv_demo compacts and reopens a single live key":
+ path = fs.temp_file_path("qq_kv_single_")?
+ crc, before, after = run_demo(path, 1, 1)?
+ // Check the value from the lookup, then the key and value from the reopened log.
+ assert(crc == 0x460f8515 && before > 0 && before == after && !fs.exists(path))
 
 test "kv_demo leaves an occupied path alone":
  pb = fs.temp_file_path("qq_kv_taken_")?

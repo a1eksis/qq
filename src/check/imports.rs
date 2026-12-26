@@ -51,7 +51,8 @@ impl Checker<'_> {
                 // In-memory modules can be supplied by name, never by an unrelated path's stem.
                 if imp.target.is_none() { imp.target = self.mod_names.get(&imp.path).copied(); }
                 let Some(tmi) = imp.target else {
-                    self.diags.error("E108", imp.span, format!("unknown module '{}'", imp.path));
+                    let msg = self.unknown_module(&imp.path);
+                    self.diags.error("E108", imp.span, msg);
                     continue;
                 };
                 self.mod_aliases[mi].insert(alias.to_string(), tmi);

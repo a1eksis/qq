@@ -312,6 +312,7 @@ fn load_inputs_for(files: &[PathBuf], trusted_std: Option<&Path>, timings: Optio
     if modules.iter().any(|m| m.has_pkg) {
         assign_origins(&mut modules, &sm, std_canon.as_deref(), &origins, &search.packages);
     }
+    sm.sdk_dir = std_canon;
     let prog = Program { arena, modules };
     // A recovered syntax tree can produce spurious type errors and conflicting edits.
     let owners = super::pkg_policy::inspect(&prog, &sm, manifest.as_ref(), &search.packages, &seen_paths, &mut diags);

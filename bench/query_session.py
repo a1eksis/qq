@@ -172,6 +172,18 @@ def check_import_targets(qq, cwd):
             else:
                 assert result["errors"][0]["code"] == "E108"
 
+        # A new SDK spelling candidate changes the hint even when the import stays unresolved.
+        entry.write_text("import std/amunt\nmain(): _=1\n")
+        ambiguous = sdk / "amont.qq"
+        for added, hint in ((False, "try 'std/amount'"), (True, "list modules with 'qq std'"),
+                            (False, "try 'std/amount'")):
+            if added:
+                ambiguous.write_text("remote() uint: 7\n")
+            else:
+                ambiguous.unlink(missing_ok=True)
+            result = same(query, "c", "c")
+            assert not result["ok"] and result["errors"][0]["msg"] == f"unknown module 'std/amunt' ({hint})"
+
     # A literal CLI path takes precedence over an SDK fallback on each request.
     (cwd / "std").mkdir()
     for arg in ("std/amount", "std/amount.qq"):

@@ -99,6 +99,7 @@ impl SourceFile {
 #[derive(Default)]
 pub struct SourceMap {
     pub files: Vec<SourceFile>,
+    pub(crate) sdk_dir: Option<PathBuf>,
 }
 
 impl SourceMap {

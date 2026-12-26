@@ -75,6 +75,22 @@ main():
     ],
     Case("peer_explicit", "cap", "check", "err:E108", "import a\nget(a str) uint: a.len\n",
          extra_files=(("a.qq", "bad() uint: loaded_peer\n"),), must_contain=("loaded_peer",), selfhost_strict=True),
+    Case("std_import_hint_unique", "cap", "check", "err:E108",
+         "import std/collectons as heaps\nf() uses alloc { use h=heaps.min_heap_u64() }\n",
+         must_contain=("error[E108]: unknown module 'std/collectons' (try 'std/collections')",),
+         selfhost_strict=True),
+    Case("std_import_hint_repaired", "cap", "check", "pass",
+         "import std/collections as heaps\nf() uses alloc { use h=heaps.min_heap_u64() }\n",
+         selfhost_strict=True),
+    Case("std_import_hint_ambiguous", "cap", "check", "err:E108",
+         "import std/sotr\nf(): _=1\n",
+         must_contain=("unknown module 'std/sotr' (list modules with 'qq std')",),
+         must_not_contain_re=r"try 'std/", selfhost_strict=True),
+    Case("std_import_hint_local", "cap", "check", "err:E108",
+         "import lib/collectons\nf(): _=1\n",
+         extra_files=(("lib/collections.qq", "num() uint: 1\n"),),
+         must_contain=("unknown module 'lib/collectons'",),
+         must_not_contain_re=r"qq std|try 'std/", selfhost_strict=True),
     # Use the public SDK name even when both fs and std_fs are already taken.
     Case("std_hint_collision", "cap", "check", "err:E108", """import user/fs as local
 import user/std_fs as other

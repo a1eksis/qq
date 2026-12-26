@@ -3,6 +3,41 @@ use super::collect::Checker;
 use super::fx::{FnCtx, ImplicitField, NO_TY};
 use super::*;
 
+fn sdk_segment(s: &str) -> bool {
+    s.as_bytes().first().is_some_and(u8::is_ascii_alphabetic)
+        && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
+fn sdk_module_near(base: &std::path::Path, sub: &str) -> Option<String> {
+    let (parent, leaf) = sub.rsplit_once('/').map_or((None, sub), |(p, l)| (Some(p), l));
+    let leaf = leaf.strip_suffix(".qq").unwrap_or(leaf);
+    if !sdk_segment(leaf) { return None; }
+
+    let mut dir = base.to_path_buf();
+    if let Some(parent) = parent {
+        for part in parent.split('/') {
+            if !sdk_segment(part) { return None; }
+            dir.push(part);
+            if !std::fs::symlink_metadata(&dir).ok()?.is_dir() { return None; }
+        }
+    }
+    let mut choice = Choice::new(leaf);
+    for entry in std::fs::read_dir(dir).ok()?.flatten() {
+        let name = entry.file_name();
+        if let Some(stem) = name.to_str().and_then(|s| s.strip_suffix(".qq"))
+            && sdk_segment(stem) && entry.file_type().is_ok_and(|t| t.is_file())
+        {
+            choice.add(stem);
+            if choice.ambiguous { return None; }
+        }
+    }
+    let hit = choice.hit?;
+    Some(match parent {
+        Some(p) => format!("std/{p}/{hit}"),
+        None => format!("std/{hit}"),
+    })
+}
+
 fn near(a: &str, b: &str) -> bool {
     let (a, b) = (a.as_bytes(), b.as_bytes());
     if a.len() < 3 || a.len().abs_diff(b.len()) > 1 { return false; }
@@ -83,12 +118,23 @@ impl Checker<'_> {
 
     pub(super) fn std_name(&self, mi: usize) -> Option<&str> {
         let name = self.std_source(self.modules.get(mi)?)?;
-        name.split('/').all(|s| s.as_bytes().first().is_some_and(u8::is_ascii_alphabetic)
-            && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')).then_some(name)
+        name.split('/').all(sdk_segment).then_some(name)
     }
 
     pub(super) fn std_hint(module: Option<&str>, msg: &mut String) {
         if let Some(name) = module { msg.push_str(&format!(" (see 'qq std {name}')")); }
+    }
+
+    pub(super) fn unknown_module(&self, path: &str) -> String {
+        let mut msg = format!("unknown module '{path}'");
+        if let Some(sub) = path.strip_prefix("std/") {
+            if let Some(hit) = self.sm.sdk_dir.as_deref().and_then(|base| sdk_module_near(base, sub)) {
+                msg.push_str(&format!(" (try '{hit}')"));
+            } else {
+                msg.push_str(" (list modules with 'qq std')");
+            }
+        }
+        msg
     }
 
     // A new qualifier can load a local peer before a transitive SDK import.

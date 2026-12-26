@@ -74,6 +74,49 @@ struct Choice: want, hit str, ambiguous bool
 
 _needs_guide(c Choice) bool: (c.hit.len==0 || c.ambiguous) && !pool.is_priv(c.want)
 
+_sdk_segment(s str) bool:
+ if s.len==0 || pool.is_priv(s) || !str.is_alpha(s[0]): return false
+ for b in s: if !str.is_alnum(b): return false
+ true
+
+_sdk_module_near(msg *Buf,base,sub str) bool uses alloc io:
+ parent=""; leaf=sub
+ if slash=str.last_index_of_byte(sub,'/'):
+  parent=sub[..slash]; leaf=sub[slash+1..]
+  if parent.len==0: return false
+ leaf=str.strip_suffix(leaf,".qq")
+ if !_sdk_segment(leaf): return false
+ use dir=str.buf_from(base)
+ if parent.len>0:
+  for p in str.split(parent,"/"):
+   if !_sdk_segment(p): return false
+   dir.push_byte('/'); dir.push(p)
+   if fs.path_kind(dir.as_str())!=fs.PK_DIR: return false
+ use entries=fs.list_dir(dir.as_str()) !_: return false
+ c=Choice{want=leaf}
+ for i..entries.len():
+  if entries.kind(i)!=fs.PK_FILE: continue
+  name=entries.name(i)
+  if !str.ends_with(name,".qq"): continue
+  stem=name[..name.len-3]
+  if !_sdk_segment(stem): continue
+  c=_add(c,stem)
+  if c.ambiguous: return false
+ if c.hit.len==0: return false
+ msg.push(" (try 'std/")
+ if parent.len>0 { msg.push(parent); msg.push_byte('/') }
+ msg.push(c.hit); msg.push("')")
+ true
+
+unknown_module(ctx *Ctx,ip str) str uses alloc mem io:
+ msg=f"unknown module '{ip}'"
+ if str.starts_with(ip,"std/"):
+  use paths=pool.pool_new()
+  sdk=load.find_trusted_std_dir(&paths)
+  root=if sdk.len>0: pkg_cache.canon(&paths,sdk) else: ""
+  if root.len==0 || !_sdk_module_near(&msg,root,ip[4..]): msg.push(" (list modules with 'qq std')")
+ ctx.sp.take(&msg)
+
 // Import aliases and loader suffixes can differ from the SDK path.
 pkg std_name(ctx *Ctx,mi uint) str:
  if !safety_util.is_std_mod(ctx,mi): return ""
@@ -82,9 +125,7 @@ pkg std_name(ctx *Ctx,mi uint) str:
  path=ctx.files[file].sdk_name
  if !str.starts_with(path,"std/"): return ""
  nm=str.strip_suffix(path[4..],".qq")
- for part in str.split(nm,"/"):
-  if part.len==0 || pool.is_priv(part) || !str.is_alpha(part[0]): return ""
-  for b in part: if !str.is_alnum(b): return ""
+ for part in str.split(nm,"/"): if !_sdk_segment(part): return ""
  nm
 
 // Close the quoted name, adding the public API command when available.

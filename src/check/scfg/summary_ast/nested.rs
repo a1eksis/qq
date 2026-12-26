@@ -3,9 +3,60 @@ use super::*;
 
 impl Walk<'_> {
     pub(super) fn closure_mask(&mut self, id: ExprId) -> Mask {
+        if let Some(ExprRes::Closure { thunk, captures }) = self.c.expr_res.get(&id) {
+            let base = self.c.fns[thunk.0 as usize].params.len() + 1;
+            for (i, (name, outer, receiver)) in captures.iter().enumerate() {
+                if outer.is_none() && !receiver && let Some(local) = self.locals.iter().rposition(|(n, ..)| n == name) {
+                    self.origins.capture(thunk.0, (base + i) as u32, local);
+                }
+            }
+        }
         let mut m = EMPTY;
         m.6 = self.origins.single(id.0, 0);
         m
+    }
+
+    fn capture_mask(&mut self, fid: u32, slot: u32, (_, outer, receiver): &(String, Option<usize>, bool)) -> Mask {
+        if let Some(j) = outer { self.param_mask(self.sig.params.len() + j + 1) }
+        else if *receiver { SELF }
+        else { self.origins.captured(fid, slot).map_or(EMPTY, |i| self.locals[i].1) }
+    }
+
+    // Only inline projections change the contents of the captured binding.
+    // A pointer or slice load redirects the write to separate storage.
+    fn inline_capture(&self, mut id: ExprId) -> bool {
+        loop {
+            match self.c.program.arena.exprs.get(id.0 as usize).map(|e| &e.0) {
+                Some(Expr::Field { base, .. }) if matches!(self.c.types.get(self.c.ty_of(*base)), Ty::Struct(_)) => id = *base,
+                Some(Expr::Index { base, .. }) if matches!(self.c.types.get(self.c.ty_of(*base)), Ty::Array { .. }) => id = *base,
+                _ => return matches!(self.c.expr_res.get(&id), Some(ExprRes::Capture(..))),
+            }
+        }
+    }
+
+    // A captured local can receive a view that is used after the call.
+    // A store through a captured pointer leaves the pointer binding intact.
+    fn capture_store(&mut self, fid: u32, slot: u32, cap: &(String, Option<usize>, bool), src: Mask) {
+        let dst = self.capture_mask(fid, slot, cap);
+        let mut direct = false;
+        let mut through = false;
+        for write in &self.sum.capture_writes[fid as usize] {
+            if write.slot != slot { continue; }
+            if write.store && self.inline_capture(ExprId(write.expr)) { direct = true; }
+            else { through = true; }
+        }
+        if direct && let Some(local) = self.origins.captured(fid, slot) {
+            let current = &mut self.locals[local].1;
+            *current = join(*current, src, &mut self.origins);
+            if !through { return; }
+        }
+        self.add_edges(dst, src);
+    }
+
+    // New edges append after the indexed prefix. Read each by value to avoid copying the entire row.
+    fn thunk_edges(&self, fid: u32) -> std::ops::Range<usize> {
+        let edges = &self.sum.stores[..self.sum.indexed_stores];
+        edges.partition_point(|e| e.fid < fid)..edges.partition_point(|e| e.fid <= fid)
     }
 
     // A capture is a hidden argument of the thunk. Translate it back to the
@@ -23,14 +74,24 @@ impl Walk<'_> {
             let summary = self.sum.fns[thunk.0 as usize];
             let base = self.c.fns[thunk.0 as usize].params.len() + 1;
             self.cur.glob_mut |= summary.glob_mut;
-            for (i, (name, outer, receiver)) in captures.iter().enumerate() {
-                let m = if let Some(j) = outer { self.param_mask(self.sig.params.len() + j + 1) }
-                    else if *receiver { SELF }
-                    else { self.named(name) };
+            // A callback may write one capture through another, even with no explicit arguments.
+            if captures.len() > 1 {
+                for i in self.thunk_edges(thunk.0) {
+                    let e = self.sum.stores[i];
+                    if (e.dst_slot as usize) < base || (e.src_slot as usize) < base { continue; }
+                    let Some(d) = captures.get(e.dst_slot as usize - base) else { continue };
+                    let Some(s) = captures.get(e.src_slot as usize - base) else { continue };
+                    let mut src = self.capture_mask(thunk.0, e.src_slot, s);
+                    if e.arena_src { src = self.arena_mask(src); }
+                    self.capture_store(thunk.0, e.dst_slot, d, src);
+                }
+            }
+            for (i, cap) in captures.iter().enumerate() {
+                let m = self.capture_mask(thunk.0, (base + i) as u32, cap);
                 let effect = self.sum.slot_facts(summary, base + i);
                 let mut flags = effect.write_flags();
                 if effect.close_p { flags |= MUTATE; }
-                if outer.is_some() && flags != 0 {
+                if cap.1.is_some() && flags != 0 {
                     // An outer capture is the same binding in the nested thunk.
                     let row = thunk.0 as usize;
                     for j in 0..self.sum.capture_writes[row].len() {
@@ -62,7 +123,7 @@ impl Walk<'_> {
         result
     }
 
-    // Propagate explicit argument stores into captures of an invoked concrete closure.
+    // Map stores between a visible argument and a captured binding in either direction.
     pub(super) fn nested_stores(&mut self, lambdas: Sources, actuals: &[(usize, Mask, u64, ExprId)]) {
         if lambdas == NONE || actuals.is_empty() { return; }
         let ids: Vec<_> = self.origins.get(lambdas).iter().map(|&(id, _)| id).collect();
@@ -70,22 +131,20 @@ impl Walk<'_> {
             let Some(ExprRes::Closure { thunk, captures }) = self.c.expr_res.get(&ExprId(raw)) else { continue };
             let par_n = self.c.fns[thunk.0 as usize].params.len();
             let base = par_n + 1;
-            let indexed = &self.sum.stores[..self.sum.indexed_stores];
-            let start = indexed.partition_point(|e| e.fid < thunk.0);
-            let end = indexed.partition_point(|e| e.fid <= thunk.0);
-            let edges: Vec<_> = indexed[start..end].to_vec();
-            for e in edges {
-                if (e.dst_slot as usize) < base || e.src_slot < 2 || e.src_slot as usize > par_n { continue; }
-                let Some((name, outer, receiver)) = captures.get(e.dst_slot as usize - base) else { continue };
-                let dst = if let Some(j) = outer { self.param_mask(self.sig.params.len() + j + 1) }
-                    else if *receiver { SELF }
-                    else { self.named(name) };
-                let arg_slot = (e.src_slot - 1) as usize;
-                let mut src = EMPTY;
+            for i in self.thunk_edges(thunk.0) {
+                let e = self.sum.stores[i];
+                let (dst, src) = (e.dst_slot as usize, e.src_slot as usize);
+                let (arg, cap) = if dst >= base { (src, dst) } else { (dst, src) };
+                if arg < 2 || arg > par_n || cap < base { continue; }
+                let Some(capture) = captures.get(cap - base) else { continue };
+                let mut actual = EMPTY;
                 for &(slot, m, _, _) in actuals {
-                    if slot == arg_slot { src = join(src, m, &mut self.origins); }
+                    if slot == arg - 1 { actual = join(actual, m, &mut self.origins); }
                 }
-                if (dst.0 | dst.1) != 0 && (src.0 | src.1) != 0 { self.add_edges(dst, src); }
+                let mut src = if dst >= base { actual } else { self.capture_mask(thunk.0, e.src_slot, capture) };
+                if e.arena_src { src = self.arena_mask(src); }
+                if dst >= base { self.capture_store(thunk.0, e.dst_slot, capture, src); }
+                else { self.add_edges(actual, src); }
             }
         }
     }

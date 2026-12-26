@@ -13,6 +13,50 @@ pkg bind_mask(w *SumWalk, vid uint, value SumMask, whole bool=true) uses alloc:
  if w.depth==1 { prev.lambdas=SlotRange{}; if whole: prev.globals=SlotRange{} }
  next=sum_join(w,prev,value); w.loc[vid]=next
 
+_capture_mask(w *SumWalk,cp CapItem) SumMask uses alloc:
+ if cp.outer_cap!=NO: return param_mask(w,w.sm.fns[w.fid].par_n+cp.outer_cap+1)
+ if cp.is_self: return sum_self()
+ if cp.outer_lid<w.loc.len: w.loc[cp.outer_lid] else: SumMask{}
+
+// Only inline projections change the contents of the captured binding.
+// A pointer or slice load redirects the write to separate storage.
+_inline_capture(sm *Sema,id uint) bool:
+ while id<sm.ctx.exprs.len && id<sm.einfo.len:
+  e=sm.ctx.exprs[id]
+  if e.kind!=EK_FIELD && e.kind!=EK_INDEX: return sm.einfo[id].rk==RK_CAPTURE
+  if e.a>=sm.einfo.len || sm.einfo[e.a].ty>=sm.tys.len: return false
+  k=sm.tys[sm.einfo[e.a].ty].kind
+  if (if e.kind==EK_FIELD: k!=K_STRUCT else: k!=K_ARRAY): return false
+  id=e.a
+ false
+
+// A captured local can receive a view that is used after the call.
+// A store through a captured pointer leaves the pointer binding intact.
+_capture_store(w *SumWalk,fid,slot uint,cp CapItem,src SumMask) uses alloc:
+ dst=_capture_mask(w,cp)
+ direct=false; through=false
+ for i..w.sum.capture_writes[fid].len:
+  write=w.sum.capture_writes[fid][i]
+  if write.slot!=slot: continue
+  if write.store && _inline_capture(w.sm,write.expr): direct=true
+  else: through=true
+ if direct && cp.outer_cap==NO && !cp.is_self && cp.outer_lid<w.loc.len:
+  next=sum_join(w,w.loc[cp.outer_lid],src); w.loc[cp.outer_lid]=next
+  if !through: return
+ add_store_edges(w,dst,src,NO,NO,NO,NO,false)
+
+// A callback may write one capture through another, even with no explicit arguments.
+_capture_stores(w *SumWalk,ei ExprInfo,base uint) uses alloc:
+ fid=ei.r1
+ if ei.r4<2 || fid>=w.sum.store_n.len: return
+ start=w.sum.store_s[fid]; n=w.sum.store_n[fid]
+ for i..n:
+  e=w.sum.stores[start+i]
+  if e.dst_slot<base || e.src_slot<base || e.dst_slot-base>=ei.r4 || e.src_slot-base>=ei.r4: continue
+  src=_capture_mask(w,w.sm.caps[ei.r3+e.src_slot-base])
+  if e.arena_src: src=arena_mask(w,src)
+  _capture_store(w,fid,e.dst_slot,w.sm.caps[ei.r3+e.dst_slot-base],src)
+
 // A capture is a hidden argument of the thunk. Translate it back to the
 // caller's slots only if the callback runs, including forwarded invocations.
 pkg invoke(w *SumWalk, lambdas SlotRange) SumMask uses alloc:
@@ -25,9 +69,10 @@ pkg invoke(w *SumWalk, lambdas SlotRange) SumMask uses alloc:
   if ei.rk!=RK_CLOSURE: continue
   fid=ei.r1; cs=w.sum.fns[fid]; base=sm.fns[fid].par_n+1
   w.cur.glob_mut|=cs.glob_mut
+  _capture_stores(w,ei,base)
   for i..ei.r4:
    cp=sm.caps[ei.r3+i]
-   m=if cp.outer_cap!=NO: param_mask(w,sm.fns[w.fid].par_n+cp.outer_cap+1) elif cp.is_self: sum_self() elif cp.outer_lid<w.loc.len: w.loc[cp.outer_lid] else: SumMask{}
+   m=_capture_mask(w,cp)
    effect=slot_facts(w.sum,cs,base+i)
    flags=effect.write_flags()
    if effect.close_p: flags|=SLOT_MUTATE
@@ -55,7 +100,7 @@ pkg invoke(w *SumWalk, lambdas SlotRange) SumMask uses alloc:
     if effect.ret_a { a=arena_mask(w,m); result=sum_join(w,result,a) }
  result
 
-// Propagate explicit argument stores into captures of an invoked concrete closure.
+// Map stores between a visible argument and a captured binding in either direction.
 pkg invoke_stores(w *SumWalk, lambdas SlotRange, act_sl const *Vec<uint>, act_m const *Vec<SumMask>) uses alloc:
  if lambdas.end==0 || act_sl.len==0: return
  sm=w.sm
@@ -65,14 +110,15 @@ pkg invoke_stores(w *SumWalk, lambdas SlotRange, act_sl const *Vec<uint>, act_m 
   fid=ei.r1; par_n=sm.fns[fid].par_n; base=par_n+1
   if fid>=w.sum.store_n.len || w.sum.store_n[fid]==0: continue
   ss=w.sum.store_s[fid]; sn=w.sum.store_n[fid]
-  use edges=vec.new<ScfgStoreEdge>()
-  for si in ss..ss+sn: edges.push(w.sum.stores[si])
-  for e in edges:
-   if e.dst_slot<base || e.src_slot<2 || e.src_slot>par_n: continue
-   ci=e.dst_slot-base
-   if ci>=ei.r4: continue
-   cp=sm.caps[ei.r3+ci]
-   dst=if cp.outer_cap!=NO: param_mask(w,sm.fns[w.fid].par_n+cp.outer_cap+1) elif cp.is_self: sum_self() elif cp.outer_lid<w.loc.len: w.loc[cp.outer_lid] else: SumMask{}
-   arg_slot=e.src_slot-1; src=SumMask{}
-   for ai..act_sl.len { if act_sl[ai]==arg_slot: src=sum_join(w,src,act_m[ai]) }
-   if (dst.b | dst.a)!=0 && (src.b | src.a)!=0: add_store_edges(w, dst, src, NO, NO, NO, NO, false)
+  for si in ss..ss+sn:
+   e=w.sum.stores[si]
+   arg=if e.dst_slot>=base: e.src_slot else: e.dst_slot
+   cap=if e.dst_slot>=base: e.dst_slot else: e.src_slot
+   if arg<2 || arg>par_n || cap<base || cap-base>=ei.r4: continue
+   cp=sm.caps[ei.r3+cap-base]
+   actual=SumMask{}
+   for ai..act_sl.len { if act_sl[ai]==arg-1: actual=sum_join(w,actual,act_m[ai]) }
+   src=if e.dst_slot>=base: actual else: _capture_mask(w,cp)
+   if e.arena_src: src=arena_mask(w,src)
+   if e.dst_slot>=base: _capture_store(w,fid,e.dst_slot,cp,src)
+   else: add_store_edges(w,actual,src,NO,NO,NO,NO,false)

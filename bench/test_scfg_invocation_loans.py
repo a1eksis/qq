@@ -50,6 +50,32 @@ main() uint uses state:
     ):
         yield replace(nested, name=f"global_{name}", code=global_case + " " + body + "\n", expected=expected), sites
 
+    # A captured destination can receive another capture or a visible argument.
+    for name, body, escapes in (
+        ("nested_store", "w Fn() = || { *out=x }; w()", True),
+        ("forward_store", "w Fn() = || { *out=x }; invoke(w)", True),
+        ("callback_argument", "w Fn(*str) = |p| { *p=x }; w(out)", True),
+        ("capture_copy", 'y=""; w Fn() = || { y=x }; w(); *out=y', True),
+        ("shadow_dest", 'y=""; w Fn() = || { y=x }; for y..1 { w() }; *out=y', True),
+        ("shadow_source", 'w Fn() = || { *out=x }; for x..1 { invoke(w) }', True),
+        ("shadow_before", 'y=""; w Fn() = || { y=x }; z=y; for y..1 { w() }; *out=z', False),
+        ("capture_field", 'y=View{""}; w Fn() = || { y.s=x }; w(); *out=y.s', True),
+        ("capture_index", 'y=[""]; w Fn() = || { y[0]=x }; w(); *out=y[0]', True),
+        ("copy_before", 'y=""; w Fn() = || { y=x }; z=y; w(); *out=z', False),
+        ("unused_store", 'y=""; w Fn() = || { y=x }; _=w; *out=y', False),
+        ("reader_store", 'w Fn() = || { *out="ok"; _=x.len }; w()', False),
+    ):
+        code = f"""struct View: s str
+invoke(f Fn()): f()
+sink(out *str,x str):
+ {body}
+run(out *str):
+ buf byte[2]=[65,66]
+ sink(out,buf as str)
+"""
+        yield replace(nested, name=name, code=code, expected="err:E122" if escapes else "pass"), (
+            ((7, 2), (7, 11), (7, 2)) if escapes else None)
+
     # A helper can write a parameter before returning a view of its new contents.
     fresh = """struct Buffer: data uint[2]
 struct Read: value const []uint

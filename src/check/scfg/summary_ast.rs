@@ -156,6 +156,7 @@ impl Walk<'_> {
         let scope = self.locals.len();
         for name in names { self.locals.push((name, value, false)); }
         let out = self.stmts(body, result);
+        self.origins.leave_scope(scope);
         self.locals.truncate(scope);
         out
     }
@@ -425,6 +426,7 @@ impl Walk<'_> {
             }
         }
         self.depth -= 1;
+        self.origins.leave_scope(scope);
         self.locals.truncate(scope);
         last
     }

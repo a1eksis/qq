@@ -172,9 +172,25 @@ pub(in crate::check::scfg) struct Sources(u32, u32);
 pub(in crate::check::scfg) const NONE: Sources = Sources(0, 0);
 
 #[derive(Default)]
-pub(in crate::check::scfg) struct Origins(Vec<(u32, u16)>);
+pub(in crate::check::scfg) struct Origins(Vec<(u32, u16)>, Vec<Captured>);
+
+struct Captured { thunk: u32, slot: u32, local: usize }
 
 impl Origins {
+    // A closure refers to the local visible at its definition, even when
+    // the invocation is nested under another binding with the same spelling.
+    pub fn capture(&mut self, thunk: u32, slot: u32, local: usize) {
+        self.1.push(Captured { thunk, slot, local });
+    }
+
+    pub fn captured(&self, thunk: u32, slot: u32) -> Option<usize> {
+        self.1.iter().rev().find(|c| c.thunk == thunk && c.slot == slot).map(|c| c.local)
+    }
+
+    pub fn leave_scope(&mut self, scope: usize) {
+        self.1.retain(|c| c.local < scope);
+    }
+
     pub fn param(&mut self, slot: usize) -> Sources {
         if slot < 63 { return NONE; }
         self.single(slot as u32, BORROW)

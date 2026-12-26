@@ -62,8 +62,26 @@ pkg emit_chk_idx(g *XGen, ex Expr, ty, dst uint) uses alloc mem:
  else { fp_addr(g, R10, d); add_const(g, R10, R10, esz); g.a.store(R10, 0, RCX, tnb) }
  g.a.patch_here(j_oob); fp_addr(g, RAX, d)
 
+// Both the view and the lower bound are already in registers. A plain
+// local read needs no snapshot before the bounds comparison.
+_try_pinned_byte_suffix(g *XGen, eid uint, ex Expr, ty, d uint) bool:
+ if !g.release || g.debug || ex.b == NO || ex.c != NO: return false
+ sm = g.sm; base = sm.einfo[ex.a]; lo = sm.einfo[ex.b]
+ if sm.ctx.exprs[ex.a].kind != EK_IDENT || base.rk != tys.RK_LOCAL || !x64_sroa.is_sp_param(g, base.r1): return false
+ if sm.ctx.exprs[ex.b].kind != EK_IDENT || lo.rk != tys.RK_LOCAL || lo.ty != tys.T_U64 || sm.ty_size(sm.elem_ty(ty)) != 1: return false
+ if drop_plan.expr_acts(sm, ex.a).1 != 0 || drop_plan.has_temp(sm, ex.a): return false
+ ptr = g.loc_reg[g.sp_ptr[base.r1]]; size = g.loc_reg[g.sp_len[base.r1]]; start = x64_reg.pinned_read(g, ex.b)
+ if ptr == 0 || size == 0 || start == 0: return false
+ if !g.unchecked && !is_elid(g, eid) { g.a.cmp(start, size); trap_if(g, CC_A, 5, x64_bt.LO, eid) }
+ g.a.lea_idx(RDX, ptr, start, 0, 0)
+ g.a.mov_rr(RAX, size); g.a.sub(RAX, start)
+ st64_fp(g, RDX, d); st64_fp(g, RAX, d - 8)
+ fp_addr(g, RAX, d)
+ true
+
 pkg emit_slice(g *XGen, eid uint, ex Expr, ty, dst uint) uses alloc mem:
  d = if dst != 0: dst else: alloc_tmp(g, 16, 8)
+ if _try_pinned_byte_suffix(g, eid, ex, ty, d): return
  bt = g.sm.einfo[ex.a].ty; bty = g.sm.tys[bt]; is_vb = g.sm.vec_buf_elem(bt) != NO
  whole = ex.b == NO && ex.c == NO
  ps = if whole: d else: alloc_tmp(g, 8, 8)

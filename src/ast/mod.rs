@@ -77,6 +77,7 @@ pub struct ImportDecl {
     pub alias: Option<String>,
     /// Optional unqualified import items (`import mod.*` or `import mod: A, B`).
     pub items: ImportItems,
+    pub reexport: bool,
     pub span: Span,
 }
 

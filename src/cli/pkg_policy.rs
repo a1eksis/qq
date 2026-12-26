@@ -6,6 +6,7 @@ use crate::check::{Builtin, Checked};
 use crate::span::{DiagBag, FileId, SourceMap, Span};
 use crate::types::Effects;
 
+mod forward;
 mod scan;
 use crate::{lexer, parser};
 use std::cell::OnceCell;
@@ -155,6 +156,7 @@ fn nodes<T>(arena: &[(T, Span)], file: FileId) -> impl Iterator<Item = (usize, &
 // parse only the requested SDK module and never follow its imports.
 struct Sdk<'a> {
     modules: &'a [Module],
+    forwarding: forward::Index<'a>,
     root: OnceCell<Option<PathBuf>>,
     parsed: HashMap<String, Option<HashMap<String, u8>>>,
 }
@@ -192,9 +194,15 @@ impl Sdk<'_> {
     // None means the import does not export this name. An unresolved wildcard
     // import must not silence a builtin effect. Explicit or qualified imports
     // leave that decision to the type checker.
-    fn member(&mut self, imp: &ImportDecl, name: &str) -> Option<u8> {
-        let unresolved = (!matches!(imp.items, ImportItems::All)).then_some(0);
-        let Some(stem) = imp.path.strip_prefix("std/") else { return unresolved };
+    fn member(&mut self, imp: Option<&ImportDecl>, path: &str, name: &str) -> Option<u8> {
+        let unresolved = (!imp.is_some_and(|i| matches!(i.items, ImportItems::All))).then_some(0);
+        let source;
+        let imp = if let Some(i) = imp.filter(|_| path.starts_with("std/")) { i } else {
+            source = self.forwarding.origin(self.modules, imp, path, name);
+            let Some(target) = source.as_ref() else { return unresolved };
+            target
+        };
+        let stem = imp.path.strip_prefix("std/")?;
         let stem = stem.strip_suffix(".qq").unwrap_or(stem);
         if !super::pkg_lock::valid_name(stem) { return unresolved; }
         if let Some(index) = imp.target && self.modules.get(index).is_none_or(|m| !m.is_std) { return unresolved; }
@@ -247,13 +255,16 @@ fn call_effect(
             }
         };
         if !matches { continue; }
-        match sdk.member(imp, name) {
+        match sdk.member(Some(imp), &imp.path, name) {
             Some(mask) if mask & effect != 0 => raw = true,
             Some(0) => return false,
             Some(_) => return false,
             None if owner.is_some() || !matches!(imp.items, ImportItems::All) => return false,
             None => {}
         }
+    }
+    if let Some(prefix) = owner && !raw {
+        return sdk.member(None, prefix, name).is_some_and(|mask| mask & effect != 0);
     }
     raw
 }
@@ -270,7 +281,7 @@ pub(super) fn inspect(prog: &Program, sm: &SourceMap, manifest: Option<&Manifest
     let mut owners = Owners::default();
     let Some(mf) = manifest else { return owners };
     if diags.has_errors() || (mf.deps.is_empty() && packages.mounted.is_empty()) { return owners; }
-    let mut sdk = Sdk { modules: &prog.modules, root: OnceCell::new(), parsed: HashMap::new() };
+    let mut sdk = Sdk { modules: &prog.modules, forwarding: forward::Index::new(packages, mf), root: OnceCell::new(), parsed: HashMap::new() };
     let mut local = Vec::new();
     for (name, src) in &mf.deps {
         if let Some(rel) = src.strip_prefix("path:")
@@ -307,9 +318,9 @@ pub(super) fn inspect(prog: &Program, sm: &SourceMap, manifest: Option<&Manifest
         if rule.allow == ALL { continue; }
         let tree = packages.tree(name);
         for (path, src) in &tree.sources {
-            if seen.get(path).is_none_or(|&i| prog.modules[i].is_std)
-                && let Err(e) = rule.check_unused(path.strip_prefix(&tree.root).unwrap_or(path), src, &mut sdk)
-            {
+            if seen.get(path).is_some_and(|&i| !prog.modules[i].is_std) { continue; }
+            sdk.forwarding.start(name, path);
+            if let Err(e) = rule.check_unused(path.strip_prefix(&tree.root).unwrap_or(path), src, &mut sdk) {
                 diags.error("E105", Span::default(), format!("package integrity error for '{name}': {e}"));
                 return owners;
             }

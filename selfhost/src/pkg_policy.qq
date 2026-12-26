@@ -151,15 +151,17 @@ bind(ctx *Ctx,ps *load.PkgState,plan *query_cache.Plan) uses alloc mem io:
     if root.path.len==best && pkg_cache.path_within(path,root.path): _grant(ctx,&ps.policy,mi,root.name,&at,plan)
  // A warm load can drop the last import or an alias of an earlier module.
  if at<ctx.grants.len { ctx.grants.truncate(at); plan.changed=true }
- sdk=_new_sdk()
+ policy=_SourcePolicy{grants=&ps.policy inputs=pkg_forward.Sources{pins=&ps.pkgs project=ps}}
+ sdk=_new_sdk(ps.pkgs.len)
  _check_ast(ctx,&sdk)
  if ctx.errs==0:
   // Include unused modules but never reparse a file already checked above.
   scratch=pool_new(); err=""
   for i..ps.resolved.len:
    if ps.resolved[i].src_dir.len==0: continue
+   sdk.forwards.current=i
    p=&ps.pkgs[i]
-   if !_check_sources(&scratch,p.name,ps.resolved[i].src_dir,&ps.policy,_Permit{caps=ps.policy.caps_for(p.name)},&err,&sdk,&loaded):
+   if !_check_sources(&scratch,p.name,ps.resolved[i].src_dir,policy,_Permit{caps=ps.policy.caps_for(p.name)},&err,&sdk,&loaded):
     if str.starts_with(err,"unsafe_policy:") || str.starts_with(err,"parse_err:"): err_code(ctx,"E105",NO,1,1,ctx.sp.dup(err))
     else: err_code(ctx,"E001",NO,1,1,ctx.sp.dup(err))
     break
@@ -173,9 +175,10 @@ _rel_in_pkg(pkg_dir, fp str) str:
 
 // Keep just the free function effects, including explicit pure shadows.
 // A module used only in an unused file needs one bounded parse and no recursion.
-struct _Sdk: sp Pool, names map.StrMap, members Vec<map.StrMap>, root str, resolved bool
-_new_sdk() _Sdk: _Sdk{sp=pool_new() names=map.str_new() members=vec.new<map.StrMap>()}
-_Sdk.close() uses alloc { members.close(); names.close(); sp.close() }
+struct _SourcePolicy: grants const *Policy, inputs pkg_forward.Sources
+struct _Sdk: forwards pkg_forward.Index, sp Pool, names map.StrMap, members Vec<map.StrMap>, root str, resolved bool
+_new_sdk(n uint) _Sdk uses alloc: _Sdk{forwards=pkg_forward.index(n) sp=pool_new() names=map.str_new() members=vec.new<map.StrMap>()}
+_Sdk.close() uses alloc { forwards.close(); members.close(); names.close(); sp.close() }
 
 _ABSENT=0; _SHADOW=0x10000
 
@@ -218,16 +221,18 @@ _read_sdk(sdk *_Sdk,stem str) uint uses alloc mem io:
  if ctx.errs>0: return NO
  _record(sdk,&ctx,ctx.mods[mid])
 
-_member(sdk *_Sdk,ctx const *Ctx,im Import,nm str) uint uses alloc mem io:
+_member(sdk *_Sdk,ctx const *Ctx,im Import,nm str,inputs ?pkg_forward.Sources,implicit bool=false) uint uses alloc mem io:
  unresolved=if im.kind==IK_ALL: _ABSENT else: _SHADOW
- if !str.starts_with(im.path,"std/"): return unresolved
+ if !str.starts_with(im.path,"std/"):
+  im=sdk.forwards.origin(ctx,im,nm,inputs,implicit) else return unresolved
  stem=im.path[4..]
  if str.ends_with(stem,".qq"): stem=stem[..stem.len-3]
  if !is_valid_pkg_name(stem) || (im.target<ctx.mods.len && !ctx.mods[im.target].is_std): return unresolved
  idx=sdk.names.get(stem) ?? sdk.members.len
  if idx==sdk.members.len:
-  idx=if im.target<ctx.mods.len: _record(sdk,ctx,ctx.mods[im.target]) else: _read_sdk(sdk,stem)
-  sdk.names.set(sdk.sp.dup(stem),idx)
+  use key=str.buf_from(stem)
+  idx=if im.target<ctx.mods.len: _record(sdk,ctx,ctx.mods[im.target]) else: _read_sdk(sdk,key.as_str())
+  sdk.names.set(sdk.sp.dup(key.as_str()),idx)
  if idx==NO: return unresolved
  sdk.members[idx].get(nm) ?? _ABSENT
 
@@ -237,7 +242,7 @@ _matches(ctx const *Ctx,im Import,owner,nm str) bool:
  for j..im.item_n: if ctx.imp_items[im.item_s+j].name==nm: return true
  false
 
-_call_effect(sdk *_Sdk,ctx const *Ctx,md Mod,ce Expr,externs const *map.StrMap,effect uint) bool uses alloc mem io:
+_call_effect(sdk *_Sdk,ctx const *Ctx,md Mod,ce Expr,externs const *map.StrMap,effect uint,inputs ?pkg_forward.Sources) bool uses alloc mem io:
  owner=""; nm=ce.s
  if ce.kind==EK_FIELD:
   base=ctx.exprs[ce.a]
@@ -250,11 +255,13 @@ _call_effect(sdk *_Sdk,ctx const *Ctx,md Mod,ce Expr,externs const *map.StrMap,e
  for i..md.imp_n:
   im=ctx.imports[md.imp_s+i]
   if !_matches(ctx,im,owner,nm): continue
-  kind=_member(sdk,ctx,im,nm)
+  kind=_member(sdk,ctx,im,nm,inputs)
   if kind==_ABSENT:
    if owner.len>0 || im.kind!=IK_ALL: return false
   elif (kind&effect)!=0: mem_call=true
   else: return false
+ if owner.len>0 && !mem_call:
+  return (_member(sdk,ctx,Import{path=owner target=NO},nm,inputs,true)&effect)!=0
  mem_call
 
 // Before checking, each parser arena is contiguous in file order. Inspect
@@ -280,7 +287,7 @@ _mem(ctx const *Ctx,s,n uint) bool:
  for i..n: if ctx.strs[s+i]=="mem": return true
  false
 
-_scan(sdk *_Sdk,ctx const *Ctx,md Mod,file str,allow uint) Finding uses alloc mem io:
+_scan(sdk *_Sdk,ctx const *Ctx,md Mod,file str,allow uint,inputs ?pkg_forward.Sources=none) Finding uses alloc mem io:
  externs=map.str_new()
  need_mem=(allow & CAP_MEM)==0
  need_mmio=(allow & CAP_MMIO)==0
@@ -319,8 +326,8 @@ _scan(sdk *_Sdk,ctx const *Ctx,md Mod,file str,allow uint) Finding uses alloc me
   if ex.kind==EK_CALL:
    if b!=peer_refs.FREE: continue
    ce=ctx.exprs[ex.a]
-   if need_mem && _call_effect(sdk,ctx,md,ce,&externs,EFF_MEM): return _owner(ctx,md,CAP_MEM,file,ex.line,ex.col)
-   if need_mmio && _call_effect(sdk,ctx,md,ce,&externs,EFF_MMIO): return _owner(ctx,md,CAP_MMIO,file,ex.line,ex.col)
+   if need_mem && _call_effect(sdk,ctx,md,ce,&externs,EFF_MEM,inputs): return _owner(ctx,md,CAP_MEM,file,ex.line,ex.col)
+   if need_mmio && _call_effect(sdk,ctx,md,ce,&externs,EFF_MMIO,inputs): return _owner(ctx,md,CAP_MMIO,file,ex.line,ex.col)
   elif need_mem && b==peer_refs.RAW_PTR:
    return _owner(ctx,md,CAP_MEM,file,ex.line,ex.col)
  Finding{}
@@ -342,7 +349,7 @@ _fmt_violation(sp *Pool, pkg_name str, allow uint, f Finding, file str="qq.toml"
  sb.push_byte(']')
  sp.take(&sb)
 
-_check_one_file(sdk *_Sdk,sp *Pool, pkg_name, pkg_dir, fp str, policy const *Policy, permit _Permit, err *str) bool uses io alloc mem:
+_check_one_file(sdk *_Sdk,sp *Pool, pkg_name, pkg_dir, fp str, policy _SourcePolicy, permit _Permit, err *str) bool uses io alloc mem:
  allow=permit.caps
  buf = str.buf_new()
  fs.read_into(fp,&buf) !_ { *err=join2(sp,"read:",fp); return false }
@@ -355,17 +362,17 @@ _check_one_file(sdk *_Sdk,sp *Pool, pkg_name, pkg_dir, fp str, policy const *Pol
  toks=lex.lex_vec(&ctx,0,src)
  mid=prs.parse_module(&ctx,str.path_stem(fp),0,toks)
  if ctx.errs>0 { *err=join2(sp,"parse_err:",path_base(fp)); return false }
- hit=_scan(sdk,&ctx,ctx.mods[mid],_rel_in_pkg(pkg_dir,fp),allow)
+ hit=_scan(sdk,&ctx,ctx.mods[mid],_rel_in_pkg(pkg_dir,fp),allow,policy.inputs)
  if hit.cap==0: return true
  at=if hit.cap==CAP_TRUST: permit.trust_at elif hit.cap==CAP_MEM: permit.mem_at elif hit.cap==CAP_EXTERN: permit.extern_at else: permit.mmio_at
  if at>0:
-  app=&policy.projects[at-1]
+  app=&policy.grants.projects[at-1]
   *err=_fmt_violation(sp,pkg_name,app.grants.get(pkg_name) ?? 0,hit,app.manifest)
  else: *err=_fmt_violation(sp,pkg_name,allow,hit)
  false
 
 // Use the same source directory as the loader, including local edits to unused modules.
-_check_sources(sp *Pool, pkg_name, sdir str, policy const *Policy, permit _Permit, err *str, sdk *_Sdk, loaded ?const *map.StrMap=none) bool uses io alloc mem:
+_check_sources(sp *Pool, pkg_name, sdir str, policy _SourcePolicy, permit _Permit, err *str, sdk *_Sdk, loaded ?const *map.StrMap=none) bool uses io alloc mem:
  files = vec.new<str>()
  if !pkg_cache.collect_qq(sp, sdir, &files, err): return false
  for i..files.len:
@@ -374,14 +381,19 @@ _check_sources(sp *Pool, pkg_name, sdir str, policy const *Policy, permit _Permi
  true
 
 // Audit the same verified source tree that supplied each active manifest.
-check_locked_pkgs(sp *Pool,policy const *Policy,pkgs const *Vec<pkg_lock.LockedPkg>,
+check_locked_pkgs(sp *Pool,grants const *Policy,pkgs const *Vec<pkg_lock.LockedPkg>,
                   active const *map.StrMap,memo const *Vec<pkg_resolve.Prepared>,err *str) bool uses io alloc mem:
- sdk=_new_sdk()
- use permissions=policy._intersect(active,memo)
+ policy=_SourcePolicy{=grants inputs=pkg_forward.Sources{pins=pkgs}}
+ sdk=_new_sdk(pkgs.len)
  for i..pkgs.len:
+  idx=active.get(pkgs[i].name) else { *err="resolve_no_progress"; return false }
+  sdk.forwards.roots[i]=memo[idx].checked_dir
+ use permissions=grants._intersect(active,memo)
+ for i..pkgs.len:
+  sdk.forwards.current=i
   p=&pkgs[i]
   index=active.get(p.name) else { *err="resolve_no_progress"; return false }
-  permit=if permissions.len==0: _Permit{caps=policy.caps_for(p.name)} else: permissions[index]
+  permit=if permissions.len==0: _Permit{caps=grants.caps_for(p.name)} else: permissions[index]
   root=memo[index].checked_dir
   use link=pkg_link.new_spec()
   if !pkg_link.parse(sp,memo[index].manifest,&link,err,root): return false

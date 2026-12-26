@@ -285,7 +285,7 @@ fn parse_tables(text: &str, root: bool) -> Result<Tables, String> {
     Ok((deps, dev_deps, rules))
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Pin {
     pub name: String,
     pub source: String,
@@ -413,6 +413,12 @@ fn source_matches(project: &Path, lock: &Path, name: &str, wanted: &str, source:
 }
 
 impl Packages {
+    // Checking an unused import must not mount a new package in the program.
+    pub fn policy_view(&self, mf: &Manifest) -> Self {
+        let live = self.pins.as_ref().map(|pins| edges::LivePaths::new(&mf.deps, pins)).unwrap_or_default();
+        Self { pins: self.pins.clone(), live, ..Self::default() }
+    }
+
     pub fn tree(&self, name: &str) -> &Tree {
         &self.trees[&self.mounted[name]]
     }

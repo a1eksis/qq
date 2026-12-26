@@ -206,19 +206,12 @@ _cmd_sync(sp *Pool, root str, is_sync bool, has_allow bool, allow_mask uint, as_
  io.println(sb.as_str())
  0
 
-_check_cached(sp *Pool, root str, p const *LockedPkg, err *str, allow_missing bool, sigs ?*Vec<str>=none) bool uses io alloc mem:
- dir = pkg_vendor.verified(sp,root,p.name,p.sha,err,allow_missing)
- if dir.len == 0: return false
- actual = pkg_audit.audit_effects(sp, dir, err, sigs)
- if actual.len == 0: return false
- if actual == p.effects: return true
- *err = join3(sp, "lock_effects_mismatch:", p.name, join2(sp, "=", actual))
- false
-
 _cmd_list(sp *Pool, root str, as_json bool) int uses io alloc mem:
  err = ""; pkgs = vec.new<LockedPkg>(); has_l = false
  if !read_lockfile(sp, root, &pkgs, &has_l, &err): return _print_err(err, as_json)
- // Cached trees can be shared. Each named vendor tree has its own contents.
+ // Cache bytes can be shared. Each row can resolve a different import graph.
+ data=pkg_forward.Sources{pins=&pkgs cache_root=root allow_missing=true}
+ use graph=pkg_forward.index(pkgs.len)
  seen = map.str_new(); cached_rows=vec.zeros<bool>(pkgs.len)
  vendor=pkg_cache.join_raw(sp,root,"vendor")
  named=fs.path_kind(vendor)!=fs.PK_MISSING
@@ -227,13 +220,13 @@ _cmd_list(sp *Pool, root str, as_json bool) int uses io alloc mem:
   if !named:
    if prev = seen.get(p.sha):
     if prev == ast.NO: continue
-    if pkgs[prev].effects == p.effects { cached_rows[i]=true; continue }
+    graph.roots[i]=graph.roots[prev]
   mark = sp.mark()
-  cached = _check_cached(sp, root, p, &err, true)
+  cached = pkg_lock_audit.checked(sp,&graph,data,i,&err).len>0
   if err.len > 0: return _print_err(err, as_json)
   sp.rewind(mark)
   cached_rows[i]=cached
-  if !named: seen.set(p.sha,if cached: i else: ast.NO)
+  if !named: seen.set(p.sha,if graph.roots[i].len>0: i else: ast.NO)
  sb = str.buf_new()
  if as_json:
   sb.push_byte('[')
@@ -303,7 +296,9 @@ _cmd_info(sp *Pool, root str, pos *Vec<str>, as_json bool) int uses io alloc mem
  if pi == ast.NO: return _print_err(join2(sp, "not_found:", nm), as_json)
  p = &pkgs[pi]
  sigs_v = vec.new<str>()
- if !_check_cached(sp, root, p, &err, false, &sigs_v): return _print_err(err, as_json)
+ data=pkg_forward.Sources{pins=&pkgs cache_root=root}
+ use graph=pkg_forward.index(pkgs.len)
+ if pkg_lock_audit.checked(sp,&graph,data,pi,&err,&sigs_v).len==0: return _print_err(err,as_json)
  sb = str.buf_new()
  if as_json:
   push_pkg_json(&sb,p,true,&sigs_v)

@@ -152,7 +152,12 @@ _add_eff_list(sp *Pool, ctx const *Ctx, es, en uint, mask *uint, err *str) bool 
   *mask |= b
  true
 
-struct AuditW: ctx const *Ctx, mid uint, mask uint, err str, sites []byte
+struct _Ref: slot uint, owner,member str
+struct _Method: name str, argc uint
+struct AuditW: ctx const *Ctx, mid uint, mask uint, err str, sites []byte, refs Vec<_Ref>, methods Vec<_Method>
+AuditW.close() uses alloc:
+ refs.close()
+ methods.close()
 
 // Keep an uncertain implicit receiver conservative in a package summary.
 AuditW._free(id uint) bool: sites[id] in peer_refs.FREE,peer_refs.UNCERTAIN
@@ -162,10 +167,17 @@ _std_mod_name(ip str) str:
  if str.ends_with(ip, ".qq"): ip = ip[..ip.len - 3]
  ip
 
+_sdk_effect(path,member str) uint:
+ ip=_std_mod_name(path)
+ if ip=="mem" && (member in "align","copy_within","init","uninit"): return 0
+ e=_std_member_eff(ip,member)
+ if e==0: _std_mod_eff(ip) else: e
+
 // Resolve an imported member without treating an entire mixed-purpose module as effectful.
-_import_member_eff(w *AuditW, owner, member str, bare bool) uint:
+_import_member_eff(w *AuditW, owner, member str, bare bool) uint uses alloc:
  md = w.ctx.mods[w.mid]
  res = 0
+ matched=false
  for ii..md.imp_n:
   im = w.ctx.imports[md.imp_s + ii]
   if !bare && import_alias(im) != owner: continue
@@ -178,14 +190,15 @@ _import_member_eff(w *AuditW, owner, member str, bare bool) uint:
       found = true
       break
     if !found: continue
-  ip = _std_mod_name(im.path)
-  if ip=="mem" && (member in "align","copy_within","init","uninit"): continue
-  e = _std_member_eff(ip, member)
-  if e == 0: e = _std_mod_eff(ip)
-  res |= e
+  matched=true
+  if str.starts_with(im.path,"std/"): res|=_sdk_effect(im.path,member)
+  else: w.refs.push(_Ref{slot=md.imp_s+ii =member})
+ if !bare && !matched && owner.len>0:
+  w.refs.push(_Ref{slot=NO =owner =member})
  res
 
-_import_method_eff(w *AuditW, method str, argc uint) uint:
+_import_method_eff(w *AuditW, method str, argc uint) uint uses alloc:
+ w.methods.push(_Method{method,argc})
  md = w.ctx.mods[w.mid]
  res = 0
  for ii..md.imp_n:
@@ -193,31 +206,34 @@ _import_method_eff(w *AuditW, method str, argc uint) uint:
   res |= _std_method_eff(ip, method, argc)
  res
 
-_aw_ty(w *AuditW, tid, d uint):
+_import_type_eff(w *AuditW, te TyExpr) uint uses alloc:
+ if te.kind==TE_NAMED: return _import_member_eff(w,"",te.s,true)
+ if te.kind in TE_QUAL,TE_GENERIC: return _import_member_eff(w,te.s,te.s2,te.s.len==0)
+ 0
+
+_aw_ty(w *AuditW, tid, d uint) uses alloc:
  if tid == NO || tid >= w.ctx.tys.len || w.err.len > 0: return
  if d > 64: return
  te = w.ctx.tys[tid]; k = te.kind
- if k == TE_NAMED: w.mask |= _import_member_eff(w, "", te.s, true)
- elif k == TE_QUAL: w.mask |= _import_member_eff(w, te.s, te.s2, false)
- elif k == TE_GENERIC:
-  w.mask |= _import_member_eff(w, te.s, te.s2, te.s.len == 0)
+ w.mask|=_import_type_eff(w,te)
+ if k==TE_GENERIC:
   for i..te.b: _aw_ty(w, w.ctx.ids[te.a + i], d + 1)
  elif k in TE_PTR, TE_SLICE, TE_OPT, TE_ARRAY: _aw_ty(w, te.a, d + 1)
  elif k == TE_TUPLE:
   for i..te.b: _aw_ty(w, w.ctx.ids[te.a + i], d + 1)
 
-_aw_if(w *AuditW, id, d uint):
+_aw_if(w *AuditW, id, d uint) uses alloc:
  if id >= w.ctx.ifs.len || w.err.len > 0: return
  df = w.ctx.ifs[id]
  _aw_e(w, df.cond, d + 1); _aw_ss(w, df.th_s, df.th_n, d + 1)
  for i..df.el_n { el = w.ctx.elifs[df.el_s + i]; _aw_e(w, el.cond, d + 1); _aw_ss(w, el.b_s, el.b_n, d + 1) }
  _aw_ss(w, df.eb_s, df.eb_n, d + 1)
 
-_aw_match(w *AuditW, scr, a_s, a_n, d uint):
+_aw_match(w *AuditW, scr, a_s, a_n, d uint) uses alloc:
  _aw_e(w, scr, d + 1)
  for i..a_n { ar = w.ctx.arms[a_s + i]; _aw_ss(w, ar.b_s, ar.b_n, d + 1) }
 
-_aw_ss(w *AuditW, s, n, d uint):
+_aw_ss(w *AuditW, s, n, d uint) uses alloc:
  if w.err.len > 0: return
  if d > 256 { w.err = "audit_depth"; return }
  for i..n:
@@ -243,7 +259,7 @@ _aw_ss(w *AuditW, s, n, d uint):
   elif k == SK_DEFER: _aw_ss(w, st.a, st.b, d + 1)
   elif k == SK_TRUST { w.mask |= EFF_TRUST | EFF_MEM; _aw_ss(w, st.a, st.b, d + 1) }
 
-_aw_e(w *AuditW, id, d uint):
+_aw_e(w *AuditW, id, d uint) uses alloc:
  if id == NO || id >= w.ctx.exprs.len || w.err.len > 0: return
  if d > 256 { w.err = "audit_depth"; return }
  ex = w.ctx.exprs[id]; k = ex.kind
@@ -281,11 +297,11 @@ _aw_e(w *AuditW, id, d uint):
  elif k == EK_GENERIC_REF: _aw_e(w, ex.a, d + 1)
  elif k == EK_LAMBDA: _aw_ss(w, ex.c, ex.d, d + 1)
 
-_audit_mod(sp *Pool, ctx const *Ctx, mid uint, mask *uint, err *str) bool uses alloc mem:
+_audit_mod(sp *Pool, ctx const *Ctx, mid uint, mask *uint, err *str, graph *pkg_forward.Index, data pkg_forward.Sources) bool uses io alloc mem:
  md = ctx.mods[mid]
  // Package audit parses each file in its own arena.
  use slots=peer_refs.bindings(ctx,md,0,ctx.exprs.len,true)
- w = AuditW{=ctx mid=mid mask=*mask sites=slots[..]}
+ use w = AuditW{=ctx mid=mid mask=*mask sites=slots[..]}
  ok = true
  for di..md.decl_n:
   dl = ctx.decls[md.decl_s + di]
@@ -324,10 +340,26 @@ _audit_mod(sp *Pool, ctx const *Ctx, mid uint, mask *uint, err *str) bool uses a
     if !_add_eff_list(sp, ctx, ifm.eff_s, ifm.eff_n, &w.mask, err) { ok = false; break }
   if !ok || w.err.len > 0 { if w.err.len > 0: *err = "audit_depth"; ok = false; break }
  *mask = w.mask
- ok
+ if !ok: return false
+ // A parameter can be the only reference to a forwarded receiver type.
+ // Its module contributes method effects without charging for the type itself.
+ used=w.refs.len
+ if w.methods.len>0:
+  for te in ctx.tys: _=_import_type_eff(&w,te)
+ use seen=map.str_new()
+ for i..w.refs.len:
+  r=w.refs[i]
+  im=if r.slot==NO: Import{path=r.owner target=NO} else: ctx.imports[r.slot]
+  if src=graph.origin(ctx,im,r.member,data,r.slot==NO):
+   if i<used: *mask|=_sdk_effect(src.path,r.member)
+   if w.methods.len==0 || seen.has(src.path): continue
+   seen.set(sp.dup(src.path),1)
+   for m in w.methods: *mask|=_std_method_eff(_std_mod_name(src.path),m.name,m.argc)
+  elif i<used && r.slot!=NO: *mask|=_sdk_effect(im.path,r.member)
+ true
 
 /// Walks all `.qq` files under `pkg_dir`, parses via `lex`/`prs`, fails on symlinks/bad UTF-8/parse errors/unknown effects.
-audit_effects(sp *Pool, pkg_dir str, err *str, sigs ?*Vec<str>=none) str uses io alloc mem:
+audit_effects(sp *Pool, pkg_dir str, err *str, graph *pkg_forward.Index, data pkg_forward.Sources, sigs ?*Vec<str>=none) str uses io alloc mem:
  sdir = pkg_cache.dir_src_dir(sp, pkg_dir, err)
  if sdir.len == 0: return ""
  files = vec.new<str>()
@@ -345,7 +377,7 @@ audit_effects(sp *Pool, pkg_dir str, err *str, sigs ?*Vec<str>=none) str uses io
   toks=lex.lex_vec(&ctx,fi,src)
   mid = prs.parse_module(&ctx, str.path_stem(fp), fi, toks)
   if ctx.errs > 0 { *err = join2(sp, "parse_err:", path_base(fp)); return "" }
-  if !_audit_mod(sp, &ctx, mid, &mask, err): return ""
+  if !_audit_mod(sp, &ctx, mid, &mask, err, graph, data): return ""
   if out = sigs: _collect_sigs(sp, &ctx, ctx.mods[mid], out)
  eff_fmt(sp, mask)
 

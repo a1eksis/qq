@@ -13,7 +13,7 @@ impl FieldDecl {
 }
 
 impl Decl {
-    fn name_and_pkg(&self) -> Option<(&str, bool)> {
+    pub(crate) fn name_and_pkg(&self) -> Option<(&str, bool)> {
         Some(match self {
             Self::Fn(f) => (&f.name, f.is_pkg),
             Self::Struct { name, is_pkg, .. } | Self::Enum { name, is_pkg, .. }

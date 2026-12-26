@@ -1,0 +1,194 @@
+/// Follow a selected public name to its SDK declaration during package checks.
+import ast.*
+import pool.*
+import pkg_cache.*
+
+struct _Source: pi uint, fp str, start,count uint, parsed bool
+struct _Edge: name,path str
+pkg struct Sources:
+ pins const *Vec<pkg_lock.LockedPkg>
+ project ?const *load.PkgState
+ cache_root str
+ allow_missing bool
+
+pkg struct Index:
+ roots Vec<str>
+ current uint
+ failure str
+ missing bool
+ _dirs Vec<str>
+ _routes Vec<load.PkgInfo>
+ _files Vec<map.StrMap>
+ _sources Vec<_Source>
+ _edges Vec<_Edge>
+ _sp Pool
+
+pkg index(n uint) Index uses alloc:
+ result=Index{current=NO _sp=pool_new()}
+ for i..n:
+  result.roots.push("")
+  result._dirs.push("")
+  result._files.push(map.str_new())
+ result
+
+Index.close() uses alloc:
+ _files.close()
+ _routes.close()
+ _edges.close()
+ _sources.close()
+ _dirs.close()
+ roots.close()
+ _sp.close()
+
+// Cold listings can lack a dependency. Never substitute the working directory.
+pkg Index.cached(data Sources,pi uint) bool uses alloc mem io:
+ if roots[pi].len>0: return true
+ if data.cache_root.len==0 || failure.len>0: return false
+ p=&data.pins[pi]
+ err=""
+ dir=pkg_vendor.verified(&_sp,data.cache_root,p.name,p.sha,&err,data.allow_missing)
+ if dir.len==0:
+  failure=_sp.dup(err)
+  missing=true
+  return false
+ copy=_sp.dup(dir)
+ roots[pi]=copy
+ true
+
+// Check only files in the validated package tree. Resolve an unmounted
+// dependency on demand without changing the program's active modules.
+Index._prepare(data Sources,pi uint) bool uses alloc mem io:
+ if _dirs[pi].len!=0: return true
+ err=""
+ dir=""
+ pins=data.pins
+ if ps=data.project:
+  dir=_sp.dup(ps.resolved[pi].src_dir)
+  if dir.len==0:
+   if _routes.len==0: pkg_resolve.path_routes(pins,&ps.deps,&_routes)
+   dir=pkg_resolve.resolve_dep_dir(&_sp,ps.lock_root,ps.root,pins[pi].name,pins,pi,&ps.deps,&_routes,&err) else return false
+ else:
+  if !cached(data,pi): return false
+  dir=dir_src_dir(&_sp,roots[pi],&err)
+ use paths=vec.new<str>()
+ if dir.len==0 || !collect_qq(&_sp,dir,&paths,&err): return false
+ for fp in paths:
+  _files[pi].set(fp,_sources.len)
+  _sources.push(_Source{=pi =fp})
+ copy=_sp.dup(dir)
+ _dirs[pi]=copy
+ true
+
+Index._find(pi uint,dir,path str) uint uses alloc:
+ rel=if str.ends_with(path,".qq"): path else: join2(&_sp,path,".qq")
+ clean=if str.contains(rel,"./"): norm_path(&_sp,rel) else: rel
+ _files[pi].get(join_raw(&_sp,dir,clean)) ?? NO
+
+Index._peer(data Sources,pi uint,fp,path str) uint uses alloc mem io:
+ if !_prepare(data,pi): return NO
+ here=_find(pi,str.path_dir(fp),path)
+ if here!=NO: here else: _find(pi,_dirs[pi],path)
+
+Index._resolve(data Sources,pi uint,fp,path str,implicit bool=false) uint uses alloc mem io:
+ pins=data.pins
+ if pi>=pins.len || !is_safe_rel_path(path) || !has_rel_seg(path): return NO
+ if implicit:
+  local=_peer(data,pi,fp,path)
+  if local!=NO: return local
+ dep=path
+ rest=""
+ if slash=str.index_of_byte(path,'/'):
+  dep=path[..slash]
+  rest=path[slash+1..]
+ allowed=pins[pi].name==dep
+ for d in pins[pi].deps: if d==dep { allowed=true; break }
+ if allowed:
+  child=pkg_lock.find_pkg(pins,dep)
+  if child==NO || !_prepare(data,child): return NO
+  dir=_dirs[child]
+  if rest.len==0:
+   for base in ["lib",dep,"main"]:
+    hit=_find(child,dir,base)
+    if hit!=NO: return hit
+  else:
+   hit=_find(child,dir,rest)
+   if hit!=NO: return hit
+ if implicit: NO else: _peer(data,pi,fp,path)
+
+Index._parse(id uint) uses alloc mem io:
+ if _sources[id].parsed: return
+ _sources[id].parsed=true
+ fp=_sources[id].fp
+ buf=str.buf_new()
+ fs.read_into(fp,&buf) !_ { return }
+ src=buf.as_str()
+ if !str.is_utf8(src): return
+ ctx=ctx_new()
+ ctx.silent=true
+ ctx.files.push(File{path=fp =src})
+ toks=lex.lex_vec(&ctx,0,src)
+ mid=prs.parse_module(&ctx,str.path_stem(fp),0,toks)
+ if ctx.errs!=0: return
+ _sources[id].start=_edges.len
+ m=ctx.mods[mid]
+ for i in m.imp_s..m.imp_s+m.imp_n:
+  imp=ctx.imports[i]
+  if !imp.reexport || imp.kind!=IK_LIST: continue
+  path=_sp.dup(imp.path)
+  for j in imp.item_s..imp.item_s+imp.item_n:
+   _edges.push(_Edge{_sp.dup(ctx.imp_items[j].name),path})
+ _sources[id].count=_edges.len-_sources[id].start
+
+_forwards(ctx const *Ctx,im Import,name str) bool:
+ if im.reexport && im.kind==IK_LIST:
+  for j in im.item_s..im.item_s+im.item_n:
+   if ctx.imp_items[j].name==name: return true
+ false
+
+// Loaded calls use the exact import targets, including editor overlays.
+// The package scan uses a private index and keeps the same cycle guard.
+pkg Index.origin(ctx const *Ctx,im Import,name str,inputs ?Sources,implicit bool) ?Import uses alloc mem io:
+ if is_priv(name): return none
+ first=im.target
+ if implicit && inputs==none:
+  j=ctx.mods.len
+  while j>0:
+   j--
+   if ctx.mods[j].name==im.path { first=j; break }
+ bound=first<ctx.mods.len
+ if bound:
+  m=ctx.mods[first]
+  found=false
+  for i in m.imp_s..m.imp_s+m.imp_n:
+   if _forwards(ctx,ctx.imports[i],name) { found=true; break }
+  if !found: return none
+ else:
+  data=inputs else return none
+  first=_resolve(data,current,ctx.files[0].path,im.path,implicit)
+  if first==NO: return none
+  _parse(first)
+  if _sources[first].count==0: return none
+ use seen=map.u64_new()
+ use todo=vec.new<uint>()
+ todo.push(first)
+ while id=todo.pop():
+  if seen.has(id): continue
+  seen.set(id,1)
+  if bound:
+   m=ctx.mods[id]
+   for i in m.imp_s..m.imp_s+m.imp_n:
+    next=ctx.imports[i]
+    if !_forwards(ctx,next,name): continue
+    if str.starts_with(next.path,"std/"): return next
+    if next.target<ctx.mods.len: todo.push(next.target)
+  else:
+   data=inputs else return none
+   _parse(id)
+   file=_sources[id]
+   for i in file.start..file.start+file.count:
+    e=_edges[i]
+    if e.name!=name: continue
+    if str.starts_with(e.path,"std/"): return Import{path=e.path target=NO}
+    child=_resolve(data,file.pi,file.fp,e.path)
+    if child!=NO: todo.push(child)
+ none

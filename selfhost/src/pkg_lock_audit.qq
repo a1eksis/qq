@@ -1,0 +1,28 @@
+/// Compute and verify lock summaries against the same resolved package graph.
+import pool.*
+import pkg_forward.*
+
+pkg checked(sp *Pool, graph *Index, data Sources, pi uint, err *str, sigs ?*Vec<str>=none) str uses io alloc mem:
+ graph.current=pi
+ graph.missing=false
+ if !graph.cached(data,pi) { *err=sp.dup(graph.failure); return "" }
+ dir=sp.dup(graph.roots[pi])
+ actual=pkg_audit.audit_effects(sp,dir,err,graph,data,sigs)
+ if graph.failure.len>0 { *err=sp.dup(graph.failure); return "" }
+ if graph.missing || actual.len==0: return ""
+ p=&data.pins[pi]
+ if p.effects.len>0 && p.effects!=actual:
+  *err=join3(sp,"lock_effects_mismatch:",p.name,join2(sp,"=",actual))
+  return ""
+ actual
+
+pkg record(sp *Pool, rows *Vec<pkg_lock.LockedPkg>, active const *map.StrMap, memo const *Vec<pkg_resolve.Prepared>, err *str) bool uses io alloc mem:
+ use graph=index(rows.len)
+ for i..rows.len:
+  idx=active.get(rows[i].name) else { *err="resolve_no_progress"; return false }
+  graph.roots[i]=sp.dup(memo[idx].checked_dir)
+ for i..rows.len:
+  actual=checked(sp,&graph,Sources{pins=rows},i,err)
+  if actual.len==0: return false
+  rows[i].effects=sp.dup(actual)
+ true

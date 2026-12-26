@@ -2,6 +2,45 @@ use super::collect::Checker;
 use super::fx::*;
 use super::*;
 
+impl reexport::Exports {
+    // A name reaches its consumers only from a declaration. Each edge runs at most once,
+    // even when a cycle has a source or two paths converge on the same declaration.
+    pub(super) fn collect(modules: &[Module]) -> Self {
+        let mut users: FxMap<(usize, &str), Vec<usize>> = FxMap::default();
+        for (mi, m) in modules.iter().enumerate() {
+            for imp in m.imports.iter().filter(|i| i.reexport) {
+                let (Some(target), ImportItems::List(items)) = (imp.target, &imp.items) else { continue };
+                for (name, _) in items {
+                    if !name.is_empty() && !name.starts_with('_') {
+                        users.entry((target, name)).or_default().push(mi);
+                    }
+                }
+            }
+        }
+        if users.is_empty() { return Self::default(); }
+        let mut owners = vec_fx(modules.len());
+        let mut ready = Vec::new();
+        for (mi, m) in modules.iter().enumerate() {
+            for d in &m.decls {
+                if matches!(d, Decl::Fn(f) if f.recv.is_some()) { continue; }
+                let Some((name, pkg)) = d.name_and_pkg() else { continue };
+                if name.starts_with('_') { continue; }
+                owners[mi].insert(name.to_owned(), mi);
+                if !pkg && users.contains_key(&(mi, name)) { ready.push((mi, name, mi)); }
+            }
+        }
+        while let Some((from, name, origin)) = ready.pop() {
+            let Some(targets) = users.remove(&(from, name)) else { continue };
+            for target in targets {
+                if owners[target].contains_key(name) { continue; }
+                owners[target].insert(name.to_owned(), origin);
+                ready.push((target, name, origin));
+            }
+        }
+        Self(owners)
+    }
+}
+
 impl Checker<'_> {
     pub(super) fn hidden(&self, from: usize, target: usize, name: &str) -> bool {
         from != target && (name.starts_with('_') || self.modules[target].hides(&self.modules[from], name))
@@ -73,6 +112,7 @@ impl Checker<'_> {
                 }
             }
         }
+        self.exports = reexport::Exports::collect(modules);
     }
 
     pub(super) fn validate_selective_imports(&mut self, modules: &[Module]) {
@@ -83,8 +123,11 @@ impl Checker<'_> {
                 let mname = &self.modules[tmi].name;
                 for (name, sp) in items {
                     if name.is_empty() { continue; }
-                    if name.starts_with('_') || self.hidden(mi, tmi, name) {
+                    let tmi = self.exports.owner(tmi, name);
+                    if name.starts_with('_') || self.hidden(mi, tmi, name) || (imp.reexport && self.modules[tmi].pkg_item(name)) {
                         self.diags.error("E113", *sp, format!("cannot import private symbol '{name}' from '{mname}'"));
+                    } else if imp.reexport && self.exports.owner(mi, name) != tmi && self.mod_has_any_symbol(tmi, name) {
+                        self.diags.error("E118", *sp, format!("conflicting public definitions of '{name}'"));
                     } else if !self.mod_has_any_symbol(tmi, name)
                         && !modules[tmi].decls.iter().any(|d| matches!(d, Decl::Const { name: n, .. } if n == name))
                     {
@@ -108,7 +151,7 @@ impl Checker<'_> {
     fn err_alias_target<'a>(&self, mi: usize, name: &'a str) -> Option<(usize, &'a str)> {
         if let Some((qual, member)) = name.split_once('.') {
             if member.is_empty() || member.contains('.') { return None; }
-            let tmi = self.lookup_module(mi, qual)?;
+            let tmi = self.lookup_member_mod(mi, qual, member)?;
             return (self.has_err_alias(tmi, member) && !self.hidden(mi, tmi, member)).then_some((tmi, member));
         }
         if self.has_err_alias(mi, name) { return Some((mi, name)); }
@@ -158,6 +201,7 @@ impl Checker<'_> {
         if let Some(list) = self.sel_imports[mi].get(name) {
             let mut found = None;
             for &tmi in list {
+                let tmi = self.exports.owner(tmi, name);
                 if pred(self, tmi, name) && !self.hidden(mi, tmi, name) {
                     if let Some(prev) = found && prev != tmi { return Err((prev, tmi)); }
                     found = Some(tmi);
@@ -167,6 +211,7 @@ impl Checker<'_> {
         }
         let mut found = None;
         for &tmi in &self.glob_imports[mi] {
+            let tmi = self.exports.owner(tmi, name);
             if tmi != mi && pred(self, tmi, name) && !self.hidden(mi, tmi, name) {
                 if let Some(prev) = found && prev != tmi { return Err((prev, tmi)); }
                 found = Some(tmi);
@@ -228,7 +273,7 @@ impl Checker<'_> {
     pub(super) fn lookup_err_alias_any(&mut self, mi: usize, name: &str, span: Span, report: bool) -> Option<Option<ErrSet>> {
         if let Some((qual, member)) = name.split_once('.') {
             if member.is_empty() || member.contains('.') { return None; }
-            let Some(tmi) = self.lookup_module(mi, qual) else {
+            let Some(tmi) = self.lookup_member_mod(mi, qual, member) else {
                 if report { self.diags.error("E108", span, format!("unknown module '{qual}' in error set")); }
                 return Some(None);
             };

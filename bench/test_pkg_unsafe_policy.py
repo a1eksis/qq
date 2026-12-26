@@ -513,12 +513,43 @@ def wildcard_import_builtin_policy(p):
         p.config["QQ_STD"] = prev_std
 
 
+def forwarded(p):
+    src = p.package("calc", "value() uint: 7\n") / "src"
+    bridge = p.package("bridge", "pub import std/mem: cmp\n") / "src"
+    (src.parent / "qq.toml").write_text('name="calc"\nversion="1.0.0"\n[deps]\nbridge={path="../bridge"}\n')
+    (p.src / "main.qq").write_text("import calc\nmain() uint: calc.value()\n")
+    base = 'name="client"\n[deps]\ncalc={path="../registry/dist/calc"}\n'
+    grant = base + '[allow-unsafe]\ncalc=["mem"]\n'
+    deny = ("calc", "'mem'", "_read", "[allow-unsafe]")
+    # Check a dormant generic and a separate module reached only by package policy.
+    for active in (True, False):
+        template = "import bridge: cmp\n_read<T>(x T,a,b *byte) int: cmp(a,b,1)\n"
+        (src / "lib.qq").write_text((template if active else "") + "value() uint: 7\n")
+        (src / "unused.qq").write_text("" if active else "_read(a,b *byte) int: bridge.cmp(a,b,1)\n")
+        p.doc.write_text(grant)
+        p.run("sync")
+        p.both()
+        before = p.snapshot()
+        p.run("sync", "--locked", "--allow-effects=pure", fail=("calc", "effect_denied:mem"))
+        assert before == p.snapshot()
+        p.doc.write_text(base + '[allow-unsafe]\nbridge=["mem"]\n')
+        p.both(*deny)
+        p.run("sync", "--locked", fail=deny)
+        p.run("pkg-verify", fail=deny)
+        p.pin.unlink()
+    (bridge / "lib.qq").write_text("pub import std/mem: align\ncmp(a,b *byte,n uint) int: 1\n")
+    p.doc.write_text(base)
+    p.run("sync")
+    p.run("sync", "--locked", "--allow-effects=pure")
+    p.both()
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--qq", type=Path, default=ROOT/"bin/qq")
     ap.add_argument("--qqc", type=Path, default=ROOT/"target/release/qqc")
     args = ap.parse_args()
-    for group in policy, member_policy, independent, mmio, wildcard_import_builtin_policy, snapshots, aliases, source_tree, bindings, memory, shadowed, boundaries, sessions, shrink:
+    for group in policy, forwarded, member_policy, independent, mmio, wildcard_import_builtin_policy, snapshots, aliases, source_tree, bindings, memory, shadowed, boundaries, sessions, shrink:
         with tempfile.TemporaryDirectory() as d:
             group(Project(Path(d), args.qq.resolve(), args.qqc.resolve()))
         print(group.__name__, "PASS")

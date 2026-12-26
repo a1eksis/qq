@@ -104,6 +104,7 @@ _push_node(sm *Sema, head uint, tmi uint) uint uses alloc:
 
 /// Registers module-level aliases plus selective (`: A, B`) and wildcard (`.*`) imports.
 reg_imports(sm *Sema) uses alloc mem:
+ _collect_exports(sm)
  nm = sm.ctx.mods.len
  sm.glob_head.grow_fill(nm, NO); sm.has_imp.reset_zeros(nm)
  for mi..nm:
@@ -151,10 +152,14 @@ validate_imports(sm *Sema) uses alloc mem io:
    mnm = ctx.mods[tmi].name
    for j..imp.item_n:
     it = ctx.imp_items[imp.item_s + j]
-    if is_priv(it.name) || hidden(ctx,mi,tmi,it.name):
+    owner=sm.exports.owner(tmi,it.name)
+    if is_priv(it.name) || hidden(ctx,mi,owner,it.name) || (imp.reexport && ctx.mods[owner].pkg_item(ctx,it.name)):
      msg=f"cannot import private symbol '{it.name}' from '{mnm}'"
      err_code(ctx,"E113",m.file,it.line,it.col,ctx.sp.take(&msg))
-    elif !has_sym(sm, tmi, it.name, PK_ANY):
+    elif imp.reexport && sm.exports.owner(mi,it.name)!=owner && has_sym(sm,owner,it.name,PK_ANY):
+     msg=f"conflicting public definitions of '{it.name}'"
+     err_code(ctx,"E118",m.file,it.line,it.col,ctx.sp.take(&msg))
+    elif !has_sym(sm, owner, it.name, PK_ANY):
      sdk=suggest.std_name(ctx,tmi)
      label=if sdk.len>0: sdk else: mnm
      msg=f"module '{label}' has no symbol '{it.name}{suggest.std_suffix(ctx,sdk)}"
@@ -164,9 +169,10 @@ _scan_ro(sm const *Sema, mi, head uint, nm str, pk uint, out1 *uint) uint:
  hit0 = NO; hit1 = NO; cur = head
  while cur != NO:
   nd = sm.imp_nodes[cur]
-  if has_sym(sm, nd.tmi, nm, pk) && !hidden(sm.ctx,mi,nd.tmi,nm):
-   if hit0 == NO: hit0 = nd.tmi
-   elif hit0 != nd.tmi && hit1 == NO: hit1 = nd.tmi
+  owner=sm.exports.owner(nd.tmi,nm)
+  if has_sym(sm, owner, nm, pk) && !hidden(sm.ctx,mi,owner,nm):
+   if hit0 == NO: hit0 = owner
+   elif hit0 != owner && hit1 == NO: hit1 = owner
   cur = nd.next
  *out1 = hit1; hit0
 
@@ -252,7 +258,7 @@ lookup_err_alias(sm *Sema, mi uint, nm str, fi, ln, col uint, rep bool) uint use
  kbuf byte[128]
  if pair=str.split_once(nm,"."):
   if pair.0.len == 0 || pair.1.len == 0 || str.contains(pair.1,"."): return NO
-  tmi=sm.lookup_mod(mi,pair.0)
+  tmi=sm.lookup_member_mod(mi,pair.0, pair.1)
   if tmi==NO:
    if rep: err_code(sm.ctx,"E108",fi,ln,col,join3(&sm.ctx.sp,"unknown module '",pair.0,"' in error set"))
    return ERR_ALIAS_INVALID
@@ -315,3 +321,48 @@ collect_prelude_refs(ctx const *Ctx, m Mod, refs byte) uint:
   for j in imp.item_s..imp.item_s + imp.item_n:
    mask &= ~(prs.prelude_bit(ctx.imp_items[j].name) as uint)
  mask
+
+struct _Edge: target, next uint
+struct _Source: from, owner, decl uint
+
+// Only declarations seed the walk. A second path to a known name cannot
+// change the owner. Import validation reports conflicting definitions.
+_collect_exports(sm *Sema) uses alloc mem:
+ ctx=sm.ctx; n=ctx.mods.len
+ use heads=reexport.Index{}
+ use edges=vec.new<_Edge>()
+ for mi..n:
+  m=ctx.mods[mi]
+  for i in m.imp_s..m.imp_s+m.imp_n:
+   imp=ctx.imports[i]
+   if !imp.reexport || imp.kind!=IK_LIST: continue
+   source=resolve_imp_mod(sm,imp)
+   if source==NO: continue
+   if heads.mods.len==0: heads.prepare(n)
+   for j in imp.item_s..imp.item_s+imp.item_n:
+    nm=ctx.imp_items[j].name
+    if nm.len==0 || is_priv(nm): continue
+    prev=heads.mods[source].get(nm) ?? NO
+    heads.mods[source].set(nm,edges.len)
+    edges.push(_Edge{mi,prev})
+ if edges.len==0: return
+ sm.exports.prepare(n)
+ use ready=vec.new<_Source>()
+ for mi..n:
+  m=ctx.mods[mi]
+  for i in m.decl_s..m.decl_s+m.decl_n:
+   d=ctx.decls[i]
+   if d.kind==DK_TEST || (d.kind==DK_FN && ctx.fndecls[d.a].recv.len!=0) || is_priv(d.name): continue
+   _record(sm,mi,i,mi)
+   if !d.is_pkg && heads.mods[mi].has(d.name): ready.push(_Source{mi,mi,i})
+ while entry=ready.pop():
+  cur=heads.mods[entry.from].get(ctx.decls[entry.decl].name) ?? NO
+  while cur!=NO:
+   edge=edges[cur]; cur=edge.next
+   if sm.exports.mods[edge.target].has(ctx.decls[entry.decl].name): continue
+   _record(sm,edge.target,entry.decl,entry.owner)
+   ready.push(_Source{edge.target,entry.owner,entry.decl})
+
+_record(sm *Sema,mi,decl,owner uint) uses alloc mem:
+ tab=&sm.exports.mods[mi]
+ tab.set(sm.ctx.decls[decl].name,owner)

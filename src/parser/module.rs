@@ -18,9 +18,11 @@ pub fn parse_module(name: String, file: FileId, tokens: &[Token], arena: &mut Ar
         let before = p.pos;
         let doc = p.collect_docs();
         if p.at(&TokKind::Eof) { break; }
+        let reexport = p.at(&TokKind::Pub) && matches!(p.peek(1).kind, TokKind::Import);
+        if reexport { p.bump(); }
         if p.at(&TokKind::Import) {
             let errors = p.diags.items.len();
-            imports.push(p.parse_import());
+            imports.push(p.parse_import(reexport));
             if p.diags.items.len() != errors && !p.at_stmt_end() { p.recover_decl(); }
         } else {
             let attr = if p.at(&TokKind::At) && matches!(&p.peek(1).kind, TokKind::Ident(s) if s == "non_exhaustive") {
@@ -128,7 +130,7 @@ impl Parser<'_> {
         }
     }
 
-    fn parse_import(&mut self) -> ImportDecl {
+    fn parse_import(&mut self, reexport: bool) -> ImportDecl {
         let start = self.bump().span;
         let mut path = if let TokKind::Str(b) = &self.cur().kind {
             let s = String::from_utf8_lossy(b).into_owned();
@@ -158,6 +160,9 @@ impl Parser<'_> {
         } else {
             (self.eat(&TokKind::As).then(|| self.expect_ident("import alias").0), ImportItems::None)
         };
-        ImportDecl { path, alias, items, target: None, span: self.span_from(start) }
+        if reexport && !matches!(items, ImportItems::List(_)) {
+            self.diags.error("E012", start, "list the names to re-export after `:`");
+        }
+        ImportDecl { path, alias, items, reexport, target: None, span: self.span_from(start) }
     }
 }

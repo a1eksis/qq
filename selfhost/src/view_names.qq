@@ -305,23 +305,29 @@ pkg go_callback_result(use v *View,lambda Expr,call Expr) ?uint:
  names.truncate(mark)
  result
 
-_vec_namespace(ctx const *Ctx,name str) bool:
- if name.len==0:
-  for d in ctx.decls: if d.kind==DK_STRUCT&&d.name=="Vec": return false
+// An unqualified Vec can come from the prelude. A local or imported type wins.
+_vec_namespace(ctx const *Ctx,name str,write bool=false) bool:
+ if name.len>0:
+  for m in ctx.imports: if import_alias(m)==name: return m.path=="std/vec"
+  // An implicit module could be a sibling file. Only infer types from its spelling.
+  if write||name!="vec": return false
+  for item in ctx.imp_items: if item.name==name: return false
+  for d in ctx.decls: if d.name==name&&d.kind in DK_CONST,DK_GLOBAL,DK_STRUCT,DK_ENUM: return false
   return true
- if name=="vec": return true
- for m in ctx.imports:
-  if m.path=="std/vec"&&import_alias(m)==name: return true
- false
+ for d in ctx.decls: if d.name=="Vec"&&d.kind!=DK_TEST: return false
+ for m in ctx.imports if m.path!="std/vec":
+  if m.kind==IK_ALL: return false
+  for i..m.item_n: if ctx.imp_items[m.item_s+i].name=="Vec": return false
+ true
 
 pkg go_vector(ctx const *Ctx,id uint) bool:
  id<ctx.tys.len&&ctx.tys[id].kind==TE_GENERIC&&go_vec_type_element(ctx,id)!=NO
 
-go_vec_type_element(ctx const *Ctx,id uint) uint:
+go_vec_type_element(ctx const *Ctx,id uint,write bool=false) uint:
  if id>=ctx.tys.len: return NO
  t=ctx.tys[id]
- if t.kind==TE_PTR {id=t.a;if id>=ctx.tys.len: return NO;t=ctx.tys[id]}
- if t.kind==TE_GENERIC&&t.s2=="Vec"&&t.b==1&&_vec_namespace(ctx,t.s): return ctx.ids[t.a]
+ if t.kind==TE_PTR&&!write {id=t.a;if id>=ctx.tys.len: return NO;t=ctx.tys[id]}
+ if t.kind==TE_GENERIC&&t.s2=="Vec"&&t.b==1&&_vec_namespace(ctx,t.s,write): return ctx.ids[t.a]
  NO
 
 // A positional field uses its original slot, even after a named field.
@@ -394,6 +400,15 @@ pkg local_type(use v *View,st Stmt) uint:
  if st.b!=NO: return expr_type(v,st.b)
  st.a
 
+pkg vec_factory(use v *View,e Expr,write bool=false) uint:
+ with tree
+ if e.kind!=EK_CALL||e.c!=1: return NO
+ callee=exprs[e.a]
+ if callee.kind!=EK_FIELD||!(callee.s in "new","with_cap","zeros","filled","from"): return NO
+ module=exprs[callee.a]
+ if module.kind!=EK_IDENT||v.known(module.s)||v.field(module.s)||!_vec_namespace(tree,module.s,write): return NO
+ ids[e.b]
+
 pkg go_vec_element_expr(use v *View,id uint) uint:
  with tree
  if id==NO||id>=exprs.len: return NO
@@ -403,13 +418,8 @@ pkg go_vec_element_expr(use v *View,id uint) uint:
    if b.has_vec_elem: return b.vec_elem
    if ty=go_vec_type_element(tree,b.ty): return ty
  if e.kind==EK_CALL:
-  callee=exprs[e.a]
-  if e.c==1&&callee.kind==EK_FIELD&&callee.s in "new","with_cap":
-   module=exprs[callee.a]
-   if module.kind==EK_IDENT:
-    if module.s=="vec"&&!v.known(module.s)&&!v.field(module.s): return ids[e.b]
-    for m in imports:
-     if m.path=="std/vec"&&import_alias(m)==module.s: return ids[e.b]
+  elem=vec_factory(v,e)
+  if elem!=NO: return elem
  ty=expr_type(v,id)
  go_vec_type_element(tree,ty)
 

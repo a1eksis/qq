@@ -1,0 +1,24 @@
+/// Render standard vector writes only when the receiver has a known local binding.
+import ast.*
+import view_expr.*
+
+pkg push(use v *View,e Expr) bool uses alloc:
+ with tree
+ callee=exprs[e.a]
+ if callee.kind!=EK_FIELD||callee.s!="push"||e.c!=0||tree.explicit_args(&e)!=1||cargs[e.d].has_name: return false
+ base=exprs[callee.a]
+ if base.kind!=EK_IDENT||view_scope.implicit(v): return false
+ b=v.binding(base.s) else return false
+ elem=view_names.go_vec_type_element(tree,b.ty,write=true)
+ if elem==NO&&b.has_initial&&b.has_vec_elem: elem=view_names.vec_factory(v,exprs[b.initial],write=true)
+ if elem==NO||lang==GO&&!v.available("append"): return false
+ // A valid push cannot mutate the same vector through its argument.
+ v.expr(callee.a)
+ if lang==PY {v.put(".append(");v.hint(view_layout.ARGS)}
+ else:
+  v.put(" = append(");v.hint(view_layout.ARGS)
+  // The extra read has no separate source token.
+  mark=sites.len;v.expr(callee.a);sites.truncate(mark);v.comma()
+ v.expr(cargs[e.d].val,0,lang==GO,elem)
+ v.hint(view_layout.END);v.put(")")
+ true

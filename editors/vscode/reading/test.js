@@ -291,4 +291,44 @@ _use(n int) int:
   for (const name of ['local', '_step', 'value']) {
     assert.equal(moved.sites.filter(s => s.symbol && s.value === name).length, 2, moved.text)
   }
+
+  const writes = `import std/vec as lists
+_add(x uint) uint: x+1
+_run(buf Buf,input uint) uses alloc:
+ buf.push("π🌲")
+ pending=lists.with_cap<uint>(2)
+ pending.push(_add(input))
+ starts Vec<uint>=[]
+ starts.push(pending.len)
+`
+  const output = read(writes, style)
+  assert.ok(!output.paused && !output.mixed, output.text)
+  const call = ['pending.append(_add(input))', 'pending.push(_add(input))', 'pending = append(pending, _add(input))'][style - 1]
+  const offset = output.text.indexOf(call)
+  assert.ok(offset >= 0, output.text)
+  assert.equal(output.lines[output.text.slice(0, offset).split('\n').length - 1], 6)
+  assert.match(output.text, /buf\.push\(/)
+  assert.match(output.text, [/starts\.append\(len\(pending\)\)/, /starts\.push\(pending\.length\)/, /starts = append\(starts, len\(pending\)\)/][style - 1])
+  for (const name of ['pending', '_add', 'input']) {
+    const links = output.sites.filter(s => s.symbol && s.start === writes.indexOf(name, writes.indexOf('pending.push')))
+    assert.deepEqual(links.map(s => s.at), [offset + call.indexOf(name)])
+  }
+  const custom = project(`import local/collections as vec
+import other/containers: Vec
+_f(items Vec<uint>,dst vec.Vec<uint>):
+ other=vec.new<uint>()
+ items.push(1)
+ dst.push(2)
+ other.push(3)`)
+  assert.equal(custom.match(/\.push\(/g)?.length, 3, custom)
+  const implicit = project(`_f(items vec.Vec<uint>):
+ dst=vec.new<uint>()
+ dst.push(1)
+ items.push(2)
+ dst.sort_by(|a,b| if *a<*b: -1 elif *a>*b: 1 else: 0)`)
+  assert.equal(implicit.match(/\.push\(/g)?.length, 2, implicit)
+  if (style === 3) {
+    assert.match(implicit, /dst\.sort_by\(func\(a .*\*uint, b .*\*uint\) int/)
+    assert.match(project('_f(v Vec<uint>,append uint): v.push(append)'), /v\.push\(append\)/)
+  }
 }

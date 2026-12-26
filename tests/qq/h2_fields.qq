@@ -20,6 +20,33 @@ _accepts(block str, bound word, settings str = "", split uint = 0) bool!net|badh
  _=cli.send_timeout(&cfg,&rq,0,3000) !badh2: return false !limit: return false
  true
 
+struct _NoAuthorityPeer: srv *net.TcpStream, ok uint
+
+_no_authority_peer(raw uint):
+ a=raw as *_NoAuthorityPeer; dl=net.deadline_after(2500) !_: { a.ok=0; return }
+ pre byte[24]; a.srv.read_exact_deadline(pre[..],dl) !_: { a.ok=0; return }
+ initial=h2.read_frame_deadline(a.srv,16384,dl) !_: { a.ok=0; return }
+ if initial.ftype!=h2.FT_SETTINGS||initial.sid!=0 { a.ok=0; return }
+ req=h2.read_frame_deadline(a.srv,16384,dl) !_: { a.ok=0; return }
+ if req.ftype==h2.FT_WINUPD&&req.sid==0 { req=h2.read_frame_deadline(a.srv,16384,dl) !_: { a.ok=0; return } }
+ if req.ftype!=h2.FT_HEADERS||req.sid!=1||req.flags!=(h2.FL_END_HEADERS|h2.FL_END_STREAM) { a.ok=0; return }
+ pool=str.buf_new(); hs=vec.new<hpack.Hdr>()
+ hpack.decode_block(req.payload.as_str(),8,&pool,&hs) !_: { a.ok=0; return }
+ if hs.len!=3||!h2.validate_req_headers(pool.as_str(),&hs) { a.ok=0; return }
+ got_m=false; got_s=false; got_p=false; got_a=false
+ for h in hs:
+  nm=hpack.hdr_name(pool.as_str(),h); vl=hpack.hdr_val(pool.as_str(),h)
+  if nm==":method"&&vl=="GET": got_m=true
+  elif nm==":scheme"&&vl=="file": got_s=true
+  elif nm==":path"&&vl=="/etc/hosts": got_p=true
+  elif nm==":authority": got_a=true
+ if !got_m||!got_s||!got_p||got_a { a.ok=0; return }
+ h2.write_frame_deadline(a.srv,h2.FT_SETTINGS,0,0,"",dl) !_: { a.ok=0; return }
+ h2.write_frame_deadline(a.srv,h2.FT_SETTINGS,h2.FL_ACK,0,"",dl) !_: { a.ok=0; return }
+ b=str.buf_new(); hpack.enc_header(&b,":status","200",false)
+ h2.write_frame_deadline(a.srv,h2.FT_HEADERS,h2.FL_END_HEADERS|h2.FL_END_STREAM,1,b.as_str(),dl) !_: { a.ok=0; return }
+ a.ok=1
+
 test "H2 field section size counts 32 bytes per field after HPACK decoding":
  // An indexed :status 200 and literal x=1 need (7 + 3 + 32) + (1 + 1 + 32).
  b=str.buf_new()
@@ -211,3 +238,44 @@ test "HTTP/2 asterisk OPTIONS omits authority":
  pool.clear(); hs.clear(); hpack.decode_block(req.payload.as_str(),8,&pool,&hs)?
  assert(hs.len==4&&h2.validate_req_headers(pool.as_str(),&hs)&&hpack.hdr_name(pool.as_str(),hs[2])==":path"&&hpack.hdr_name(pool.as_str(),hs[3])=="host")
  resp.close(); cli.close(); srv.close(); ln.close()
+
+test "HTTP/2 accepts a file request without authority":
+ block=str.buf_new()
+ hpack.enc_header(&block,":method","GET",false)
+ hpack.enc_header(&block,":scheme","file",false)
+ hpack.enc_header(&block,":path","/etc/hosts",false)
+ pool=str.buf_new(); hs=vec.new<hpack.Hdr>()
+ hpack.decode_block(block.as_str(),8,&pool,&hs)?
+ assert(h2.validate_req_headers(pool.as_str(),&hs))
+ hpack.enc_header(&block,"host","proxy-field.test",false)
+ pool.clear(); hs.clear(); hpack.decode_block(block.as_str(),8,&pool,&hs)?
+ assert(h2.validate_req_headers(pool.as_str(),&hs))
+ http=str.buf_new()
+ hpack.enc_header(&http,":method","GET",false)
+ hpack.enc_header(&http,":scheme","http",false)
+ hpack.enc_header(&http,":path","/",false)
+ pool.clear(); hs.clear(); hpack.decode_block(http.as_str(),8,&pool,&hs)?
+ assert(!h2.validate_req_headers(pool.as_str(),&hs))
+ http.clear()
+ hpack.enc_header(&http,":method","GET",false)
+ hpack.enc_header(&http,":scheme","HTTPS",false)
+ hpack.enc_header(&http,":path","/",false)
+ pool.clear(); hs.clear(); hpack.decode_block(http.as_str(),8,&pool,&hs)?
+ assert(!h2.validate_req_headers(pool.as_str(),&hs))
+
+test "HTTP/2 client sends a file request without authority":
+ cfg=h2.default_config(); ln=net.listen("127.0.0.1",0)?
+ cli=h2.connect_h2c_timeout("127.0.0.1",ln.port()?,&cfg,2000)?; srv=ln.accept()?
+ missing=h2.request("GET","","http","/"); rejected=false
+ _=cli.send_timeout(&cfg,&missing,0,1000) !badh2: { rejected=true; h2.H2Resp{} }
+ assert(rejected&&!cli.dead&&cli.next_sid==1)
+ missing=h2.request("GET","","HTTPS","/"); rejected=false
+ _=cli.send_timeout(&cfg,&missing,0,1000) !badh2: { rejected=true; h2.H2Resp{} }
+ assert(rejected&&!cli.dead&&cli.next_sid==1)
+ peer=_NoAuthorityPeer{srv=&srv ok=0}; th=sync.spawn(_no_authority_peer,(&peer) as uint) !_: trap()
+ file_req=h2.request("GET","","file","/etc/hosts")
+ sent=true; file_resp=h2.H2Resp{}
+ file_resp=cli.send_timeout(&cfg,&file_req,0,2000) !badh2: { sent=false; h2.H2Resp{} } !_: h2.H2Resp{}
+ _=th.join()
+ assert(sent&&peer.ok==1&&file_resp.status==200)
+ file_resp.close(); cli.close(); srv.close(); ln.close()

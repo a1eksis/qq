@@ -57,7 +57,7 @@ def fixtures():
     shared = {c.name: c for c in build_cases()}
     yield from cleanup_loans(shared)
     for name in ("closure_helper_effects", "closure_cleanup_effects", "owned_fn_invoke_inferred_cleanup",
-                 "f035_fn_to_closure_drop_eff_e105", "compose_late_global", "m3b_no_effect",
+                 "fn_to_closure_drop_eff_e105", "compose_late_global", "m3b_no_effect",
                  "m3b_missing_effect", "m3b_missing_param_effect", "transfer_optional_read",
                  "transfer_optional_field_read", "transfer_catch_partial_effect", "m3b_field_missing_effect",
                  "m3b_replace_projection_effect", "receiver_cleanup_effect", "m3b_pending_effect",

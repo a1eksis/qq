@@ -183,7 +183,7 @@ main() uses alloc:
          _HDR + "put(p *str, s str): *p = s\nrun(fp fn(*str, str) void, p *str) uses alloc: fp(p, str.buf_from(\"tmp\"))\nf() uint uses alloc { saved = \"\"; run(put, &saved); saved.len }\n", selfhost_strict=True),
     # Vec/Map into_iter draining owned elements while keeping borrowed-element soundness
     Case(
-        "f032_into_iter_drain_runtime", "temporal", "run", "pass",
+        "into_iter_drain_runtime", "temporal", "run", "pass",
         "import std/map\n" + _HDR + """struct Item: v str.Buf
 drain_vec(raw vec.Vec<Item>) vec.Vec<Item> uses alloc:
  out = vec.new<Item>()
@@ -206,15 +206,15 @@ main() uses alloc:
  it = m2.into_iter(); drop_val(&it.next())
 """, profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True,
     ),
-    Case("f032_vec_str_into_iter_ret_e122", "temporal", "check", "err:E122",
+    Case("vec_str_into_iter_ret_e122", "temporal", "check", "err:E122",
          _HDR + "f() str uses alloc { b = str.buf_from(\"hi\"); v = vec.new<str>(); v.push(b.as_str()); for s in v.into_iter() { return s }; \"\" }\n", selfhost_strict=True),
-    Case("f032_map_str_into_iter_ret_e122", "temporal", "check", "err:E122",
+    Case("map_str_into_iter_ret_e122", "temporal", "check", "err:E122",
          "import std/map\n" + _HDR + "f() str uses alloc { b = str.buf_from(\"hi\"); m = map.new<uint, str>(); m.set(1, b.as_str()); for _, s in m.into_iter() { return s }; \"\" }\n", selfhost_strict=True),
-    Case("f032_vec_str_into_iter_uaf_e130", "temporal", "check", "err:E130",
+    Case("vec_str_into_iter_uaf_e130", "temporal", "check", "err:E130",
          _HDR + "first(v vec.Vec<str>) ?str uses alloc { it = v.into_iter(); it.next() }\n", selfhost_strict=True),
     # fn -> Fn non-capturing closure coercion with full effect and safety parity
     Case(
-        "f035_fn_to_closure_runtime", "temporal", "run", "pass",
+        "fn_to_closure_runtime", "temporal", "run", "pass",
         _HDR + """_cmp_buf(a, b const *str.Buf) int: str.cmp(*a, *b)
 _id<T>(x T) T: x
 _inc(x uint) uint: x + 1
@@ -239,24 +239,24 @@ main() uses alloc:
  assert(cl2(3) == 3)
 """, profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True,
     ),
-    Case("f035_fn_to_closure_eff_e105", "temporal", "check", "err:E105",
+    Case("fn_to_closure_eff_e105", "temporal", "check", "err:E105",
          _HDR + "_mk(s str) uint uses alloc { b = str.buf_from(s); b.len }\nrun(f Fn(str) uint) uint: f(\"hi\")\nf() uint: run(_mk)\n",
          must_contain=("closure performs undeclared effect(s): alloc", ":3:34: note: calling 'str.buf_from' requires alloc"), selfhost_strict=True),
-    Case("f035_fn_to_closure_drop_eff_e105", "temporal", "check", "err:E105",
+    Case("fn_to_closure_drop_eff_e105", "temporal", "check", "err:E105",
          _HDR + "_drop(b str.Buf) uint: b.len\nrun(f Fn(str.Buf) uint) uint uses alloc: f(str.buf_from(\"a\"))\nf() uint uses alloc: run(_drop)\n",
          must_contain=("closure performs undeclared effect(s): alloc", ":3:7: note: implicit cleanup calling 'str.Buf.close' requires alloc"), selfhost_strict=True),
     Case("fn_to_closure_declared_e105", "temporal", "check", "err:E105",
          "read() uint uses state: 42\nrun(f Fn() uint) uint: f()\nbad() uint: run(read)\n",
          must_contain=("closure performs undeclared effect(s): state", ":1:1: note: function signature requires state"), selfhost_strict=True),
-    Case("f035_fn_to_closure_ret_temp_e122", "temporal", "check", "err:E122",
+    Case("fn_to_closure_ret_temp_e122", "temporal", "check", "err:E122",
          _HDR + "_id(s str) str: s\nf() uint uses alloc { cl Fn(str) str = _id; r = cl(str.buf_from(\"tmp\")); r.len }\n", selfhost_strict=True),
-    Case("f035_fn_to_closure_store_local_e122", "temporal", "check", "err:E122",
+    Case("fn_to_closure_store_local_e122", "temporal", "check", "err:E122",
          _HDR + "_put(p *str, s str): *p = s\nf() str uses alloc { out = \"\"; cl Fn(*str, str) = _put; b = str.buf_from(\"tmp\"); cl(&out, b.as_str()); out }\n", selfhost_strict=True),
-    Case("f035_fn_to_closure_store_temp_e122", "temporal", "check", "err:E122",
+    Case("fn_to_closure_store_temp_e122", "temporal", "check", "err:E122",
          _HDR + "_put(p *str, s str): *p = s\nf() uint uses alloc { out = \"\"; cl Fn(*str, str) = _put; cl(&out, str.buf_from(\"tmp\")); out.len }\n", selfhost_strict=True),
-    Case("f035_fn_to_owned_fn_e116", "temporal", "check", "err:E116",
+    Case("fn_to_owned_fn_e116", "temporal", "check", "err:E116",
          "_inc(x uint) uint: x + 1\ntake(f OwnedFn(uint) uint) uint uses alloc: f(2)\nf() uint uses alloc: take(_inc)\n", selfhost_strict=True),
-    Case("f035_fn_to_closure_fallible_e116", "temporal", "check", "err:E116",
+    Case("fn_to_closure_fallible_e116", "temporal", "check", "err:E116",
          "_may(x uint) uint!bad { if x == 0: fail bad; x }\nrun(f Fn(uint) uint) uint: f(1)\nf() uint: run(_may)\n",
          must_contain=(":3:15: error[E116]: cannot convert fallible function '_may' to 'Fn(uint) uint' (handle errors in a wrapper)",),
          must_not_contain_re=r"(?s)error\[E116\].*error\[E116\]", selfhost_strict=True),
@@ -286,32 +286,32 @@ bad():
  _=apply(item)
 """, min_count=2, must_contain=("method 'Box<str>.weight' parameter 1 has type 'str', 'Rate' expects 'uint'",
                                      "cannot coerce 'Box<uint>' to interface 'Rate' (pass '&item' for a '*Box<uint>')"), selfhost_strict=True),
-    Case("f035_fn_to_closure_default_arity_e116", "temporal", "check", "err:E116",
+    Case("fn_to_closure_default_arity_e116", "temporal", "check", "err:E116",
          "_add(a uint, b uint = 1) uint: a + b\nrun(f Fn(uint) uint) uint: f(1)\nf() uint: run(_add)\n", selfhost_strict=True),
     # Map<K, V> rejects unsupported key types at the caller site with OwnedStrMap hint
-    Case("f037_map_buf_key_e116", "temporal", "check", "err:E116",
+    Case("map_buf_key_e116", "temporal", "check", "err:E116",
          "import std/map\nimport std/str\nmain() uses alloc { m = map.new<Buf, uint>(); m.set(str.buf_from(\"a\"), 1) }\n",
          must_contain=("OwnedStrMap",), selfhost_strict=True),
-    Case("f037_map_struct_key_e116", "temporal", "check", "err:E116",
+    Case("map_struct_key_e116", "temporal", "check", "err:E116",
          "import std/map\nstruct Pt: x, y uint\nmain() uses alloc { m = map.with_cap<Pt, uint>(4); _ = m }\n",
          must_contain=("not supported", "OwnedStrMap"), selfhost_strict=True),
     # for-in on owning Vec element suggests .iter_ref() and .into_iter()
-    Case("f038_for_owning_vec_hint_e123", "temporal", "check", "err:E123",
+    Case("for_owning_vec_hint_e123", "temporal", "check", "err:E123",
          _HDR + "f() uses alloc { xs Vec<Buf> = [str.buf_from(\"a\")]; for x in xs { _ = x } }\n",
          must_contain=(".iter_ref()", ".into_iter()"), selfhost_strict=True),
     # OwnedStrMap.into_iter / into_entries / clone and Map.get_or_put soundness & runtime
-    Case("f039_owned_map_str_into_iter_escape_e122", "temporal", "check", "err:E122",
+    Case("owned_map_str_into_iter_escape_e122", "temporal", "check", "err:E122",
          "import std/owned_map\n" + _HDR + "f() str uses alloc { b = str.buf_from(\"hi\"); m = owned_map.new<str>(); m.set(\"k\", b.as_str()); for _, s in m.into_iter() { return s }; \"\" }\n",
          selfhost_strict=True),
-    Case("f039_owned_map_clone_view_inval_e130", "temporal", "check", "err:E130",
+    Case("owned_map_clone_view_inval_e130", "temporal", "check", "err:E130",
          "import std/owned_map\n" + _HDR + "f() uses alloc { b = str.buf_from(\"hi\"); m = owned_map.new<str>(); m.set(\"k\", b.as_str()); c = m.clone(); b.push(\"!\"); _ = c.get(\"k\") }\n",
          selfhost_strict=True),
-    Case("f039_map_get_or_put_ptr_inval_e130", "temporal", "check", "err:E130",
+    Case("map_get_or_put_ptr_inval_e130", "temporal", "check", "err:E130",
          "import std/map\nf() uses alloc { m = map.new<uint, uint>(); p = m.get_or_put(1, 2); m.set(2, 3); *p = 9 }\n",
          selfhost_strict=True),
     # Read-only captured views stay valid across sort_by/closure calls, while mutating captures still emit E130/E132
     Case(
-        "f059_sort_by_readonly_view_runtime", "temporal", "run", "pass",
+        "sort_by_readonly_view_runtime", "temporal", "run", "pass",
         _HDR + """struct Row: off, len uint
 _cmp_row(a, b const *Row, pool str) int:
  sa = pool[a.off..a.off + a.len]
@@ -330,21 +330,21 @@ main() uses alloc:
  assert(kp.len == 2 && _apply_ro(kp, || if kp.len == 2: 1 else: 0) == 1)
 """, profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True,
     ),
-    Case("f059_sort_by_mut_capture_e130", "temporal", "check", "err:E130",
+    Case("sort_by_mut_capture_e130", "temporal", "check", "err:E130",
          _HDR + """f() int uses alloc:
  pool = str.buf_from("ba"); kp = pool.as_str()
  xs = vec.new<int>(); xs.push(2); xs.push(1)
  xs.sort_by(|a, b| { pool.clear(); if *a < *b: -1 else: 1 })
  if kp.len > 0: 0 else: 1
 """, selfhost_strict=True),
-    Case("f059_sort_by_mut_ptr_capture_e130", "temporal", "check", "err:E130",
+    Case("sort_by_mut_ptr_capture_e130", "temporal", "check", "err:E130",
          _HDR + """f() int uses alloc:
  pool = str.buf_from("ba"); p = &pool; kp = pool.as_str()
  xs = vec.new<int>(); xs.push(2); xs.push(1)
  xs.sort_by(|a, b| { p.clear(); if *a < *b: -1 else: 1 })
  if kp.len > 0: 0 else: 1
 """, selfhost_strict=True),
-    Case("f059_sort_by_bound_mut_closure_e130", "temporal", "check", "err:E130",
+    Case("sort_by_bound_mut_closure_e130", "temporal", "check", "err:E130",
          _HDR + """f() int uses alloc:
  pool = str.buf_from("ba"); kp = pool.as_str()
  xs = vec.new<int>(); xs.push(2); xs.push(1)
@@ -352,7 +352,7 @@ main() uses alloc:
  xs.sort_by(cmp)
  if kp.len > 0: 0 else: 1
 """, selfhost_strict=True),
-    Case("f059_sort_by_rebind_owner_e130", "temporal", "check", "err:E130",
+    Case("sort_by_rebind_owner_e130", "temporal", "check", "err:E130",
          """import std/vec
 struct S: a int[2]
 f() int uses alloc:
@@ -361,39 +361,39 @@ f() int uses alloc:
  xs.sort_by(|a, b| { s = S{a: [3, 4]}; if *a < *b: -1 else: 1 })
  *p
 """, selfhost_strict=True),
-    Case("f059_sort_by_arena_reset_e130", "temporal", "check", "err:E130",
+    Case("sort_by_arena_reset_e130", "temporal", "check", "err:E130",
          "import std/mem\n" + _HDR + """f() int uses alloc:
  ar = mem.arena_new(64); s = ar.dup("hi") ?? ""
  xs = vec.new<int>(); xs.push(2); xs.push(1)
  xs.sort_by(|a, b| { ar.reset(); if *a < *b: -1 else: 1 })
  if s.len > 0: 0 else: 1
 """, selfhost_strict=True),
-    Case("f059_closure_mut_alias_same_call_e132", "temporal", "check", "err:E132",
+    Case("closure_mut_alias_same_call_e132", "temporal", "check", "err:E132",
          _HDR + """_apply(s str, f Fn() int) int: if s.len > 0: f() else: 0
 f() int uses alloc:
  pool = str.buf_from("ba"); kp = pool.as_str()
  _apply(kp, || { pool.clear(); 1 })
 """, selfhost_strict=True),
     # Contextual E010/E016 parser hints + multi-tag inline !a|b { ... } block
-    Case("f060_match_colon_in_brace_e010", "cap", "check", "err:E010",
+    Case("match_colon_in_brace_e010", "cap", "check", "err:E010",
          "import std/vec\nf(xs *vec.Vec<int>):\n xs.sort_by(|a, b| {\n  match *a < *b:\n   true: -1\n   false: 1\n })\n",
          must_contain=("found ':'", "indented ':' blocks are not allowed inside '{ ... }'"), selfhost_strict=True),
-    Case("f060_if_colon_indent_in_brace_e016", "cap", "check", "err:E016",
+    Case("if_colon_indent_in_brace_e016", "cap", "check", "err:E016",
          "f(x int) int:\n g = || {\n  if x > 0:\n   return 1\n  0\n }\n g()\n",
          must_contain=("expected indented block", "indented ':' blocks are not allowed inside '{ ... }'"),
          selfhost_strict=True),
-    Case("f060_catch_arm_indent_in_brace_e016", "cap", "check", "err:E016",
+    Case("catch_arm_indent_in_brace_e016", "cap", "check", "err:E016",
          "g() uint!a|b: fail a\nf() uint:\n g() catch {\n  a:\n   1\n  _: 0\n }\n",
          must_contain=("expected indented block", "indented ':' blocks are not allowed inside '{ ... }'"),
          allow_extra=("E010",), selfhost_strict=True),
-    Case("f060_multiline_expr_newline_e010", "cap", "check", "err:E010",
+    Case("multiline_expr_newline_e010", "cap", "check", "err:E010",
          "f() uint:\n x = 1 +\n  2\n x\n",
          must_contain=("found newline", "wrap multi-line expressions in '( ... )'"), selfhost_strict=True),
-    Case("f060_else_colon_in_brace_e010", "cap", "check", "err:E010",
+    Case("else_colon_in_brace_e010", "cap", "check", "err:E010",
          "import std/vec\nf(xs *vec.Vec<int>):\n xs.sort_by(|a, b| {\n  x = 0\n  else: 1\n })\n",
          must_contain=("found 'else'", "if c { ... } else { ... }"), selfhost_strict=True),
     Case(
-        "f060_inline_multi_tag_brace_runtime", "cap", "run", "pass",
+        "inline_multi_tag_brace_runtime", "cap", "run", "pass",
         """_fail(k uint) uint!open|read: if k == 0: fail open elif k == 1: fail read else: 7
 _pick(n uint, b bool=false, x ?uint=none) uint: if b: 2 else: n
 main():
@@ -410,7 +410,7 @@ main():
     ),
     # Non-escaping closure capturing locals in callbacks (e.g. json.obj_each)
     Case(
-        "f058_obj_each_local_capture_runtime", "temporal", "run", "pass",
+        "obj_each_local_capture_runtime", "temporal", "run", "pass",
         """import std/json
 import std/str
 _parse_store(line str) int:
@@ -432,7 +432,7 @@ main() uses alloc:
  assert(raw == "\\"42\\"")
 """, profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True,
     ),
-    Case("f058_obj_each_mut_after_e130", "temporal", "check", "err:E130",
+    Case("obj_each_mut_after_e130", "temporal", "check", "err:E130",
          """import std/json
 import std/str
 f() uint uses alloc:
@@ -442,7 +442,7 @@ f() uint uses alloc:
  b.push("x")
  raw.len
 """, selfhost_strict=True),
-    Case("f058_obj_each_ret_capture_e122", "temporal", "check", "err:E122",
+    Case("obj_each_ret_capture_e122", "temporal", "check", "err:E122",
          """import std/json
 import std/str
 bad() str uses alloc:
@@ -451,21 +451,21 @@ bad() str uses alloc:
  json.obj_each(b.as_str(), |k, v| { if k == "ts": raw = v; true })
  raw
 """, selfhost_strict=True),
-    Case("f058_obj_each_out_param_e122", "temporal", "check", "err:E122",
+    Case("obj_each_out_param_e122", "temporal", "check", "err:E122",
          """import std/json
 import std/str
 bad(out *str) uses alloc:
  use b = str.buf_from("{\\"ts\\":\\"42\\"}")
  json.obj_each(b.as_str(), |k, v| { if k == "ts": *out = v; true })
 """, selfhost_strict=True),
-    Case("f058_obj_each_param_cb_e122", "temporal", "check", "err:E122",
+    Case("obj_each_param_cb_e122", "temporal", "check", "err:E122",
          """import std/json
 import std/str
 bad(cb Fn(str, str) bool) uses alloc:
  use b = str.buf_from("{\\"ts\\":\\"42\\"}")
  json.obj_each(b.as_str(), cb)
 """, selfhost_strict=True),
-    Case("f058_obj_each_global_cap_e122", "temporal", "check", "err:E122",
+    Case("obj_each_global_cap_e122", "temporal", "check", "err:E122",
          """import std/json
 import std/str
 mut G str = ""
@@ -474,7 +474,7 @@ bad() uses alloc state:
  use b = str.buf_from("{\\"ts\\":\\"42\\"}")
  json.obj_each(b.as_str(), |k, v| { if k == "ts": *p = v; true })
 """, selfhost_strict=True),
-    Case("f058_obj_each_self_field_e122", "temporal", "check", "err:E122",
+    Case("obj_each_self_field_e122", "temporal", "check", "err:E122",
          """import std/json
 import std/str
 struct Holder: saved str
@@ -482,7 +482,7 @@ Holder.load() uses alloc:
  use b = str.buf_from("{\\"ts\\":\\"42\\"}")
  json.obj_each(b.as_str(), |k, v| { if k == "ts": self.saved = v; true })
 """, selfhost_strict=True),
-    Case("f058_closure_2hop_local_escape_e122", "temporal", "check", "err:E122",
+    Case("closure_2hop_local_escape_e122", "temporal", "check", "err:E122",
          """import std/str
 _inner(s str, cb Fn(str) bool): _ = cb(s)
 _outer(cb Fn(str) bool) uses alloc:
@@ -493,7 +493,7 @@ main() uses alloc:
  _outer(|s| { saved = s; true })
  assert(saved.len == 5)
 """, selfhost_strict=True),
-    Case("f058_obj_each_bound_cb_mut_e130", "temporal", "check", "err:E130",
+    Case("obj_each_bound_cb_mut_e130", "temporal", "check", "err:E130",
          """import std/json
 import std/str
 f() uint uses alloc:
@@ -504,7 +504,7 @@ f() uint uses alloc:
  b.push("x")
  raw.len
 """, selfhost_strict=True),
-    Case("f058_obj_each_nested_cb_mut_e130", "temporal", "check", "err:E130",
+    Case("obj_each_nested_cb_mut_e130", "temporal", "check", "err:E130",
          """import std/json
 import std/str
 _wrap(line str, f Fn(str) bool):
@@ -545,7 +545,7 @@ f() uint uses alloc:
          "_f() uint:\n x = 1; y = 2; q = &x; p = &(*q); q = &y; *p\n",
          selfhost_strict=True),
     # LockGuard.as_mut() nested field and free-fn mutation
-    Case("f022_lockguard_nested_and_freefn_runtime", "temporal", "run", "pass",
+    Case("lockguard_nested_and_freefn_runtime", "temporal", "run", "pass",
          """import std/par
 import std/owned_map
 struct State: m owned_map.OwnedStrMap<uint>, n uint
@@ -560,7 +560,7 @@ main() uses alloc sync:
  _inc(st)
  assert(st.n == 2 && st.m.len() == 2)
 """, profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True),
-    Case("f022_lockguard_sibling_inval_e130", "temporal", "check", "err:E130",
+    Case("lockguard_sibling_inval_e130", "temporal", "check", "err:E130",
          """import std/par
 import std/str
 struct State: b str.Buf
@@ -572,7 +572,7 @@ f() uint uses alloc sync:
  s.len
 """, selfhost_strict=True),
     # Sorting mutable slices of borrowed views
-    Case("f066_sort_str_views_runtime", "temporal", "run", "pass",
+    Case("sort_str_views_runtime", "temporal", "run", "pass",
          "import std/sort\n" + _HDR + """struct Box: vs vec.Vec<str>
 main() uses alloc:
  a = str.buf_from("b"); b = str.buf_from("a")
@@ -590,7 +590,7 @@ main() uses alloc:
  sort.sort_str(bp.vs[..])
  assert(box.vs[0] == "a")
 """, profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True),
-    Case("f066_sort_str_elem_ptr_e130", "temporal", "check", "err:E130",
+    Case("sort_str_elem_ptr_e130", "temporal", "check", "err:E130",
          "import std/sort\n" + _HDR + """f() uint uses alloc:
  a = str.buf_from("b"); b = str.buf_from("a")
  views = vec.new<str>(); views.push(a.as_str()); views.push(b.as_str())
@@ -598,7 +598,7 @@ main() uses alloc:
  sort.sort_str(views[..])
  (*p).len
 """, selfhost_strict=True),
-    Case("f066_sort_str_backing_mut_e130", "temporal", "check", "err:E130",
+    Case("sort_str_backing_mut_e130", "temporal", "check", "err:E130",
          "import std/sort\n" + _HDR + """f() uint uses alloc:
  a = str.buf_from("b"); b = str.buf_from("a")
  views = vec.new<str>(); views.push(a.as_str()); views.push(b.as_str())
@@ -607,7 +607,7 @@ main() uses alloc:
  views[0].len
 """, selfhost_strict=True),
     # Disjoint self fields across method receiver and sliced buffer view
-    Case("f069_disjoint_self_field_runtime", "temporal", "run", "pass",
+    Case("disjoint_self_field_runtime", "temporal", "run", "pass",
          """import std/str
 struct EvalState: out str.Buf, base str.Buf
 EvalState.append_base(off, n uint) uses alloc: out.push(base.as_str()[off..off + n])
@@ -616,13 +616,13 @@ main() uses alloc:
  st.append_base(1, 3)
  assert(st.out.as_str() == "ell")
 """, profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True),
-    Case("f069_same_self_field_e132", "temporal", "check", "err:E132",
+    Case("same_self_field_e132", "temporal", "check", "err:E132",
          """import std/str
 struct EvalState: out str.Buf, base str.Buf
 EvalState.append_self(off, n uint) uses alloc: out.push(out.as_str()[off..off + n])
 """, selfhost_strict=True),
     # Box<T> ownership, const-match readonly payloads, view invalidation, Send boundary
-    Case("f052_box_recursive_runtime", "temporal", "run", "pass",
+    Case("box_recursive_runtime", "temporal", "run", "pass",
          """import std/box
 struct BinOp: left Expr, right Expr
 enum Expr:
@@ -641,7 +641,7 @@ main() uses alloc:
  t2 = inc(&t)
  assert(eval(&t) == 42 && eval(&t2) == 44)
 """, profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True),
-    Case("f052_box_par_send_runtime", "temporal", "run", "pass",
+    Case("box_par_send_runtime", "temporal", "run", "pass",
          """import std/box
 import std/par
 worker(b box.Box<int>) int uses alloc: b.get() + 1
@@ -649,48 +649,48 @@ main() uses alloc sync panic:
  h = par.go(worker, box.new(41 as int)) !_: trap()
  assert(h.join() == 42)
 """, profiles=ALL_RT_PROFILES, selfhost_strict=True),
-    Case("f052_box_const_as_mut_e114", "temporal", "check", "err:E114",
+    Case("box_const_as_mut_e114", "temporal", "check", "err:E114",
          "import std/box\nf(b const *box.Box<int>) *int: b.as_mut()\n", selfhost_strict=True),
-    Case("f052_box_const_set_e114", "temporal", "check", "err:E114",
+    Case("box_const_set_e114", "temporal", "check", "err:E114",
          "import std/box\nf(b const *box.Box<int>): b.set(1)\n", selfhost_strict=True),
-    Case("f052_box_const_take_e114", "temporal", "check", "err:E114",
+    Case("box_const_take_e114", "temporal", "check", "err:E114",
          "import std/box\nf(b const *box.Box<int>) int uses alloc: b.take()\n", selfhost_strict=True),
-    Case("f052_box_const_close_e114", "temporal", "check", "err:E114",
+    Case("box_const_close_e114", "temporal", "check", "err:E114",
          "import std/box\nf(b const *box.Box<int>) uses alloc: b.close()\n", selfhost_strict=True),
-    Case("f052_box_get_owning_e116", "temporal", "check", "err:E116",
+    Case("box_get_owning_e116", "temporal", "check", "err:E116",
          "import std/box\n" + _HDR + "f(b const *box.Box<str.Buf>) str.Buf: b.get()\n", selfhost_strict=True),
-    Case("f052_box_no_empty_e105", "temporal", "check", "err:E105",
+    Case("box_no_empty_e105", "temporal", "check", "err:E105",
          "import std/box\nf() box.Box<int>: box.Box<int>{}\n", allow_extra=("E133",), selfhost_strict=True),
-    Case("f052_box_no_eq_e116", "temporal", "check", "err:E116",
+    Case("box_no_eq_e116", "temporal", "check", "err:E116",
          "import std/box\nf(a, b const *box.Box<int>) bool: *a == *b\n", selfhost_strict=True),
-    Case("f052_box_str_ret_e122", "temporal", "check", "err:E122",
+    Case("box_str_ret_e122", "temporal", "check", "err:E122",
          "import std/box\n" + _HDR + "f() box.Box<str> uses alloc { s = str.buf_from(\"hi\"); box.new(s.as_str()) }\n", selfhost_strict=True),
-    Case("f052_box_str_inval_e130", "temporal", "check", "err:E130",
+    Case("box_str_inval_e130", "temporal", "check", "err:E130",
          "import std/box\n" + _HDR + "f() uint uses alloc { s = str.buf_from(\"hi\"); b = box.new(s.as_str()); s.push(\"!\"); b.get().len }\n", selfhost_strict=True),
-    Case("f052_box_take_str_ret_e122", "temporal", "check", "err:E122",
+    Case("box_take_str_ret_e122", "temporal", "check", "err:E122",
          "import std/box\n" + _HDR + "f() str uses alloc { s = str.buf_from(\"hi\"); b = box.new(s.as_str()); b.take() }\n", selfhost_strict=True),
-    Case("f052_box_take_str_inval_e130", "temporal", "check", "err:E130",
+    Case("box_take_str_inval_e130", "temporal", "check", "err:E130",
          "import std/box\n" + _HDR + "f() uint uses alloc { s = str.buf_from(\"hi\"); b = box.new(s.as_str()); v = b.take(); s.push(\"!\"); v.len }\n", selfhost_strict=True),
-    Case("f052_box_replace_str_inval_e130", "temporal", "check", "err:E130",
+    Case("box_replace_str_inval_e130", "temporal", "check", "err:E130",
          "import std/box\n" + _HDR + "f() uint uses alloc { s = str.buf_from(\"hi\"); b = box.new(s.as_str()); old = b.replace(\"ok\"); s.push(\"!\"); old.len }\n", selfhost_strict=True),
-    Case("f052_box_ref_after_close_e130", "temporal", "check", "err:E130",
+    Case("box_ref_after_close_e130", "temporal", "check", "err:E130",
          "import std/box\nf() int uses alloc { b = box.new(1 as int); p = b.as_ref(); b.close(); *p }\n", selfhost_strict=True),
-    Case("f052_box_ref_after_take_e130", "temporal", "check", "err:E130",
+    Case("box_ref_after_take_e130", "temporal", "check", "err:E130",
          "import std/box\nf() int uses alloc { b = box.new(1 as int); p = b.as_ref(); _ = b.take(); *p }\n", selfhost_strict=True),
-    Case("f052_box_par_nonsend_e134", "temporal", "check", "err:E134",
+    Case("box_par_nonsend_e134", "temporal", "check", "err:E134",
          "import std/box\nimport std/par\nw(b box.Box<str>) uint uses alloc: b.get().len\nf(s str) uint uses alloc sync panic { h = par.go(w, box.new(s)) !_: trap(); h.join() }\n", selfhost_strict=True),
-    Case("f052_const_enum_box_as_mut_e114", "temporal", "check", "err:E114",
+    Case("const_enum_box_as_mut_e114", "temporal", "check", "err:E114",
          "import std/box\nenum E: A(box.Box<int>), B\nf(e const *E) { match e { .A(b): *b.as_mut() = 1, .B: return } }\n", selfhost_strict=True),
-    Case("f052_const_enum_box_take_e114", "temporal", "check", "err:E114",
+    Case("const_enum_box_take_e114", "temporal", "check", "err:E114",
          "import std/box\nenum E: A(box.Box<int>), B\nf(e const *E) uses alloc { match e { .A(b): _ = b.take(), .B: return } }\n", selfhost_strict=True),
-    Case("f052_const_enum_box_addrof_e114", "temporal", "check", "err:E114",
+    Case("const_enum_box_addrof_e114", "temporal", "check", "err:E114",
          "import std/box\nenum E: A(box.Box<int>), B\nf(e const *E) { match e { .A(b): { p = &b; _ = *p.as_ref() }, .B: return } }\n", selfhost_strict=True),
-    Case("f052_const_enum_mixed_ptr_e114", "temporal", "check", "err:E114",
+    Case("const_enum_mixed_ptr_e114", "temporal", "check", "err:E114",
          "import std/box\nstruct M: b box.Box<int>, p *int\nenum E: A(M), B\nf(e const *E) { match e { .A(m): { q = m.p; *q = 1 }, .B: return } }\n", selfhost_strict=True),
-    Case("f052_const_enum_raw_ptr_e114", "temporal", "check", "err:E114",
+    Case("const_enum_raw_ptr_e114", "temporal", "check", "err:E114",
          "enum E: Raw(*int), B\nf(e const *E) { match e { .Raw(p): _ = *p, .B: return } }\n", selfhost_strict=True),
     # Error tag binding `as e` in catch/! handlers + actionable E108 hint on `!e:`
-    Case("f043_catch_tag_bind_runtime", "temporal", "run", "pass",
+    Case("catch_tag_bind_runtime", "temporal", "run", "pass",
          """import std/str
 boom(k uint) uint!bad_a|bad_b|bad_c:
  if k == 0: fail bad_a
@@ -717,11 +717,11 @@ main() uses alloc:
   assert(cl() == 5 && f"failed with {e}".as_str() == "failed with bad_a")
   return
 """, profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True),
-    Case("f043_catch_filter_hint_e108", "cap", "check", "err:E108",
+    Case("catch_filter_hint_e108", "cap", "check", "err:E108",
          "import std/str\nboom() uint!bad_a|bad_b: fail bad_a\nmain() uses io alloc:\n _ = boom() !e:\n  puts(f\"failed with {e}\")\n  return\n",
          must_contain=("!_ as e:", "filters error tag 'e'"), selfhost_strict=True),
     # Indented ':' in braced closures, 'is none', and disjoint nested calls
-    Case("f080_colon_indent_in_brace_closure_e010", "cap", "check", "err:E010",
+    Case("colon_indent_in_brace_closure_e010", "cap", "check", "err:E010",
          """import std/vec
 main() uses alloc:
  xs = vec.new<uint>(); xs.push(2); xs.push(1)
@@ -734,7 +734,7 @@ main() uses alloc:
  })
 """, must_contain=("indented ':' blocks are not allowed inside '{ ... }'",),
          must_not_contain_re=r"\bE108\b", selfhost_strict=True),
-    Case("f080_inline_colon_in_brace_closure_runtime", "cap", "run", "pass",
+    Case("inline_colon_in_brace_closure_runtime", "cap", "run", "pass",
          """import std/vec
 main() uses alloc:
  xs = vec.new<uint>(); xs.push(3); xs.push(1); xs.push(2)
@@ -747,14 +747,14 @@ main() uses alloc:
  })
  assert(xs[0] == 1 && xs[1] == 2 && xs[2] == 3)
 """, profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True),
-    Case("f082_is_none_hint_e010", "cap", "check", "err:E010",
+    Case("is_none_hint_e010", "cap", "check", "err:E010",
          """f(x ?uint) uint:
  if x is none: return 1
  if x is not none: return 2
  0
 """, min_count=2, must_contain=("use '== none' or '!= none' instead of 'is none'",),
          must_not_contain_re=r"expected ':' or '\{'", selfhost_strict=True),
-    Case("f069_disjoint_nested_call_runtime", "temporal", "run", "pass",
+    Case("disjoint_nested_call_runtime", "temporal", "run", "pass",
          _HDR + """struct Cell: off, len uint
 struct Table: pool str.Buf, cells vec.Vec<uint>, rows vec.Vec<Cell>
 Table.add_str(s str) uint uses alloc:
@@ -781,7 +781,7 @@ main() uses alloc:
  assert(t.cells.len == 3 && t.rows.len == 3 && t.pool.as_str() == "helloworld!!ptrbuf")
  assert(t.cells[0] == 0 && t.cells[1] == 10 && t.rows[2].off == 15 && t.rows[2].len == 3)
 """, profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True),
-    Case("f069_same_field_nested_call_e132", "temporal", "check", "err:E132",
+    Case("same_field_nested_call_e132", "temporal", "check", "err:E132",
          _HDR + """struct Table: pool str.Buf, cells vec.Vec<uint>
 Table.mutate_cells() uint uses alloc { self.cells.push(99); 1 }
 Table.replace_whole() uint uses alloc { *self = Table{pool = str.buf_new() cells = vec.new<uint>()}; 1 }

@@ -11,7 +11,7 @@ def matrix_cases():
                  "arena_vec_transitive_ok", "cell_view_free_err",
                  "arena_vec_nested_view_join_e130", "arena_cell_nested_view_join_e134",
                  "arena_vec_nested_static_view_after_reset_ok", "arena_vec_helper_return_loop_e130",
-                 "replacement_restore_vec", "f039_map_get_or_put_ptr_inval_e130"):
+                 "replacement_restore_vec", "map_get_or_put_ptr_inval_e130"):
         case = fixtures[name]
         ok = case.expected == "pass"
         codes = () if ok else (case.expected.removeprefix("err:"),) * case.min_count
@@ -347,7 +347,7 @@ f() uint uses alloc:
 
 # Keep the mirrored span check independent of whether the ordinary checker reports the same location.
 EXPECTED_SPANS = {
-    "f039_map_get_or_put_ptr_inval_e130": [(2, 83, 2, 49, 2, 69)],
+    "map_get_or_put_ptr_inval_e130": [(2, 83, 2, 49, 2, 69)],
     "arena_forwarded_reset": [(10, 4, 7, 14, 9, 2)],
     "arena_slice_store_sibling": [(10, 4, 8, 25, 9, 2)],
     "borrowed_table_closed": [(9, 4, 6, 7, 8, 2)],

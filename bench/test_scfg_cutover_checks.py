@@ -49,9 +49,9 @@ def cases():
         "w15_drop_val_const_ptr_e114_err", "mutability_copy", "mutability_get_read",
         "mutability_get", "mutability_match_arm", "mutability_iface_arg_const",
         "mutability_iface_close_const", "mutability_iface_close_mut",
-        "mutability_iface_arg_mut", "f052_const_enum_raw_ptr_e114",
+        "mutability_iface_arg_mut", "const_enum_raw_ptr_e114",
         "state_const_write_still_e114", "state_global_init_rejected",
-        "e105_origin_nested_std_recv_method", "f052_box_no_empty_e105",
+        "e105_origin_nested_std_recv_method", "box_no_empty_e105",
         "c10_arr_over_1gib_err", "a3_c5_generic_pair_1gib_err", "a4_11_gen_fn_1gib_err",
     }
     found = [case for case in build_cases() if case.name in names]

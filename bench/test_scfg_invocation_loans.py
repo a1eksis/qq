@@ -122,7 +122,7 @@ f() uses alloc:
         body = f'  {owner}.push("hi")\n  _=x.len\n  break\n'
         yield replace(loop, name=f"iter_view_write_{owner}", code=header + body, expected=expected), sites
 
-    escape = fixtures["f058_closure_2hop_local_escape_e122"]
+    escape = fixtures["closure_2hop_local_escape_e122"]
     yield escape, ((5, 2), (5, 9), (5, 2))
     owner = ' use b = str.buf_from("hello")\n'
     yield variant(escape, "forward_caller_storage", [

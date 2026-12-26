@@ -1,0 +1,83 @@
+/// Share outbound TCP address selection with the C11 bootstrap compiler.
+import cgen.*
+
+pkg emit(g *CGen) uses alloc mem:
+ w(g,r"static int qq_connect_ms(int fd, const struct sockaddr *sa, socklen_t len, int ms, uint64_t end) {
+ if(!ms) return connect(fd,sa,len);
+ if(!end) end=qq_clock_ns()+(uint64_t)ms*1000000;
+ int flags=fcntl(fd,F_GETFL,0);
+ if(flags<0 || fcntl(fd,F_SETFL,flags|O_NONBLOCK)<0) return -1;
+ if(connect(fd,sa,len)<0){
+  if(errno!=EINPROGRESS && errno!=EINTR) return -1;
+  struct pollfd p={fd,POLLOUT,0};
+  int rc=qq_wait_ms(&p,1,ms,end);
+  if(!rc){errno=ETIMEDOUT;return -1;}
+  if(rc<0 || !(p.revents&(POLLOUT|POLLERR|POLLHUP))) return -1;
+  int e=0; socklen_t n=sizeof(e);
+  if(getsockopt(fd,SOL_SOCKET,SO_ERROR,&e,&n)<0 || n!=sizeof(e)) return -1;
+  if(e){errno=e;return -1;}
+ }
+ return fcntl(fd,F_SETFL,flags);
+}
+
+static int qq_tcp_attempt(const struct sockaddr *sa, socklen_t len, int first, int ms, uint64_t end) {
+ int fd=qq_sock_cloexec(sa->sa_family);
+ if(fd<0) return -1;
+ int rc;
+#if defined(__APPLE__) && defined(CONNECT_RESUME_ON_READ_WRITE)
+ if(first){
+  sa_endpoints_t ep={.sae_dstaddr=sa,.sae_dstaddrlen=len};
+  rc=connectx(fd,&ep,SAE_ASSOCID_ANY,CONNECT_RESUME_ON_READ_WRITE,NULL,0,NULL,NULL);
+ }else
+#else
+ (void)first;
+#endif
+ rc=qq_connect_ms(fd,sa,len,ms,end);
+ if(rc<0){close(fd);return -1;}
+ qq_nosigpipe(fd);
+ return fd;
+}
+
+/* Consume the C string once the destination addresses are ready. */
+static int qq_tcp_dial(char *host, uint16_t port, int first, int ms) {
+ struct sockaddr_in v4={0};
+ if(inet_pton(AF_INET,host,&v4.sin_addr)==1){
+  free(host);
+  v4.sin_family=AF_INET;
+  v4.sin_port=htons(port);
+#if defined(__APPLE__) || defined(__FreeBSD__) || defined(__NetBSD__) || defined(__OpenBSD__) || defined(__DragonFly__)
+  v4.sin_len=sizeof(v4);
+#endif
+  return qq_tcp_attempt((const struct sockaddr*)&v4,sizeof(v4),first,ms,0);
+ }
+ char service[6];
+ char *digits=service+sizeof(service);
+ *--digits=0;
+ do{*--digits=(char)('0'+port%10);port/=10;}while(port);
+ struct addrinfo hints={.ai_family=AF_UNSPEC,.ai_socktype=SOCK_STREAM,.ai_flags=AI_NUMERICSERV};
+ struct addrinfo *res=NULL;
+ int rc=getaddrinfo(host,digits,&hints,&res);
+ free(host);
+ if(rc!=0 || !res){if(res)freeaddrinfo(res);return -1;}
+#if defined(__APPLE__) && defined(CONNECT_RESUME_ON_READ_WRITE)
+ /* Deferred connectx retries only immediate failures. A later refusal surfaces on I/O. */
+ if(first) ms=0;
+#endif
+ uint64_t end=ms ? qq_clock_ns()+(uint64_t)ms*1000000 : 0;
+ int fd=-1;
+ /* Preserve the IPv4 preference of existing clients, including deferred connects. */
+ for(int pass=0;pass<2;pass++){
+  int family=pass ? AF_INET6 : AF_INET;
+  size_t len=pass ? sizeof(struct sockaddr_in6) : sizeof(struct sockaddr_in);
+  for(const struct addrinfo *ai=res;ai;ai=ai->ai_next){
+   if(ai->ai_family!=family || !ai->ai_addr || ai->ai_addrlen<len || ai->ai_addr->sa_family!=family) continue;
+   if(end && qq_clock_ns()>=end) goto done;
+   fd=qq_tcp_attempt(ai->ai_addr,ai->ai_addrlen,first,ms,end);
+   if(fd>=0) goto done;
+  }
+ }
+ done:
+ freeaddrinfo(res);
+ return fd;
+}
+")

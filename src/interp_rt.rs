@@ -343,21 +343,33 @@ impl Vm<'_> {
     }
 
     pub(crate) fn rt_tcp_connect(&mut self, hp: u64, hl: u64, port: u64, ms: u64) -> Option<u64> {
+        use std::net::IpAddr;
+        use std::time::{Duration, Instant};
         if port > 65535 || ms > i32::MAX as u64 { return Some(u64::MAX); }
         let host = self.read_string(hp, hl)?;
         if host.is_empty() { return Some(u64::MAX); }
         let fd = self.tr(next_free_fd(&self.socks, SOCK_FD_BASE, MAX_SOCKS), 0x22)?;
-        let addr = if let Ok(ip) = host.parse::<Ipv4Addr>() {
-            SocketAddr::V4(SocketAddrV4::new(ip, port as u16))
+        let timeout = Duration::from_millis(ms);
+        let dial = |addr, remaining: Duration| if remaining.is_zero() { TcpStream::connect(addr) }
+            else { TcpStream::connect_timeout(&addr, remaining) };
+        let connected = if let Ok(ip) = host.parse::<IpAddr>() {
+            dial(SocketAddr::new(ip, port as u16), timeout).ok()
         } else {
-            let Ok(mut it) = (host.as_str(), port as u16).to_socket_addrs() else { return Some(u64::MAX); };
-            let Some(a) = it.find(SocketAddr::is_ipv4) else { return Some(u64::MAX); };
-            a
+            let Ok(addrs) = (host.as_str(), port as u16).to_socket_addrs() else { return Some(u64::MAX); };
+            let start = (ms != 0).then(Instant::now);
+            let mut connected = None;
+            let addrs = addrs.as_slice();
+            for addr in addrs.iter().filter(|a| a.is_ipv4()).chain(addrs.iter().filter(|a| a.is_ipv6())) {
+                let remaining = if let Some(start) = start {
+                    let left = timeout.saturating_sub(start.elapsed());
+                    if left.is_zero() { break; }
+                    left
+                } else { Duration::ZERO };
+                if let Ok(s) = dial(*addr, remaining) { connected = Some(s); break; }
+            }
+            connected
         };
-        let result = if ms == 0 { TcpStream::connect(addr) } else {
-            TcpStream::connect_timeout(&addr, std::time::Duration::from_millis(ms))
-        };
-        let Ok(s) = result else { return Some(u64::MAX); };
+        let Some(s) = connected else { return Some(u64::MAX); };
         let _ = s.set_nodelay(true);
         self.socks.insert(fd, GuestSock::Stream(s));
         Some(fd as u64)

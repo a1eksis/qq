@@ -285,9 +285,24 @@ fn emit_sync_net_helpers(s: &mut String, u: &Used, library: bool) {
         (u.has(CondSignal), "static inline void qq_csig(uint64_t c) { if (c) pthread_cond_signal((pthread_cond_t*)(uintptr_t)c); }\n"),
         (u.has(CondBroadcast), "static inline void qq_cbcast(uint64_t c) { if (c) pthread_cond_broadcast((pthread_cond_t*)(uintptr_t)c); }\n"),
         (u.any(&[TcpAccept, TcpConnect]), "static void qq_nosigpipe(int fd) {\n int one = 1; (void)one; (void)fd;\n#ifdef SO_NOSIGPIPE\n setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));\n#endif\n#ifdef TCP_NODELAY\n setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));\n#endif\n}\n"),
-        (u.any(&[TcpListen, TcpAccept, TcpConnect]), "static int qq_sock_cloexec(void) {\n#ifdef SOCK_CLOEXEC\n return socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);\n#else\n int fd = socket(AF_INET, SOCK_STREAM, 0);\n if (fd >= 0 && fcntl(fd, F_SETFD, FD_CLOEXEC) != 0) { close(fd); return -1; }\n return fd;\n#endif\n}\n"),
-        (u.has(TcpListen), "static uint64_t qq_tcp_listen(uint64_t hp, uint64_t hl, uint64_t port) { if (port > 65535ULL) return UINT64_MAX; int fd = qq_sock_cloexec(); if (fd < 0) return UINT64_MAX; int one = 1; setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one)); struct sockaddr_in sa; memset(&sa, 0, sizeof(sa)); sa.sin_family = AF_INET; sa.sin_port = htons((uint16_t)port); if (hl == 0) { sa.sin_addr.s_addr = htonl(INADDR_ANY); } else { char *h = qq_cstr(hp, hl); int ok = inet_pton(AF_INET, h, &sa.sin_addr); free(h); if (ok != 1) { close(fd); return UINT64_MAX; } } if (bind(fd, (struct sockaddr*)&sa, sizeof(sa)) < 0 || listen(fd, SOMAXCONN) < 0) { close(fd); return UINT64_MAX; } return (uint64_t)(int64_t)fd; }\n"),
-        (u.has(TcpLocalPort), "static uint64_t qq_tcp_port(uint64_t fd) { if (fd > INT32_MAX) return UINT64_MAX; struct sockaddr_in sa; socklen_t sl = sizeof(sa); if (getsockname((int)fd, (struct sockaddr*)&sa, &sl) < 0) return UINT64_MAX; return (uint64_t)ntohs(sa.sin_port); }\n"),
+        (u.any(&[TcpListen, TcpAccept, TcpConnect]), "static int qq_sock_cloexec(int family) {\n#ifdef SOCK_CLOEXEC\n return socket(family, SOCK_STREAM | SOCK_CLOEXEC, 0);\n#else\n int fd = socket(family, SOCK_STREAM, 0);\n if (fd >= 0 && fcntl(fd, F_SETFD, FD_CLOEXEC) != 0) { close(fd); return -1; }\n return fd;\n#endif\n}\n"),
+        (u.has(TcpListen), "static uint64_t qq_tcp_listen(uint64_t hp, uint64_t hl, uint64_t port) { if (port > 65535ULL) return UINT64_MAX; int fd = qq_sock_cloexec(AF_INET); if (fd < 0) return UINT64_MAX; int one = 1; setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one)); struct sockaddr_in sa; memset(&sa, 0, sizeof(sa)); sa.sin_family = AF_INET; sa.sin_port = htons((uint16_t)port); if (hl == 0) { sa.sin_addr.s_addr = htonl(INADDR_ANY); } else { char *h = qq_cstr(hp, hl); int ok = inet_pton(AF_INET, h, &sa.sin_addr); free(h); if (ok != 1) { close(fd); return UINT64_MAX; } } if (bind(fd, (struct sockaddr*)&sa, sizeof(sa)) < 0 || listen(fd, SOMAXCONN) < 0) { close(fd); return UINT64_MAX; } return (uint64_t)(int64_t)fd; }\n"),
+        (u.has(TcpLocalPort), "static uint64_t qq_tcp_port(uint64_t fd) {
+ if(fd>INT32_MAX) return UINT64_MAX;
+ struct sockaddr_storage sa;
+ socklen_t sl=sizeof(sa);
+ if(getsockname((int)fd,(struct sockaddr*)&sa,&sl)<0) return UINT64_MAX;
+ if(sl>=sizeof(struct sockaddr_in) && sa.ss_family==AF_INET){
+  struct sockaddr_in addr; memcpy(&addr,&sa,sizeof(addr));
+  return ntohs(addr.sin_port);
+ }
+ if(sl>=sizeof(struct sockaddr_in6) && sa.ss_family==AF_INET6){
+  struct sockaddr_in6 addr; memcpy(&addr,&sa,sizeof(addr));
+  return ntohs(addr.sin6_port);
+ }
+ return UINT64_MAX;
+}
+"),
         (u.has(TcpAccept) && !signal_waits, "static uint64_t qq_tcp_accept(uint64_t fd) { if (fd > INT32_MAX) return UINT64_MAX; int c;\n#if defined(__linux__) || defined(__FreeBSD__)\n do { c = accept4((int)fd, NULL, NULL, SOCK_CLOEXEC); } while (c < 0 && errno == EINTR);\n#else\n do { c = accept((int)fd, NULL, NULL); } while (c < 0 && errno == EINTR);\n if (c >= 0 && fcntl(c, F_SETFD, FD_CLOEXEC) != 0) { close(c); return UINT64_MAX; }\n#endif\n if (c >= 0) qq_nosigpipe(c); return (uint64_t)(int64_t)c; }\n"),
         (u.any(&[TcpConnect, PollFds]), "static int qq_wait_ms(struct pollfd *p, nfds_t n, int ms, uint64_t end) {
  for(;;){
@@ -303,25 +318,8 @@ fn emit_sync_net_helpers(s: &mut String, u: &Used, library: bool) {
  }
 }
 "),
-        (u.has(TcpConnect), "static int qq_connect_ms(int fd, struct sockaddr_in *sa, int ms) {
- if(!ms) return connect(fd,(struct sockaddr*)sa,sizeof(*sa));
- uint64_t end=qq_clock_ns()+(uint64_t)ms*1000000;
- int flags=fcntl(fd,F_GETFL,0);
- if(flags<0 || fcntl(fd,F_SETFL,flags|O_NONBLOCK)<0) return -1;
- if(connect(fd,(struct sockaddr*)sa,sizeof(*sa))<0){
-  if(errno!=EINPROGRESS && errno!=EINTR) return -1;
-  struct pollfd p={fd,POLLOUT,0};
-  int rc=qq_wait_ms(&p,1,ms,end);
-  if(!rc){errno=ETIMEDOUT;return -1;}
-  if(rc<0 || !(p.revents&POLLOUT)) return -1;
-  int e=0; socklen_t n=sizeof(e);
-  if(getsockopt(fd,SOL_SOCKET,SO_ERROR,&e,&n)<0 || n!=sizeof(e)) return -1;
-  if(e){errno=e;return -1;}
- }
- return fcntl(fd,F_SETFL,flags);
-}
-"),
-        (u.has(TcpConnect), "static uint64_t qq_tcp_conn(uint64_t hp, uint64_t hl, uint64_t port, uint64_t first, uint64_t ms) { if (port > 65535ULL || ms > 2147483647ULL) return UINT64_MAX; char *h = qq_cstr(hp, hl); struct sockaddr_in sa; memset(&sa, 0, sizeof(sa)); sa.sin_family = AF_INET; sa.sin_port = htons((uint16_t)port); if (inet_pton(AF_INET, h, &sa.sin_addr) != 1) { struct addrinfo hints, *res = NULL; memset(&hints, 0, sizeof(hints)); hints.ai_family = AF_INET; hints.ai_socktype = SOCK_STREAM; if (getaddrinfo(h, NULL, &hints, &res) != 0 || !res || !res->ai_addr || res->ai_addrlen < sizeof(sa)) { if (res) freeaddrinfo(res); free(h); return UINT64_MAX; } memcpy(&sa, res->ai_addr, sizeof(sa)); sa.sin_port = htons((uint16_t)port); freeaddrinfo(res); } free(h); int fd = qq_sock_cloexec(); if (fd < 0) return UINT64_MAX; int rc;\n#if defined(__APPLE__) && defined(CONNECT_RESUME_ON_READ_WRITE)\n if (first) { sa_endpoints_t ep = {.sae_dstaddr=(struct sockaddr*)&sa, .sae_dstaddrlen=sizeof(sa)}; rc=connectx(fd,&ep,SAE_ASSOCID_ANY,CONNECT_RESUME_ON_READ_WRITE,NULL,0,NULL,NULL); } else\n#else\n (void)first;\n#endif\n rc=qq_connect_ms(fd,&sa,(int)ms); if (rc < 0) { close(fd); return UINT64_MAX; } qq_nosigpipe(fd); return (uint64_t)(int64_t)fd; }\n"),
+        (u.has(TcpConnect), super::embedded_runtime(include_str!("../../../selfhost/src/cgen_tcp_connect.qq"))),
+        (u.has(TcpConnect), "static uint64_t qq_tcp_conn(uint64_t hp, uint64_t hl, uint64_t port, uint64_t first, uint64_t ms) { if (!hl || port > 65535ULL || ms > 2147483647ULL) return UINT64_MAX; return (uint64_t)(int64_t)qq_tcp_dial(qq_cstr(hp,hl),(uint16_t)port,first!=0,(int)ms); }\n"),
         (u.has(FdSetNonblock), "#ifdef __APPLE__\n#include <sys/ioctl.h>\n#endif\nstatic uint64_t qq_set_nb(uint64_t fd, uint64_t nb) { if (fd > INT32_MAX) return UINT64_MAX;\n#ifdef __APPLE__\n int on = nb != 0; if (ioctl((int)fd, FIONBIO, &on) == 0) return 0;\n#endif\n int fl = fcntl((int)fd, F_GETFL, 0); if (fl < 0) return UINT64_MAX; return fcntl((int)fd, F_SETFL, nb ? (fl | O_NONBLOCK) : (fl & ~O_NONBLOCK)) < 0 ? UINT64_MAX : 0ULL; }\n"),
         // A library can unload while its host still owns live threads.
         (u.has(PollFds), if library { "static int qq_poll_fd(uint64_t fd) { return (fd >> 63) ? -1 : (fd > INT32_MAX ? INT32_MAX : (int)fd); }\nstatic struct pollfd *qq_poll_reserve(size_t n, void **tmp) { return *tmp = malloc(n * sizeof(struct pollfd)); }\n" } else { include_str!("poll.c") }),

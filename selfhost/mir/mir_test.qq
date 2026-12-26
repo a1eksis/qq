@@ -143,6 +143,26 @@ test "modular carry and masked shift proofs survive wrap but reject stale diviso
  r.code[d].proof=RANGE
  assert(mir_replay.verify(&r)==none)
 
+test "unsigned power divisors preserve masked counts and discarded traps":
+ use m=_lower("f(x,n uint) uint: x/(1<<n)+x%(1<<63)+x/8+x%8\n")
+ use o=_opt(&m)
+ for v in o.code: assert(!(v.op in ast.BO_DIV,ast.BO_REM))
+ for n in [0,1,63,64,65,~0]:
+  x=~0
+  _check(&o,[x,n],(x>>(n&63))+(x>>1)+(x>>3)+7,DONE)
+ use again=_opt(&o)
+ _check(&again,[~0,64],(~0)+(~0>>1)+(~0>>3)+7,DONE)
+ for op in [LOW_BITS,SHR_IMM]:
+  i=_find(&o,op); n=o.code[i].y
+  for bad in [0,64,~0]:
+   o.code[i].y=bad
+   assert(mir_replay.verify(&o)==none)
+  o.code[i].y=n
+ // A discarded numerator still owes its checks in source order.
+ _case("f(s str,i,d uint) uint: ((s[i] as uint)/d)%1\n",[0,3,0],0,BOUNDS)
+ _case("f(s str,i,d uint) uint: ((s[i] as uint)/d)%1\n",[0,1,0],0,DIV_ZERO)
+ _case("f(x,n uint) uint: x/(2<<n)\n",[9,63],0,DIV_ZERO)
+
 test "last-use spill slots and repeated operands need one home":
  use m=_lower("f(x uint) uint:\n y=x+x\n y*y\n")
  for budget in [0,64]:

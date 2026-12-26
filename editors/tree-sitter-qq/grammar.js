@@ -112,8 +112,10 @@ module.exports = grammar({
     constant_declaration: $ => seq(optional('const'), named($._identifier), optional($._annotation), '=', bound($._expr)),
     global_declaration: $ => seq('mut', named($._identifier), optional($._annotation), optional(seq('=', bound($._expr)))),
     _annotation: $ => seq(optional(':'), typed($._type)),
-    struct_declaration: $ => seq(choice('struct', seq('packed', optional('struct'))), named($._identifier),
-      optional($.type_parameters), fieldSuite($)),
+    struct_declaration: $ => choice(
+      seq(choice('struct', seq('packed', optional('struct'))), named($._identifier),
+        optional($.type_parameters), fieldSuite($)),
+      seq('extern', 'struct', named($._identifier))),
     fields: $ => repeat1(seq($.field_declaration, optional(choice(',', ';')))),
     inline_fields: $ => prec.right(1, seq($.field_declaration, repeat(choice(seq(choice(',', ';'), $.field_declaration), $.field_declaration)), optional(choice(',', ';')))),
     field_declaration: $ => prec.right(seq(named($._identifier), optional($._annotation))),

@@ -6,6 +6,7 @@ import argparse
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -197,27 +198,39 @@ def check_abi_roundtrip(exe: Path, stage: str, directory: Path) -> list[str]:
 
 def check_c_header_names(exe: Path, directory: Path) -> None:
     directory.mkdir()
+    (directory / "shapes.qq").write_text("struct Point: x int\n", encoding="utf-8")
     source = directory / "names.qq"
     source.write_text(
+        "import shapes\n"
         "struct Point: x int\n"
         "struct qqp_0: y int\n"
+        "struct shapes_Point_3: x int\n"
         "measure(Point int, qqp_0 int, p Point, extra: qqp_0) int: Point + qqp_0 + p.x + extra.y\n"
         "make_point(Point int) Point: Point{x=Point}\n"
-        "add_len(qq_slice_u8 int, data []byte) int: qq_slice_u8 + (data.len as int)\n",
+        "add_len(qq_slice_u8 int, data []byte) int: qq_slice_u8 + (data.len as int)\n"
+        "shapes_Point() int: 7\n"
+        "imported_x(p shapes.Point) int: p.x\n"
+        "stable_x(p: shapes_Point_3) int: p.x\n",
         encoding="utf-8",
     )
     library = directory / "libnames.a"
     built = run(exe, ["build", "-t", "staticlib", "--emit-header", "-o", str(library), str(source)])
     assert built.returncode == 0, (exe, built.stdout, built.stderr)
+    header = library.with_suffix(".h").read_text(encoding="utf-8")
+    record = re.search(r"\bimported_x\((shapes_Point_\w+) p\);", header)
+    assert record and record[1] != "shapes_Point_3", header
     consumer = """#include "libnames.h"
 int main(void) {
     Point p = { 7 };
     qqp_0 extra = { 3 };
+    IMPORTED_POINT imported = { 19 };
+    shapes_Point_3 stable = { 23 };
     uint8_t data[] = { 1, 2 };
     qq_slice_u8 span = { data, 2 };
-    return measure(5, 11, p, extra) != 26 || make_point(13).x != 13 || add_len(17, span) != 19;
+    return measure(5, 11, p, extra) != 26 || make_point(13).x != 13 || add_len(17, span) != 19 ||
+           imported_x(imported) != 19 || stable_x(stable) != 23 || shapes_Point() != 7;
 }
-"""
+""".replace("IMPORTED_POINT", record[1])
     for compiler, std, suffix in (("gcc", "c11", ".c"), ("clang", "c11", ".c"), ("clang++", "c++11", ".cpp")):
         if not shutil.which(compiler):
             continue

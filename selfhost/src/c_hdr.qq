@@ -73,9 +73,9 @@ pkg reserved_ty(s str) bool:
  s == "qq_str" || s == "qq_bytes" || str.starts_with(s, "qq_slice_") || str.starts_with(s, "qq_cslice_") || str.starts_with(s, "qqt_") || str.starts_with(s, "qqs_") || str.starts_with(s, "qqsl_") || str.starts_with(s, "qqa_") || str.starts_with(s, "qqo_") || str.starts_with(s, "qqe_") || str.starts_with(s, "qqf_") || str.starts_with(s, "qqg_") || str.starts_with(s, "qqr_")
 
 _c_param(p const *AbiPlan, sp *Pool, s str, idx uint) str uses alloc mem:
- if s.len > 0 && !bad_name(s) && !reserved_ty(s) && !p.used_sn.has(s) && !str.starts_with(s, "qqp_"): return s
+ if s.len > 0 && !bad_name(s) && !reserved_ty(s) && (p.used_sn.get(s) ?? 0) == 0 && !str.starts_with(s, "qqp_"): return s
  name=join_u(sp,"qqp_",idx)
- while p.used_sn.has(name): name=join2(sp,name,"_")
+ while (p.used_sn.get(name) ?? 0) != 0: name=join2(sp,name,"_")
  name
 
 _push_c_field_name(sm const *Sema, sid, fi uint, b *str.Buf) uses alloc:
@@ -93,8 +93,7 @@ _push_c_field_name(sm const *Sema, sid, fi uint, b *str.Buf) uses alloc:
   if !used: return
   b.push_byte('_')
 
-_assign_sname(c *_PlanCtx, sid uint) str uses alloc mem:
- if c.s_names[sid].len > 0: return c.s_names[sid]
+_assign_sname(c *_PlanCtx, sid uint) uses alloc mem:
  si = c.sm.structs[sid]; sp = &c.sm.ctx.sp
  prefix = if si.module == 0 || si.module >= c.sm.ctx.mods.len: "" else: c.sm.ctx.mods[si.module].name
  // The public prefix is fixed when the module loads, before later imports.
@@ -102,11 +101,17 @@ _assign_sname(c *_PlanCtx, sid uint) str uses alloc mem:
   suffix=c.sm.ctx.files[c.sm.ctx.mods[si.module].file].sdk_suffix
   prefix=join_u(sp,join3(sp,"std_",prefix[4..],"_"),suffix)
  base = if prefix.len == 0: si.name else: join3(sp,prefix,"_",si.name)
- nm = base
- if c.used_sn.has(nm): nm = join_u(sp, join2(sp, base, "_"), sid)
+ c.s_names[sid] = base
+ if !c.used_sn.has(base): c.used_sn.set(base, sid + 1)
+
+_finish_sname(c *_PlanCtx, sid uint) uses alloc mem:
+ base = c.s_names[sid]
+ if (c.used_sn.get(base) ?? 0) == sid + 1: return
+ sp = &c.sm.ctx.sp
+ nm = join_u(sp, join2(sp, base, "_"), sid)
+ while c.used_sn.has(nm): nm = join2(sp, nm, "_")
  c.used_sn.set(nm, sid + 1)
  c.s_names[sid] = nm
- nm
 
 _add_slice(c *_PlanCtx, elem uint, is_const bool) uses alloc mem:
  if elem == T_U8 && !is_const: c.need_bytes = true
@@ -132,7 +137,7 @@ _mark_ty(c *_PlanCtx, tid uint) uses alloc mem:
 _mark_struct(c *_PlanCtx, sid uint) uses alloc mem:
  if sid >= c.s_need.len || c.s_need[sid] != 0: return
  c.s_need[sid] = 1
- _ = _assign_sname(c, sid)
+ _assign_sname(c, sid)
  si = c.sm.structs[sid]
  if si.is_packed: c.need_packed = true
  else:
@@ -179,12 +184,16 @@ build_plan(sm *Sema) AbiPlan uses alloc mem:
    if !abi.ok(sm, sm.fparams[f.par_s + pi].ty, false) { ok = false; break }
   if !ok: continue
   c.fids.push(fid)
+  // Functions keep their link names. A zero entry reserves a name without defining a typedef.
+  c.used_sn.set(f.name, 0)
  for i..fids.len:
   f = sm.fns[fids[i]]
   _mark_ty(&c, f.ret)
   for pi..f.par_n: _mark_ty(&c, sm.fparams[f.par_s + pi].ty)
  for sid..ns:
-  if s_need[sid] != 0: _topo_struct(&c, sid)
+  if s_need[sid] != 0:
+   _finish_sname(&c, sid)
+   _topo_struct(&c, sid)
  AbiPlan{=fids sids sl_elems s_names used_sn need_str=c.need_str need_bytes=c.need_bytes need_packed=c.need_packed need_alignas=c.need_alignas}
 
 _push_scalar_c(t Ty, b *str.Buf) uses alloc:

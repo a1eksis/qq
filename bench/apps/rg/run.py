@@ -10,7 +10,7 @@ import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
 
-from build import HERE, ROOT, build, build_qq, digest, snapshot
+from build import HERE, ROOT, SOURCES, build, build_qq, digest, snapshot
 from apps.flagship import order, verify_receipts
 import checks
 import fixtures
@@ -44,7 +44,7 @@ def prepare(args):
 def verify(work, info):
     if set(info["programs"]) != set(checks.BYTE):
         raise ValueError("Incomplete program set")
-    verify_receipts(work, info)
+    verify_receipts(work, info, HERE / SOURCES["qq"][0])
     if snapshot() != info["sources"] or digest(work / "sample") != info["launcher_sha256"]:
         raise ValueError("Source or timing launcher changed")
     if digest(Path(info["pcre2"]["path"])) != info["pcre2"]["sha256"]:

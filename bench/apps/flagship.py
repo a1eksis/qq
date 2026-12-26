@@ -91,10 +91,27 @@ def receipt(work, program, version):
     return proof
 
 
-def verify_receipts(work, info):
+def _qq_build_args(qq, source):
+    return [qq, "build", "--release", source]
+
+
+def verify_receipts(work, info, source):
     program = info["programs"]["qq"]
-    compiler = Path(program["argv"][0])
-    if info.get("qq_sha256") != digest(compiler):
+    argv, cwd = program.get("argv"), program.get("cwd")
+    if (not isinstance(argv, list) or len(argv) != 6 or not all(isinstance(arg, str) for arg in argv)
+            or not isinstance(cwd, str)):
+        raise ValueError("Prepared command does not match qq build --release")
+    compiler, output, checkout = Path(argv[0]), Path(argv[-1]), Path(cwd)
+    # Prepared paths describe the original build. A copy still replays by digest.
+    built_source = checkout / source.relative_to(ROOT)
+    expected = [*_qq_build_args(compiler, built_source), "-o", output]
+    if (any(not path.is_absolute() or ".." in path.parts for path in (compiler, output, checkout))
+            or output.parts[-2:] != ("bin", "qq") or argv != list(map(str, expected))):
+        raise ValueError("Prepared command does not match qq build --release")
+    compiler_hash = info.get("qq_sha256")
+    if compiler_hash is None:
+        raise ValueError("Prepared build has no qq compiler digest. Run prepare again.")
+    if compiler_hash != digest(compiler):
         raise ValueError("qq compiler changed since prepare")
     if receipt(work, program, info["tools"]["qq"]) != info["receipt"]:
         raise ValueError("Build receipt changed since prepare")
@@ -104,7 +121,7 @@ def build_qq(work, qq, source):
     os.environ["QQ_STD"] = str(ROOT / "std")
     os.environ["TMPDIR"] = str(work)
     (work / "bin").mkdir()
-    args = [qq, "build", "--release", source]
+    args = _qq_build_args(qq, source)
     program = compile_one(work, "qq", args, ROOT)
     run([qq, "check", "--dead", "--warn-leaks", source], cwd=ROOT)
     run([qq, "fmt", "--check", source], cwd=ROOT)

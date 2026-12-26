@@ -9,6 +9,17 @@ import ast.*; import tys.*; import x64_asm.*; import x64_gen.*; import x64_reg.*
 
 is_sp_param(g *XGen, lid uint) bool: lid < g.sp_ptr.len && g.sp_ptr[lid] != NO
 
+// The direct call path materializes both words into its by-value argument slot.
+scan_slice_forward_arg(g *XGen, call, ai, arg uint) uint:
+ sm = g.sm; ae = sm.einfo[arg]
+ if sm.ctx.exprs[arg].kind != EK_IDENT || ae.rk != RK_LOCAL || !is_sp_param(g, ae.r1) || sm.tys[ae.ty].kind != K_SLICE: return NO
+ ci = sm.einfo[sm.ctx.exprs[call].a]
+ if ci.rk != RK_FN: return NO
+ f = sm.fns[ci.r1]; ei = sm.einfo[call]; pi = sm.arg_slot(ei.ord_s, ei.ord_n, ai)
+ if pi >= f.par_n || sm.fparams[f.par_s + pi].ty != ae.ty: return NO
+ if drop_plan.expr_acts(sm, arg).1 != 0 || drop_plan.has_temp(sm, arg): return NO
+ ae.r1
+
 _str_lit_of(sm *Sema, eid uint) (bool, str):
  ex = sm.ctx.exprs[eid]; ei = sm.einfo[eid]
  if ex.kind == EK_STR: return (true, ex.s)

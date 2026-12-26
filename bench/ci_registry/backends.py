@@ -23,6 +23,7 @@ def suites(c):
         ("test_x64_last_byte", c.sh),
         ("test_x64_parse_fast", ["--compiler", c.qq]),
         ("test_x64_simd", c.sh),
+        ("test_x64_slice_forward", c.sh),
         ("test_x64_traps", c.sh),
         ("test_x64_wrapper_inline", c.sh),
         ("test_x64_in_fast", ["--compiler", c.qq]),

@@ -88,21 +88,43 @@ _module(sm *tys.Sema, sp *Pool, path str) uint uses io alloc mem:
    if file==key: return mi
  NO
 
-_select(sm *tys.Sema, q Selector, mi uint) ?uint uses io:
+_public_receiver(ctx const *Ctx,m Mod,dl Decl) ?str:
+ if dl.kind==DK_TEST: return none
+ if dl.kind==DK_FN:
+  fd=ctx.fndecls[dl.a]
+  if doc.pub_fn(ctx,m,fd): return fd.recv
+  return none
+ if doc.pub_decl(dl): "" else: none
+
+_report_missing(sm *tys.Sema,q Selector,mi uint) uses io alloc:
+ io.eprintln(f"qq doc: public symbol not found: {q.arg}")
+ if mi>=sm.ctx.mods.len: return
+ ctx=sm.ctx; m=ctx.mods[mi]; hints=cli_sdk_hint.Hints{}
+ for di in m.decl_s..m.decl_s+m.decl_n:
+  dl=ctx.decls[di]
+  recv=_public_receiver(ctx,m,dl) else continue
+  if recv==q.recv: hints.offer(q.symbol,dl.name,di)
+  elif recv.len>0 && q.recv.len>0 && dl.name==q.symbol: hints.offer(q.recv,recv,di)
+ if hints.len==0 || (hints.len>1 && hints.scores[0]==hints.scores[1]): return
+ modpath,_=str.split_once(q.arg,".") else return
+ dl=ctx.decls[hints.ids[0]]
+ recv=_public_receiver(ctx,m,dl) else return
+ if recv.len==0: io.eprintln(f"Did you mean {modpath}.{dl.name}?")
+ else: io.eprintln(f"Did you mean {modpath}.{recv}.{dl.name}?")
+
+_select(sm *tys.Sema, q Selector, mi uint) ?uint uses io alloc:
  selected=NO
  if mi<sm.ctx.mods.len:
   m=sm.ctx.mods[mi]
   for di in m.decl_s..m.decl_s+m.decl_n:
    dl=sm.ctx.decls[di]
-   if dl.name!=q.symbol||dl.kind==DK_TEST: continue
-   if dl.kind==DK_FN:
-    fd=sm.ctx.fndecls[dl.a]
-    if fd.recv!=q.recv||!doc.pub_fn(sm.ctx,m,fd): continue
-   elif q.recv.len>0||!doc.pub_decl(dl): continue
+   if dl.name!=q.symbol: continue
+   recv=_public_receiver(sm.ctx,m,dl) else continue
+   if recv!=q.recv: continue
    if selected!=NO { io.eprintln(f"qq doc: ambiguous symbol '{q.arg}'"); return none }
    selected=di
  if selected==NO:
-  io.eprintln(f"qq doc: public symbol not found: {q.arg}")
+  _report_missing(sm,q,mi)
   return none
  selected
 

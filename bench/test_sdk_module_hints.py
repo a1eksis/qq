@@ -27,7 +27,7 @@ def check(qq: Path, sdk: Path, work: Path) -> None:
     guide = run("guide", "std", "collectons")
     result(guide, 2, hinted=True)
     assert guide.stderr == ("qq guide std: no selection for 'collectons'. "
-                            "Did you mean std/collections? Use qq std <mod> for the full API.\n")
+                            "Did you mean std/collections? Use qq doc --compact <mod> for an SDK module summary.\n")
 
     typo = "std/collectons.qq"
     listing = run("std", typo)

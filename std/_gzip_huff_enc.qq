@@ -4,11 +4,29 @@ import std/sort
 
 const _SYM=511
 
+// Equal frequencies retain symbol order because the leaves arrive in symbol order.
+// Use the last bucket for all frequencies above the histogram range.
+_sort_leaves(key []uint,n uint):
+ if n<40: { sort.insertion(key[..n]); return }
+ counts uint[256]
+ for i..n:
+  b=key[i]>>9; b min=255
+  counts[b]++
+ next=0
+ for b..counts.len:
+  size=counts[b]; counts[b]=next; next+=size
+ tail=counts[255]
+ for i..n:
+  value=key[i]; b=value>>9; b min=255
+  target=counts[b]; key[n+target]=value; counts[b]=target+1
+ for i..n: key[i]=key[n+i]
+ sort.insertion(key[tail..n])
+
 // The sorted leaves and the generated internal nodes form two ordered queues.
 // A key stores the frequency followed by the smallest symbol in the subtree.
 pkg build_codes(freq const []uint,lens []byte,max_bits uint) bool:
  if freq.len==0||freq.len>286||lens.len<freq.len||max_bits<1||max_bits>15: return false
- key uint[571]; parent half[571]; counts uint[16]
+ key uint[572]; parent half[571]; counts uint[16]
  leaves=0
  for s..freq.len:
   lens[s]=0
@@ -17,7 +35,7 @@ pkg build_codes(freq const []uint,lens []byte,max_bits uint) bool:
   key[leaves]=(freq[s]<<9)|s; leaves++
  if leaves==0||leaves>1<<max_bits: return false
  if leaves==1: { lens[key[0]&_SYM]=1; return true }
- sort.insertion(key[..leaves])
+ _sort_leaves(key[..],leaves)
  leaf=0; node=leaves; target=leaves*2-1
  for used in leaves..target:
   sum=0; sym=_SYM
@@ -78,3 +96,19 @@ pkg assign_codes(lens const []byte,codes []uint,max_bits uint) bool:
   for _..bits: { rev=(rev<<1)|(c&1); c>>=1 }
   codes[i]=rev
  true
+
+test "canonical gzip code order at the bounded histogram thresholds":
+ freq uint[286]; lens byte[286]; codes uint[286]
+ for n in [39,40,286]:
+  for i..n: freq[i]=if i%17==0: 2048 elif i%13==0: 1 else: 253+((i*5+3)%11)
+  assert(build_codes(freq[..n],lens[..n],15)&&assign_codes(lens[..n],codes[..n],15))
+  digest=0xcbf29ce484222325
+  for i..n: digest=(digest^((lens[i] as uint)<<16)^codes[i])*0x100000001b3
+  expect=if n==39: 0x9b74e2b67cdb9c0d elif n==40: 0xbffb10adb9a7036 else: 0xb7a648b18850e9a0
+  assert(digest==expect)
+ // A length-15 pair also checks zero widths and both ends of the code.
+ edge byte[286]; slots uint[286]
+ edge[0]=1; edge[5]=15; edge[285]=15
+ slots[4]=255
+ assert(assign_codes(edge[..],slots[..],15))
+ assert(slots[0]==0&&slots[4]==0&&slots[5]==1&&slots[285]==16385)

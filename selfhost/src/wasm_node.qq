@@ -18,6 +18,31 @@ const TEXT_CODECS = "const dec=new TextDecoder('utf-8',{ignoreBOM:true}),enc=new
 const NODE_OUTPUT = "const output=(stream,s,nl=0)=>{const b=Buffer.alloc(s.length+nl);b.set(s);if(nl)b[s.length]=10;stream.write(b);};\n"
 const NODE_PRINT = " print_str(p,n){output(process.stdout,sl(p,n),1);},\n eprint_str(p,n){output(process.stderr,sl(p,n),1);},\n"
 
+// A synchronous guest must see the descriptor's count or error before it resumes.
+// Keep line output on the same descriptors so it cannot overtake checked writes.
+pkg push_stdio(sb *Buf) uses alloc:
+ // Node's Windows console stream preserves Unicode regardless of the console code page.
+ // Detect consoles without opening streams on pipes or files.
+ sb.push("let consoleMask;\n")
+ sb.push("function writeStdio(fd,s,o=0){\n")
+ sb.push(" if(o===s.length)return 0;\n")
+ sb.push(" const n=Math.min(s.length-o,0x7fffffff);\n")
+ sb.push(" if(process.platform==='win32'){\n")
+ sb.push("  if(consoleMask===undefined){const {isatty}=require('node:tty');consoleMask=(isatty(1)?1:0)|(isatty(2)?2:0);}\n")
+ sb.push("  if(consoleMask&fd){try{const stream=fd===1?process.stdout:process.stderr;if(!stream.writable)return -1;\n")
+ sb.push("   const b=s.subarray(o,o+n);stream.write(Buffer.isBuffer(s)?b:Buffer.from(b));return n;}catch(_){return -1;}}\n }\n")
+ sb.push(" for(;;){try{return fs.writeSync(fd,s,o,n,null);}catch(e){if(e?.code!=='EINTR')return -1;}}\n}\n")
+ sb.push("function printStdio(fd,s){\n")
+ sb.push(" if(typeof s==='string')s=Buffer.from(s);\n")
+ sb.push(" for(let o=0;o<s.length;){const z=writeStdio(fd,s,o);if(z<=0)break;o+=z;}\n}\n")
+ sb.push("function printLine(fd,s){const b=Buffer.allocUnsafe(s.length+1);b.set(s);b[s.length]=10;printStdio(fd,b);}\n")
+
+pkg push_stdio_prints(sb *Buf) uses alloc:
+ sb.push(" print_str(p,n){printLine(1,sl(p,n));},\n eprint_str(p,n){printLine(2,sl(p,n));},\n")
+ sb.push(" print_u64(v){printStdio(1,BigInt.asUintN(64,v).toString()+'\\n');},\n")
+ sb.push(" print_i64(v){printStdio(1,BigInt.asIntN(64,v).toString()+'\\n');},\n")
+ sb.push(" print_f64(v){printStdio(1,fmtF64(v)+'\\n');},\n")
+
 push_fmt_f64(sb *Buf) uses alloc:
  sb.push("const f64dv=new DataView(new ArrayBuffer(8));\n")
  // Binary64 decimal exponents run from -324 to 308. The largest scale is 14 - (-324).
@@ -83,12 +108,13 @@ pkg push_math_imports(sb *Buf) uses alloc:
  sb.push("});\n")
 
 // Inspect main's tag before a web callback can change it. Older modules have no name table.
-pkg push_entry(sb *Buf, is_test bool, browser bool = false) uses alloc:
+pkg push_entry(sb *Buf, is_test bool, browser bool = false, stdio bool = false) uses alloc:
  if is_test:
   sb.push(" code=E.__qq_test_run(testIdx)|0;\n")
   sb.push(" if(code===1&&typeof E.qq_last_err==='function'){\n")
   sb.push("  const err=E.qq_last_err()>>>0;\n")
-  sb.push("  if(err)process.stderr.write('qq error 0x'+err.toString(16)+'\\n');\n }\n")
+  if stdio: sb.push("  if(err)printStdio(2,'qq error 0x'+err.toString(16)+'\\n');\n }\n")
+  else: sb.push("  if(err)process.stderr.write('qq error 0x'+err.toString(16)+'\\n');\n }\n")
   return
  sb.push(" if(typeof E.__qq_init==='function')E.__qq_init();\n")
  if browser: sb.push(" if(typeof E.main==='function')E.main();else if(typeof E._start==='function')E._start();\n")
@@ -100,7 +126,8 @@ pkg push_entry(sb *Buf, is_test bool, browser bool = false) uses alloc:
  sb.push("  const msg=typeof name==='string'?'qq error: '+name:'qq error 0x'+err.toString(16);\n")
  if browser: sb.push("  console.error(msg);\n }\n")
  else:
-  sb.push("  process.stderr.write(msg+'\\n');code=1;\n }\n")
+  if stdio: sb.push("  printStdio(2,msg+'\\n');code=1;\n }\n")
+  else: sb.push("  process.stderr.write(msg+'\\n');code=1;\n }\n")
   sb.push(" else if(typeof r==='bigint')code=Number(r&0xffn);\n")
   sb.push(" else if(typeof r==='number')code=r&0xff;\n")
 
@@ -165,7 +192,7 @@ pkg push_file_imports(sb *Buf) uses alloc:
  sb.push("  }}finally{d.closeSync();}return retBytes(b.subarray(0,used),ol);}catch(_){return retBytes(null,ol);}},\n")
  sb.push(" write_fd(fd,p,n){\n")
  sb.push("  const k=fd|0,s=sl(p,n);\n")
- sb.push("  if(k===1||k===2){output(k===1?process.stdout:process.stderr,s);return n>>>0;}\n")
+ sb.push("  if(k===1||k===2)return writeStdio(k,s);\n")
  sb.push("  const r=fds.get(k);if(!r||!Number.isSafeInteger(r.pos))return -1;\n")
  sb.push("  try{const z=fs.writeSync(r.fd,s,0,s.length,r.at&&!r.append?r.pos:null);\n")
  sb.push("   if(r.append&&z){try{r.pos=fs.fstatSync(r.fd).size;}catch(_){r.pos=NaN;}}else r.pos+=z;return z;\n")
@@ -216,7 +243,7 @@ node_runner(wasm_path str, is_test bool) Buf uses alloc mem:
  push_fmt_f64(&sb)
  sb.push("const sl=(p,n)=>{const l=n>>>0;return l===0?new Uint8Array(0):new Uint8Array(mem.buffer,p>>>0,l);};\n")
  sb.push("const gs=(p,n)=>dec.decode(sl(p,n));\n")
- sb.push(NODE_OUTPUT)
+ push_stdio(&sb)
  sb.push("const allocStr=(b)=>{const p=inst.exports.qq_alloc(b.length+1)>>>0,u=new Uint8Array(mem.buffer);u.set(b,p);u[p+b.length]=0;return p;};\n")
  sb.push("const retBytes=(b,ol)=>{const o=ol>>>0;if(b===null){if(o)new DataView(mem.buffer).setBigUint64(o,0n,true);return 0;}const p=allocStr(b);if(o)new DataView(mem.buffer).setBigUint64(o,BigInt(b.length),true);return p;};\n")
  push_getenv(&sb)
@@ -225,10 +252,7 @@ node_runner(wasm_path str, is_test bool) Buf uses alloc mem:
  sb.push(" ...qqMath,\n")
  sb.push(" trap(c){throw{qqTrap:c>>>0};},\n")
  sb.push(" exit(c){throw{qqExit:BigInt.asUintN(64,c)};},\n")
- sb.push(NODE_PRINT)
- sb.push(" print_u64(v){process.stdout.write(BigInt.asUintN(64,v).toString()+'\\n');},\n")
- sb.push(" print_i64(v){process.stdout.write(BigInt.asIntN(64,v).toString()+'\\n');},\n")
- sb.push(" print_f64(v){process.stdout.write(fmtF64(v)+'\\n');},\n")
+ push_stdio_prints(&sb)
  push_file_imports(&sb)
  sb.push(" file_exists(p,n){try{return fs.existsSync(gs(p,n))?1:0;}catch(_){return 0;}},\n")
  sb.push(" remove_file(p,n){try{fs.unlinkSync(gs(p,n));return 0;}catch(_){return -1;}},\n")
@@ -260,9 +284,9 @@ node_runner(wasm_path str, is_test bool) Buf uses alloc mem:
  sb.push("}});\n")
  sb.push("const E=inst.exports;mem=E.memory;\n")
  sb.push("try{\n")
- push_entry(&sb,is_test)
+ push_entry(&sb,is_test,stdio=true)
  sb.push("}catch(e){\n")
- sb.push(" if(e&&e.qqTrap!==undefined){process.stderr.write('qq trap 0x'+e.qqTrap.toString(16)+'\\n');code=1;}\n")
+ sb.push(" if(e&&e.qqTrap!==undefined){printStdio(2,'qq trap 0x'+e.qqTrap.toString(16)+'\\n');code=1;}\n")
  sb.push(" else if(e&&e.qqExit!==undefined)code=Number(e.qqExit&0xffn);\n")
  sb.push(" else{console.error(e);code=2;}\n")
  sb.push("}finally{\n")

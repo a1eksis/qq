@@ -1,6 +1,7 @@
 /// Direct AST-to-RISC-V 64-bit (`RV64IMAFD`) backend driver (`riscv64-linux` ELF64 and `riscv64-raw`).
 
 import tys.*; import ast.*; import rv_common.*; import rv64_asm.*; import rv64_rt.*; import rv64_reactor
+import rv64_relax
 
 _probe_stack(a *Asm, n uint) uses alloc:
  if n <= linux_abi.STACK_STEP { a.addi(T4, SP, -2048); a.ld(ZERO, T4, -2048); return }
@@ -33,9 +34,12 @@ emit_epilog(g *RGen) uses alloc:
 emit_linux_elf_ex(sm *Sema, entry uint, release, is_test, unchecked, debug bool) RvOut uses alloc mem:
  g = init_gen(sm, true, release, false, unchecked)
  g.a.bt.active = debug
- _emit_reach_fns(&g, entry, is_test, debug)
+ usage = reach.Usage{}
+ _emit_reach_fns(&g, entry, is_test, debug, if debug: none else: &usage)
  g.a.bt.active = false
  if g.err.len > 0 { em = g.err; return err_out(em) }
+ // Inline instruction words can contain offsets the backend does not track.
+ if !debug && !usage.builtins[BI_ASM_U32]: rv64_relax.compact_calls(&g)
  launches = _launches(g.rt_used)
  args = is_test || launches || has_rt(g.rt_used, RT_ARG) || has_rt(g.rt_used, RT_ARGS_LEN) || has_rt(g.rt_used, RT_GETENV)
  argc_off = if args: linux_abi.argc_offset(g.glob_sz, launches) else: NO
@@ -73,9 +77,9 @@ emit_raw_ex(sm *Sema, entry uint, release, unchecked bool) RvOut uses alloc mem:
  RvOut{ok=true err="" data=out code_len=0}
 
 // --- Reachability, function, init, and main emission ---
-_emit_reach_fns(g *RGen, entry uint, is_test bool, debug bool = false):
+_emit_reach_fns(g *RGen, entry uint, is_test bool, debug bool = false, usage ?*reach.Usage = none):
  if !is_test && entry >= g.sm.fns.len { set_err(g, "riscv64 entry function not found"); return }
- r = reach.compute(g.sm, entry, is_test)
+ r = reach.compute(g.sm, entry, is_test, usage=usage)
  if !g.unchecked && (bk_util.has_seq_idx(g.sm) || (g.release && verify_contract.has_any_con(g.sm, &r.fn_live))) { verify.compute_elidable_ex(g.sm.ctx, g.sm, &r.fn_live, false, false, &g.elid, &g.con) }
  need_init = layout_module(g, &r) || g.is_raw // The raw entry reserves an init call.
  raw_hdr = g.a.pos(); raw_fx = g.a.fixups.len

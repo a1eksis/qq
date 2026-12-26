@@ -98,11 +98,11 @@ _rewrite(src const *Mir,live const []bool,paths *mir_forward.Paths) Mir uses all
 
 struct Link: id, next uint
 
-// Propose bounds on the first incoming edge. If another edge
-// disagrees, revoke the fact and all its uses, even through a loop.
-_lengths(m *Mir) uses alloc:
+// Propose each fact on the first edge. Disagreement revokes only that
+// fact and its dependents, including cycles through loop parameters.
+_facts(m *Mir,kind uint) uses alloc:
  use seen=vec.zeros<bool>(m.blocks.len)
- use dest=vec.zeros<uint>(m.code.len)
+ use dest=vec.zeros<uint>(if kind==NONZERO: 0 else: m.code.len)
  use head=vec.zeros<uint>(m.code.len)
  use links=vec.new<Link>()
  use work=vec.new<uint>()
@@ -110,36 +110,46 @@ _lengths(m *Mir) uses alloc:
   b=m.blocks[bi]
   for arm..edges(b.term):
    e=edge_at(b.term,arm); dst=m.blocks[e.target]
-   if !seen[e.target]:
-    seen[e.target]=true
+   first=!seen[e.target]; seen[e.target]=true
+   if first && kind!=NONZERO:
     for i..e.count: dest[m.args[e.first+i]]=dst.first+i+1
-    for i..e.count:
-     a=m.args[e.first+i]
-     source=origin(m,b.term,arm,a,LE_LEN)
-     if source==ABSENT: continue
-     x=dest[m.code[source].x]
-     if x>dst.first && x<=dst.first+dst.params:
-      m.code[dst.first+i].proof=if length(m.code[a]): LEN_OF else: LE_LEN
-      m.code[dst.first+i].x=x-1
    for i..e.count:
-    id=dst.first+i; param=m.code[id]
-    if param.proof==CHECKED: continue
-    a=origin(m,b.term,arm,m.args[e.first+i],param.proof)
-    if !carries(m,e,dst,param,a): work.push(id)
-    elif m.code[a].op==PARAM:
-     links.push(Link{=id next=head[a]}); head[a]=links.len
+    id=dst.first+i; param=m.code[id]; a=m.args[e.first+i]
+    if param.ty!=NUM: continue
+    proof=if first: kind else: claim(param,kind)
+    if proof==CHECKED: continue
+    text,parent=evidence(m,b.term,arm,a,proof)
+    if first:
+     if text==ABSENT: continue
+     if kind==NONZERO: m.code[id].nonzero=true
+     else:
+      x=dest[text]
+      if x<=dst.first || x>dst.first+dst.params: continue
+      if kind==LT_LEN: m.code[id].y=x
+      else:
+       m.code[id].proof=if length(m.code[a]): LEN_OF else: LE_LEN
+       m.code[id].x=x-1
+    elif !carries(m,e,dst,param,proof,text) { work.push(id); continue }
+    if parent!=ABSENT && m.code[parent].op==PARAM:
+     links.push(Link{=id next=head[parent]}); head[parent]=links.len
  while id=work.pop():
-  if m.code[id].proof==CHECKED: continue
-  m.code[id].proof=CHECKED; m.code[id].x=0
+  if claim(m.code[id],kind)==CHECKED: continue
+  if kind==NONZERO: m.code[id].nonzero=false
+  elif kind==LT_LEN: m.code[id].y=0
+  else { m.code[id].proof=CHECKED; m.code[id].x=0 }
   link=head[id]
   while link!=0:
    next=links[link-1]; work.push(next.id); link=next.next
 
-_prove(m *Mir) bool uses alloc:
- use pred=vec.new<uint>()
- if !incoming(m,&pred): return false
- for i..m.code.len:
-  if m.code[i].op==LENGTH { _lengths(m); break }
+_prove(m *Mir) uses alloc:
+ indices=false; divisors=false
+ for v in m.code:
+  if v.op==INDEX: indices=true
+  if v.op in BO_DIV,BO_REM: divisors=true
+ // Strict comparisons can use a transported length only after its
+ // dependencies have settled, including every incoming back edge.
+ if indices { _facts(m,LE_LEN); _facts(m,LT_LEN) }
+ if divisors: _facts(m,NONZERO)
  use rs=vec.with_cap<Range>(m.code.len)
  for i..m.blocks.len:
   b=m.blocks[i]
@@ -147,12 +157,11 @@ _prove(m *Mir) bool uses alloc:
    v=m.code[id]
    if can_trap(v.op) || (v.op in BO_ADD,BO_SUB,BO_MUL):
     v.proof=RANGE
-    if !replay(m,b,pred[i],v,rs[..]):
+    if !replay(m,v,rs[..]):
      v.proof=GUARD
-     if !replay(m,b,pred[i],v,rs[..]): v.proof=CHECKED
+     if !replay(m,v,rs[..]): v.proof=CHECKED
     m.code[id].proof=v.proof
    r=derive(v,rs[..]); rs.push(r)
- true
 
 _compact(m const *Mir) Mir uses alloc:
  use needed=_live(m)
@@ -171,6 +180,6 @@ optimize(m const *Mir) ?Mir uses alloc:
  use paths=mir_forward.Paths{}
  use folded=_rewrite(input.body,empty[..],&paths)
  out=_compact(&folded)
- if !_prove(&out): return none
+ _prove(&out)
  if checked=verify(&out): return out
  none

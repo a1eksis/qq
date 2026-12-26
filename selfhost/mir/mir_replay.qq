@@ -12,9 +12,13 @@ _value(m const *Mir,b Block,id,limit uint,ty byte) bool:
 _inst(m const *Mir,b Block,id uint) bool:
  v=m.code[id]
  if id-b.first<b.params:
-  if v.op!=PARAM || v.y!=0: return false
-  if v.proof in LEN_OF,LE_LEN: return id>=m.blocks[0].params && v.ty==NUM && _value(m,b,v.x,b.first+b.params,TEXT)
-  return v.proof==CHECKED && (v.ty in NUM,BIT,TEXT,OWN,PENDING,PORT) && v.x==0
+  if v.op!=PARAM: return false
+  if v.proof!=CHECKED || v.nonzero || v.y!=0:
+   if id<m.blocks[0].params || v.ty!=NUM: return false
+   if v.y!=0 && !_value(m,b,v.y-1,b.first+b.params,TEXT): return false
+  if v.proof==CHECKED: return (v.ty in NUM,BIT,TEXT,OWN,PENDING,PORT) && v.x==0
+  return (v.proof in LEN_OF,LE_LEN) && _value(m,b,v.x,b.first+b.params,TEXT)
+ if v.nonzero: return false
  if effect(v.op): return mir_loans.typed(m,b,id,v)
  if v.op==LIT: return v.y==0 && (v.ty==NUM || (v.ty==BIT && v.x<=1))
  if v.op==LENGTH: return v.ty==NUM && v.y==0 && _value(m,b,v.x,id,TEXT)
@@ -46,8 +50,7 @@ _layout(m const *Mir) bool:
   next=b.end
  next==m.code.len
 
-// A numeric parameter may equal the length of a sibling text parameter
-// or be bounded above by that length. Every incoming edge must certify it.
+// An index bound refers to the exact sibling text parameter.
 pkg length(v Inst) bool: v.op==LENGTH || (v.op==PARAM && v.proof==LEN_OF)
 _bounded(v Inst) bool: length(v) || (v.op==PARAM && v.proof==LE_LEN)
 
@@ -58,29 +61,50 @@ _compare(c Inst,arm uint) uint:
  if arm==0: return op
  if op<=BO_NE: BO_EQ+BO_NE-op else: BO_LT+BO_GE-op
 
-// Return the exact source of the length witness, including for an
-// inequality established by taking a particular comparison arm.
-pkg origin(m const *Mir,t Exit,arm,arg,proof uint) uint:
+// Return the source text (zero for a nonzero witness) and any parameter
+// used to transport the fact. A direct guard takes priority over an older
+// strict bound. Length equalities remain available independently.
+pkg evidence(m const *Mir,t Exit,arm,arg,proof uint) (uint,uint):
  v=m.code[arg]
- if length(v): return arg
- if proof==LEN_OF: return ABSENT
- if _bounded(v): return arg
- if t.kind!=BRANCH: return ABSENT
- c=m.code[t.value]; op=_compare(c,arm)
- if (op in BO_LE,BO_LT) && c.x==arg && _bounded(m.code[c.y]): return c.y
- if (op in BO_GE,BO_GT) && c.y==arg && _bounded(m.code[c.x]): return c.x
- ABSENT
+ if proof in LEN_OF,LE_LEN:
+  if length(v) || (proof==LE_LEN && _bounded(v)): return (v.x,arg)
+  if proof==LEN_OF: return (ABSENT,ABSENT)
+ if proof==NONZERO && v.op==LIT && v.x!=0: return (0,ABSENT)
+ if t.kind==BRANCH:
+  c=m.code[t.value]; op=_compare(c,arm)
+  if proof==NONZERO:
+   if (op==BO_GT && c.x==arg) || (op==BO_LT && c.y==arg): return (0,ABSENT)
+   if (op in BO_EQ,BO_NE) && (arg==c.x || arg==c.y):
+    other=m.code[if arg==c.x: c.y else: c.x]
+    if other.op==LIT && (other.x==0)==(op==BO_NE): return (0,ABSENT)
+  else:
+   bound=ABSENT
+   if (op==BO_LT || (op==BO_LE && proof==LE_LEN)) && c.x==arg: bound=c.y
+   if (op==BO_GT || (op==BO_GE && proof==LE_LEN)) && c.y==arg: bound=c.x
+   if bound!=ABSENT && _bounded(m.code[bound]):
+    return (m.code[bound].x,if proof==LE_LEN: bound else: ABSENT)
+ if v.op==PARAM:
+  if proof==LT_LEN && v.y!=0: return (v.y-1,arg)
+  if proof==NONZERO && v.nonzero: return (0,arg)
+ (ABSENT,ABSENT)
 
-pkg carries(m const *Mir,e Edge,dst Block,param Inst,source uint) bool:
- source!=ABSENT && m.code[source].x==m.args[e.first+(param.x-dst.first)]
+pkg claim(v Inst,kind uint) uint:
+ if kind==NONZERO: return if v.nonzero: NONZERO else: CHECKED
+ if kind==LT_LEN: return if v.y!=0: LT_LEN else: CHECKED
+ v.proof
 
-// Zero means no predecessor, ABSENT means multiple incoming edges.
-// Otherwise the low bit selects the branch arm, even for duplicate targets.
-pkg incoming(m const *Mir,pred *Vec<uint>) bool uses alloc:
- pred.reset_zeros(m.blocks.len)
+pkg carries(m const *Mir,e Edge,dst Block,v Inst,proof,text uint) bool:
+ if text==ABSENT: return false
+ if proof==NONZERO: return true
+ id=if proof==LT_LEN: v.y-1 else: v.x
+ text==m.args[e.first+(id-dst.first)]
+
+// Validate every arm, including duplicate targets and loop back edges.
+_incoming(m const *Mir) bool uses alloc:
+ use seen=vec.zeros<bool>(m.blocks.len)
  next=0
  for bi,b in m.blocks:
-  if bi!=0 && pred[bi]==0: return false
+  if bi!=0 && !seen[bi]: return false
   for arm..edges(b.term):
    e=edge_at(b.term,arm)
    if e.target==0 || e.target>=m.blocks.len || e.first!=next || e.count>m.args.len-next: return false
@@ -89,11 +113,14 @@ pkg incoming(m const *Mir,pred *Vec<uint>) bool uses alloc:
    for i..e.count:
     param=m.code[dst.first+i]; arg=m.args[next+i]
     if !_value(m,b,arg,b.end,param.ty): return false
-    if param.proof!=CHECKED:
-     source=origin(m,b.term,arm,arg,param.proof)
-     if !carries(m,e,dst,param,source): return false
+    if param.ty==NUM:
+     for kind in [LE_LEN,LT_LEN,NONZERO]:
+      proof=claim(param,kind)
+      if proof==CHECKED: continue
+      text,_=evidence(m,b.term,arm,arg,proof)
+      if !carries(m,e,dst,param,proof,text): return false
    next+=e.count
-   pred[e.target]=if pred[e.target]==0: 2*(bi+1)+arm else: ABSENT
+   seen[e.target]=true
  next==m.args.len
 
 // Unsigned intervals with known one and possible one bits. Lose precision
@@ -123,46 +150,27 @@ pkg derive(v Inst,rs const []Range) Range:
  if v.op==BO_SUB: return _interval(a.lo-b.hi,a.hi-b.lo)
  _interval(a.lo*b.lo,a.hi*b.hi)
 
-_arg(m const *Mir,b Block,e Edge,id uint) uint:
- if id>=b.first && id-b.first<e.count: m.args[e.first+id-b.first] else: ABSENT
-
-_guard(m const *Mir,b Block,p uint,v Inst) bool:
- if p==0 || p==ABSENT || !can_trap(v.op): return false
- t=m.blocks[(p>>1)-1].term
- if t.kind!=BRANCH: return false
- arm=p&1; e=edge_at(t,arm); cond=m.code[t.value]
- op=_compare(cond,arm)
- if op==0: return false
- y=_arg(m,b,e,v.y)
- if y==ABSENT: return false
- if v.op==INDEX:
-  if !(op in BO_LT,BO_GT): return false
-  index=if op==BO_LT: cond.x else: cond.y
-  bound=m.code[if op==BO_LT: cond.y else: cond.x]
-  return index==y && _bounded(bound) && bound.x==_arg(m,b,e,v.x)
- if op==BO_LT: return y==cond.y
- if op==BO_GT: return y==cond.x
- if !(op in BO_EQ,BO_NE) || (y!=cond.x && y!=cond.y): return false
- other=m.code[if y==cond.x: cond.y else: cond.x]
- other.op==LIT && (other.x==0)==(op==BO_NE)
-
-pkg replay(m const *Mir,b Block,p uint,v Inst,rs const []Range) bool:
- if v.proof==GUARD: return _guard(m,b,p,v)
+pkg replay(m const *Mir,v Inst,rs const []Range) bool:
+ if v.proof==GUARD:
+  if !can_trap(v.op): return false
+  y=m.code[v.y]
+  if y.op!=PARAM: return false
+  if v.op==INDEX: return y.y==v.x+1
+  return y.nonzero
  if v.proof!=RANGE: return false
  if v.op in BO_DIV,BO_REM: return rs[v.y].lo!=0
  (v.op in BO_ADD,BO_SUB,BO_MUL) && _no_wrap(v.op,rs[v.x],rs[v.y])
 
 pkg verify(m const *Mir) ?VerifiedMir uses alloc:
  if !_layout(m): return none
- use pred=vec.new<uint>()
- if !incoming(m,&pred): return none
+ if !_incoming(m): return none
  has_owners=false
  use rs=vec.with_cap<Range>(m.code.len)
- for i,b in m.blocks:
+ for b in m.blocks:
   for id in b.first..b.end:
    v=m.code[id]
    if linear(v.ty): has_owners=true
-   if v.op!=PARAM && v.proof!=CHECKED && !replay(m,b,pred[i],v,rs[..]): return none
+   if v.op!=PARAM && v.proof!=CHECKED && !replay(m,v,rs[..]): return none
    rs.push(derive(v,rs[..]))
  if has_owners && !mir_loans.check(m): return none
  VerifiedMir{body=m}

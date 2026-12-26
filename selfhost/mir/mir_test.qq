@@ -27,7 +27,7 @@ _opt(m const *Mir) Mir uses alloc:
 _check(m const *Mir,args const []uint,want uint,status byte) uses alloc:
  for r in [0,1,2,4,9]:
   plan=mir_alloc.allocate(m,r) else { assert(false); return }
-  got=run(m,&plan,args,["abc","xyz",""],128)
+  got=run(m,&plan,args,["abc","xyz","","a"],128)
   assert(got.status==status && got.value==want)
 
 _case(src str,args const []uint,want uint,status byte=DONE) uses alloc mem io:
@@ -259,4 +259,44 @@ test "lazy branches carry partial expressions across block boundaries":
  assert(o.code[index].proof==GUARD)
  guard=_find(&o,ast.BO_LT)
  o.code[guard].op=ast.BO_LE
+ assert(mir_replay.verify(&o)==none)
+
+const _BOTH="f(s,t str,b bool) uint:\n n=s.len\n n!=0 && n<t.len && b else return 0\n a=(t[n] as uint)/n\n for j..n: a+=s[j] as uint\n a\n"
+const _EITHER="f(s str,i,d uint,b bool) uint:\n if !((b && i<s.len && d>0) || (!b && s.len>i && d!=0)): return 0\n (s[i] as uint)%d\n"
+
+test "compound guards keep independent length, strict index and divisor facts":
+ _case(_BOTH,[2,1,1],0)
+ _case(_BOTH,[3,0,1],195)
+ _case(_BOTH,[0,1,1],0)
+ _case(_EITHER,[0,1,9,0],8)
+ _case(_EITHER,[0,1,9,1],8)
+ _case(_EITHER,[2,0,0,0],0)
+ use m=_lower(_BOTH)
+ use o=_opt(&m)
+ for v in o.code:
+  if can_trap(v.op): assert(v.proof==GUARD)
+ n=o.code[_find(&o,ast.BO_DIV)].y
+ assert(o.code[n].proof==LEN_OF && o.code[n].nonzero && o.code[n].y!=0)
+ o.code[n].y=o.code[n].x+1
+ assert(mir_replay.verify(&o)==none)
+ use pair=_lower(_EITHER)
+ use join=_opt(&pair)
+ for v in join.code:
+  if can_trap(v.op): assert(v.proof==GUARD)
+ // Change just one arm. The other predecessor still proves the divisor.
+ ne=_find(&join,ast.BO_NE)
+ join.code[ne].op=ast.BO_EQ
+ assert(mir_replay.verify(&join)==none)
+
+test "a later edge can revoke one transported fact without losing the other":
+ src="f(s str,i,d,n uint) uint:\n i<s.len && d!=0 else return 0\n a=0\n for j..n { a+=(s[i] as uint)/d; d=j }\n a\n"
+ _case(src,[0,1,1,2],0,DIV_ZERO)
+ _case(src,[0,1,1,1],98)
+ use m=_lower(src)
+ use o=_opt(&m)
+ assert(o.code[_find(&o,INDEX)].proof==GUARD)
+ div=_find(&o,ast.BO_DIV)
+ assert(o.code[div].proof==CHECKED)
+ o.code[o.code[div].y].nonzero=true
+ o.code[div].proof=GUARD
  assert(mir_replay.verify(&o)==none)

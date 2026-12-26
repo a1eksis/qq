@@ -1,0 +1,75 @@
+import a64_asm: Fixup, FX_FN, encode_b
+import a64_opt9: build_cfg9
+import a64_licm_addr: licm_frame_address10
+
+_pilot(words *Vec<word>, fixes *Vec<Fixup>, traps *Vec<uint>, cached bool = false) bool uses alloc mem:
+ use cfg = Vec<uint>{}
+ top uint[1] = [3]; back uint[1] = [14]; nb uint = 0xffffffff
+ if cached:
+  nb = build_cfg9(words.ptr, fixes.ptr, traps.ptr, &cfg, 0, 0, words.len, 0, fixes.len, 0, traps.len, false, trust { 0 as *uint })
+ licm_frame_address10(words, fixes, traps, &cfg, 0, 0, words.len, 0, 0, 1, top.ptr, back.ptr, false, &nb)
+
+_code() Vec<word> uses alloc:
+ words = Vec<word>{}
+ for w in [
+  0xaa0003e9, // mov x9, x0 if an alternate entry is injected below
+  0xaa0303fa, // mov x26, x3
+  0xd503201f,
+  0x910243a1, // add x1, x29, #144
+  0x8b1a0750, // add x16, x26, x26, lsl #1
+  0x8b100c29, // add x9, x1, x16, lsl #3
+  0xf9400520, // ldr x0, [x9, #8]
+  0xb4000100, // cbz x0, exit
+  0xeb02001f, // cmp x0, x2
+  0xd503201f, // reserved bounds trap
+  0xf9000520, // str x0, [x9, #8]
+  0xd503201f, // reserved ordinary call
+  0xd503201f,
+  0xb5fffed6, // cbnz x22, header
+  0x17fffff5, // b header
+  0xd503201f,
+  0xaa1f03fa, // overwrite x26 as the epilogue would
+  0xd65f03c0,
+ ]: words.push(w as word)
+ words
+
+_call() Vec<Fixup> uses alloc:
+ fixes = Vec<Fixup>{}
+ fixes.push(Fixup{kind=FX_FN idx=11})
+ fixes
+
+_traps() Vec<uint> uses alloc:
+ traps = Vec<uint>{}
+ traps.push((9 << 16) | (2 << 5))
+ traps
+
+test "AArch64 carries the frame address through ordinary call and checked backedges":
+ for cached in [false, true]:
+  use words = _code(); use fixes = _call(); use traps = _traps()
+  assert(_pilot(&words, &fixes, &traps, cached))
+  assert(words.len == 21 && words[3] == 0x910243a1 && words[4] == 0x8b1a0750 && words[5] == 0x8b100c3a)
+  assert(words[6] == 0x910243a1 && words[7] == 0 && words[8] == 0)
+  assert(words[9] == 0xf9400740 && words[13] == 0xf9000740)
+  assert(words[16] == 0xb5fffed6 && words[17] == 0x17fffff5)
+  assert(words[10] == 0xb4000100 && fixes[0].idx == 14 && traps[0] == ((12 << 16) | (2 << 5)))
+
+test "AArch64 keeps the address chain if it can observe the original index or a changed frame":
+ for variation..7:
+  use words = _code(); use fixes = _call(); use traps = _traps()
+  match variation:
+   0: words[15] = 0xaa1a03e0 // use x26 on the normal exit
+   1: words[12] = 0x9100075a // overwrite x26 inside the loop
+   2: words[12] = 0x910043bd // mutate x29 inside the loop
+   3: words[2] = 0xb5000082 // cbnz x2 to the load, bypassing the header
+   4: words[12] = 0xd63f0180 // blr x12
+   5: words[12] = 0x97fffff7 // raw bl into the loop
+   6 { words[2] = 0; words[14] = encode_b(-12) } // target a deleted slot before the header
+  assert(!_pilot(&words, &fixes, &traps))
+  assert(words.len == 18 && words[5] == 0x8b100c29 && fixes[0].idx == 11 && traps[0] == ((9 << 16) | (2 << 5)))
+
+test "AArch64 keeps the address move when another definition reaches a join":
+ use words = _code(); use fixes = _call(); use traps = _traps()
+ words[7] = 0xb4000060 // cbz x0 to the store with the original address
+ words[8] = 0xaa0103e9 // other edge supplies x1 instead
+ assert(_pilot(&words, &fixes, &traps))
+ assert(words[8] == 0xaa1a03e9 && words[9] == 0xf9400520 && words[13] == 0xf9000520)

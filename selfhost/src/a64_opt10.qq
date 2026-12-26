@@ -7,6 +7,7 @@ import a64_opt7.*
 import a64_opt9.*
 import a64_opt12.*
 import a64_opt10_licm.*
+import a64_licm_addr: licm_frame_address10
 
 struct FpLitState: cnt uint, orig uint[64], vals uint[64], dt byte[64]
 
@@ -320,6 +321,7 @@ peep_licm10(words *Vec<word>, fixups *Vec<Fixup>, trap_brs *Vec<uint>, pmp *Vec<
    if !_fp_prom_run(words, fixups, trap_brs, pmp, sw, body, tot, sf, st_tr, ln, l_top.ptr, l_bak.ptr, ret_x1, cfg_nb):
     have_sc = false; break
    res = 3; have_sc = false
+ try_addr = !no_fp
  for _sp..8:
   tot = words.len - sw; if tot > 1000: break
   wp = trust { (words.ptr as uint + sw * 4) as *word }
@@ -327,9 +329,14 @@ peep_licm10(words *Vec<word>, fixups *Vec<Fixup>, trap_brs *Vec<uint>, pmp *Vec<
    ln, _ = licm10_scan_loops(wp, body, tot, l_top.ptr, l_bak.ptr, l_minb.ptr, false)
   have_sc = false
   if ln == 0: break
+  if try_addr:
+   try_addr = false
+   if licm_frame_address10(words, fixups, trap_brs, pmp, sw, body, tot, sf, st_tr, ln, l_top.ptr, l_bak.ptr, ret_x1, cfg_nb):
+    *mn_p = 0xffffffff; res = 3; continue
   has_cf = res != 0
   if !has_cf:
-   has_cf = licm10_has_hoist_cand(wp, fixups.ptr, sw, sf, fixups.len, ln, l_top.ptr, l_minb.ptr, no_fp)
+   wp_pre = trust { (words.ptr as uint + sw * 4) as *word }
+   has_cf = licm10_has_hoist_cand(wp_pre, fixups.ptr, sw, sf, fixups.len, ln, l_top.ptr, l_minb.ptr, no_fp)
   if !has_cf: break
   r1 = licm10_run(words, fixups, trap_brs, pmp, sw, body, tot, sf, st_tr, ln, l_top.ptr, l_bak.ptr, ret_x1, no_fp, cfg_nb, mn_p)
   if r1 == 0: break

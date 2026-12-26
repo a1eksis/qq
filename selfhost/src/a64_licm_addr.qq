@@ -1,0 +1,154 @@
+/// Carries a frame-derived address across a loop in its dead callee-saved index.
+import a64_asm.*
+import a64_opt9: br_tgt9, build_cfg9, cls9, splice_ph
+
+struct LoopAddr:
+ scale_p uint
+ sum_p uint
+ idx uint
+ base_r uint
+ scale_r uint
+ addr_r uint
+
+_next(wp *word, start, end uint) uint:
+ p = start
+ trust { while p < end && wp[p] == 0: p++ }
+ p
+
+_header(wp *word, top, back uint, p *LoopAddr) bool:
+ wa = trust { wp[top] as uint }
+ if (wa & 0xff8003e0) != 0x910003a0 || (wa & 31) >= 18: return false
+ base = wa & 31
+ m = _next(wp, top + 1, back)
+ if m == back: return false
+ wm = trust { wp[m] as uint }; idx = (wm >> 5) & 31; sc = wm & 31
+ if idx < 19 || idx > 28 || sc >= 18 || sc == base || ((wm >> 16) & 31) != idx || (wm & 0xffe00000) != 0x8b000000: return false
+ a = _next(wp, m + 1, back)
+ if a == back: return false
+ ws = trust { wp[a] as uint }; addr = ws & 31
+ if addr >= 18 || addr == base || addr == sc || ((ws >> 16) & 31) != sc || (ws & 0xffe003e0) != (0x8b000000 | (base << 5)): return false
+ *p = LoopAddr{scale_p=m sum_p=a idx=idx base_r=base scale_r=sc addr_r=addr}
+ true
+
+// Insertion may only relocate recognized direct branches and tracked fixups.
+_controls(wp *word, body, tot, top, back uint) bool:
+ trust:
+  for k in body..tot:
+   w = wp[k] as uint
+   if w == 0 || w == 0xd503201f || w == 0xd65f03c0 || (w & 0xffe0001f) == 0xd4200000: continue
+   if (w & 0x1f000000) == 0x10000000 || (w & 0x3b000000) == 0x18000000: return false
+   if (w & 0x1c000000) != 0x14000000: continue
+   t = br_tgt9(k, w)
+   if t < (body as int) || (t as uint) >= tot: return false
+   dest = _next(wp, t as uint, tot)
+   if dest == tot || (dest == top && k >= top && k <= back && (t as uint) != top): return false
+ true
+
+_refs(w, tag uint, ret_x1 bool) (uint, uint):
+ u, d, _, _, _ = cls9(w, tag, ret_x1)
+ (u, d)
+
+_region(wp *word, mp *uint, tot, nb, back, h, last uint, p *LoopAddr, ret_x1 bool) bool:
+ entries = 0; repeat = false; o_gi = tot + nb * 2; idx_m = 1 << p.idx
+ trust:
+  for b..nb:
+   bi = mp[tot + b]; s0 = (bi >> 32) & 0xffff; s1 = (bi >> 48) & 0xffff
+   inside = b >= h && b <= last
+   for j..2:
+    s = if j == 0: s0 else: s1
+    if s >= nb || (j == 1 && s0 == s1): continue
+    dest_in = s >= h && s <= last
+    if !inside && dest_in:
+     if s != h: return false
+     entries++
+    elif inside && !dest_in:
+     if (mp[o_gi + s] & idx_m) != 0: return false
+    elif inside && s == h: repeat = true
+  if entries != 1 || !repeat: return false
+  for k in (p.sum_p + 1)..(back + 1):
+   w = wp[k] as uint; if w == 0: continue
+   tag = mp[k] >> 32; tk = tag >> 24
+   if tk == 4 || tk == 5 || tk == 6: return false
+   u, d = _refs(w, tag, ret_x1)
+   if u == 0xffffffff || (u & idx_m) != 0 || (d & (idx_m | (1 << 29))) != 0: return false
+ true
+
+_live_after(wp *word, mp *uint, tot, nb, h, pos uint, ret_x1 bool) uint:
+ trust:
+  live = mp[tot + nb * 2 + h] >> 32
+  k = (mp[tot + h] >> 16) & 0xffff
+  while k > pos:
+   k--; u, d = _refs(wp[k] as uint, mp[k] >> 32, ret_x1)
+   live = (live & ~d) | u
+  return live
+ 0xffffffff
+
+// Follow the old address only until it is killed. Every reached block must
+// receive that value from all its predecessors before an operand is changed.
+_address_uses(wp *word, mp *uint, tot, nb, h, last uint, p *LoopAddr, ret_x1 bool, edits *uint) uint:
+ seen uint[8]; forward uint[8]; todo uint[32]; todo[0] = h; n = 1; count = 0; addr_m = 1 << p.addr_r
+ trust:
+  seen[h >> 6] |= 1 << (h & 63)
+  while n > 0:
+   n--; b = todo[n]; bi = mp[tot + b]
+   start = if b == h: p.sum_p + 1 else: bi & 0xffff
+   end = (bi >> 16) & 0xffff; killed = false
+   for k in start..end:
+    w = wp[k] as uint; if w == 0: continue
+    u, d = _refs(w, mp[k] >> 32, ret_x1)
+    if u == 0xffffffff: return 0
+    if (u & addr_m) != 0:
+     if (w & 0x3f000000) != 0x39000000 || ((w >> 5) & 31) != p.addr_r || (w & 31) == p.addr_r || count == 16: return 0
+     edits[count] = k; count++
+    if (d & addr_m) != 0 { killed = true; break }
+   if killed: continue
+   forward[b >> 6] |= 1 << (b & 63)
+   for j..2:
+    s = (bi >> (32 + j * 16)) & 0xffff
+    if s >= nb || s == h || (mp[tot + nb * 2 + s] & addr_m) == 0: continue
+    if s < h || s > last: return 0
+    bm = 1 << (s & 63)
+    if (seen[s >> 6] & bm) != 0: continue
+    if n == 32: return 0
+    seen[s >> 6] |= bm; todo[n] = s; n++
+  for b..nb:
+   if (forward[b >> 6] & (1 << (b & 63))) != 0: continue
+   bi = mp[tot + b]
+   for j..2:
+    s = (bi >> (32 + j * 16)) & 0xffff
+    if s < nb && s != h && (seen[s >> 6] & (1 << (s & 63))) != 0: return 0
+ count
+
+licm_frame_address10(words *Vec<word>, fixups *Vec<Fixup>, traps *Vec<uint>, pmp *Vec<uint>, sw, body, tot, sf, st_tr, loop_n uint, tops, backs *uint, ret_x1 bool, cfg_nb *uint) bool uses alloc mem:
+ wp = trust { (words.ptr as uint + sw * 4) as *word }
+ // If DCE deleted dead instructions without invalidating the CFG, its
+ // liveness may include extra registers. That only limits the rewrite.
+ nb = *cfg_nb
+ for i..loop_n:
+  top = trust { tops[i] }; back = trust { backs[i] }; p LoopAddr
+  if !_header(wp, top, back, &p): continue
+  if nb == 0xffffffff:
+   nb = build_cfg9(wp, fixups.ptr, traps.ptr, pmp, sw, body, tot, sf, fixups.len, st_tr, traps.len, ret_x1, trust { 0 as *uint }); *cfg_nb = nb
+  if nb == 0: return false
+  mp = pmp.ptr; h = (trust { mp[top] }) & 0xffff; last = (trust { mp[back] }) & 0xffff
+  hb = trust { mp[tot + h] }; lb = trust { mp[tot + last] }
+  end = (lb >> 16) & 0xffff
+  if (hb & 0xffff) != top || p.sum_p >= ((hb >> 16) & 0xffff) || _next(wp, back + 1, end) != end: continue
+  if (trust { mp[top] | mp[p.scale_p] | mp[p.sum_p] } >> 32) != 0: continue
+  if !_controls(wp, body, tot, top, back): return false
+  if !_region(wp, mp, tot, nb, back, h, last, &p, ret_x1): continue
+  live = _live_after(wp, mp, tot, nb, h, p.sum_p + 1, ret_x1)
+  if (live & (1 << p.scale_r)) != 0 || (live & (1 << p.addr_r)) == 0: continue
+  edits uint[16]; n = _address_uses(wp, mp, tot, nb, h, last, &p, ret_x1, edits.ptr)
+  ph word[3]
+  trust:
+   ph[0] = wp[top]; ph[1] = wp[p.scale_p]; ph[2] = (((wp[p.sum_p] as uint) & ~31) | p.idx) as word
+   if (live & (1 << p.base_r)) == 0: wp[top] = 0
+   wp[p.scale_p] = 0
+   wp[p.sum_p] = if n == 0: (0xaa0003e0 | (p.idx << 16) | p.addr_r) as word else: 0
+   for j..n:
+    k = edits[j]; wp[k] = (((wp[k] as uint) & ~(31 << 5)) | (p.idx << 5)) as word
+  splice_ph(words, fixups, traps, sw, tot, sf, st_tr, top, back, ph.ptr, 3)
+  *cfg_nb = 0xffffffff
+  return true
+ false

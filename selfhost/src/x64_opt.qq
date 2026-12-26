@@ -1,7 +1,7 @@
 /// x86-64 peephole & codegen optimizations: immediate ALU/shifts, const mul strength reduction,
 /// magic-number unsigned/signed div & rem, fused compare+jcc, SIB indexed load/store, and direct local assigns.
 
-import ast.*; import tys.*; import x64_asm.*; import x64_gen.*; import x64_reg.*; import x64_stack_idx; import x64_narrow_logic; import x64_mul_add
+import ast.*; import tys.*; import x64_asm.*; import x64_gen.*; import x64_reg.*; import x64_stack_idx; import x64_narrow_logic; import x64_mul_add; import x64_narrow_div
 fits_i32(v uint) bool: v <= 0x7fffffff || v >= 0xffffffff80000000
 const_u64(sm *Sema, eid uint) bk_util.OptU: bk_util.const_u64(sm, eid)
 
@@ -48,7 +48,7 @@ _emit_and_const(g *XGen, lr, mask uint):
 _emit_udiv_const(g *XGen, lhs, d, cty uint, is_rem bool) bool:
  if d == 1 { if !is_rem || !is_trap_free(g.sm, lhs) { x64_expr.emit_val(g, lhs, 0) }; if is_rem: g.a.mov_ri64(RAX, 0) else: norm_reg(g, RAX, cty); return true }
  if (d & (d - 1)) == 0 { lr = _lhs_reg(g, lhs); if is_rem: _emit_and_const(g, lr, d - 1) else { g.a.mov_rr(RAX, lr); g.a.shr_i(RAX, ctz64(d)) }; norm_reg(g, RAX, cty); return true }
- if g.sm.tys[cty].a != 64: return false
+ if g.sm.tys[cty].a != 64 { nr = x64_narrow_div.emit_quotient(g, lhs, d, cty, is_rem); if nr == NO: return false; if is_rem { _emit_mul_q(g, R10, RAX, d); g.a.mov_rr(RAX, nr); g.a.sub(RAX, R10); norm_reg(g, RAX, cty) }; return true }
  m = magic.reciprocal(d); if !m.ok: return false
  lr = pinned_read(g, lhs); n_reg = lr
  if lr == 0 { x64_expr.emit_val(g, lhs, 0); if is_rem || m.add { g.a.mov_rr(RCX, RAX); n_reg = RCX } else: n_reg = RAX } else: g.a.mov_rr(RAX, lr)

@@ -1,0 +1,23 @@
+/// Lower narrow unsigned division using the low 64 bits of a product.
+import ast.*; import x64_asm.*; import x64_gen.*; import x64_reg.*
+
+// The caller handles one and powers of two. The quotient goes in RAX.
+// Return the original numerator register for remainder or NO on fallback.
+pkg emit_quotient(g *XGen, lhs, d, ty uint, rem bool) uint uses alloc mem div:
+ w = g.sm.tys[ty].a
+ if !(w in 8,16,32) || d >= (1 << w) || g.sm.einfo[lhs].ty != ty: return NO
+ k = 63 - clz(d); s = w + k; scale = 1 << s
+ m = scale / d; e = scale - m*d
+ // Choose the reciprocal whose rounding error is at most 2^k.
+ // Rounding down uses n+1, widened so the largest numerator does not wrap.
+ down = d - e > (1 << k)
+ if !down: m++
+ nr = pinned_read(g, lhs)
+ if nr == RAX { x64_expr.emit_val(g, lhs, 0); if rem { g.a.mov_rr(RCX, RAX); nr = RCX } }
+ r = nr
+ if down { g.a.lea(RAX, nr, 1); r = RAX }
+ if m <= 0x7fffffff: g.a.imul_i(RAX, r, m as int)
+ elif r != RAX { g.a.mov_ri64(RAX, m); g.a.imul(RAX, r) }
+ else { g.a.mov_ri64(R11, m); g.a.imul(RAX, R11) }
+ g.a.shr_i(RAX, s)
+ nr

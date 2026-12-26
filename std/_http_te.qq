@@ -1,4 +1,6 @@
 /// Validates an HTTP transfer-coding list without importing the framing module.
+const _MAX_EMPTY_LIST uint = 16
+
 _ws(s str, i uint) uint:
     while i < s.len && (s[i] == ' ' || s[i] == '\t'): i++
     i
@@ -40,11 +42,15 @@ _reserved(s str, lo, hi uint) bool:
 
 /// Checks transfer-coding syntax, parameter values, and the final chunked position.
 pkg valid(s str) bool:
-    i = 0; count = 0; chunked = false; need_item = true
+    i = 0; count = 0; commas = 0; chunked = false
     while true:
         i = _ws(s, i)
-        if i == s.len: return count > 0 && !need_item
-        if !need_item: return false
+        if i == s.len: break
+        if s[i] == ',':
+            commas++
+            i++
+            continue
+        if chunked: return false
         lo = i
         i = _token(s, i) else return false
         is_chunked = _eq_ci(s, lo, i, "chunked")
@@ -62,11 +68,32 @@ pkg valid(s str) bool:
             else: i = _token(s, i) else return false
         count++
         if is_chunked: chunked = true
-        need_item = false
         i = _ws(s, i)
-        if i == s.len: return true
-        if s[i] != ',' || chunked: return false
-        i++; need_item = true
+        if i == s.len: break
+        if s[i] != ',': return false
+        commas++; i++
+    if count == 0 || commas + 1 < count: return false
+    commas + 1 - count <= _MAX_EMPTY_LIST
+
+/// Accepts one supported chunked coding with ignorable empty list elements.
+pkg only_chunked(s str) bool:
+    i = 0; count = 0; commas = 0
+    while true:
+        i = _ws(s, i)
+        if i == s.len: break
+        if s[i] == ',':
+            commas++; i++
+            continue
+        lo = i
+        i = _token(s, i) else return false
+        if !_eq_ci(s, lo, i, "chunked") || count > 0: return false
+        count++
+        i = _ws(s, i)
+        if i == s.len: break
+        if s[i] != ',': return false
+        commas++; i++
+    if count != 1 || commas + 1 < count: return false
+    commas + 1 - count <= _MAX_EMPTY_LIST
 
 test "transfer coding list grammar":
     assert(valid("gzip, chunked"))
@@ -74,7 +101,14 @@ test "transfer coding list grammar":
     assert(valid("custom; mode=\"a,b\", chunked"))
     assert(valid("x-compress, x-gzip"))
     assert(!valid("chunked, gzip"))
-    assert(!valid("chunked,"))
+    assert(valid("chunked,"))
+    assert(valid(", chunked ,"))
+    assert(!valid("chunked,, gzip"))
+    assert(valid("gzip,,chunked") && only_chunked("chunked,,"))
+    assert(valid("chunked,,,,,,,,,,,,,,,,") && only_chunked("chunked,,,,,,,,,,,,,,,,"))
+    assert(!valid("chunked,,,,,,,,,,,,,,,,,") && !only_chunked("chunked,,,,,,,,,,,,,,,,,"))
+    assert(only_chunked("chunked,") && only_chunked(", CHUNKED ,"))
+    assert(!only_chunked("gzip, chunked") && !only_chunked("chunked,,gzip"))
     assert(!valid("chunked; level=1"))
     assert(!valid("chunked ; level=1"))
     assert(!valid("compress; level=1"))

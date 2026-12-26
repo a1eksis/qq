@@ -10,6 +10,7 @@ use std::ops::Range;
 use std::process::{Command, Stdio};
 
 mod clock;
+mod heap;
 pub(crate) use clock::clock_ms;
 
 pub(crate) enum GuestSock {
@@ -96,21 +97,27 @@ impl Vm<'_> {
         let hit = self.free_list.iter().position(|&(_, cap)| cap >= need);
         let scanned = hit.map_or(self.free_list.len(), |p| p + 1);
         if scanned > 0 { self.charge(scanned as u64)?; }
-        if let Some(pos) = hit {
-            let (ptr, cap) = self.free_list.swap_remove(pos);
-            self.mark_live(ptr, 0, size, true);
-            self.live.insert(ptr, (size, cap));
-            return Some(ptr);
-        }
-        let total = self.tr(need.checked_add(16), TRAP_OOM)?; // 16-byte dead redzone
-        let ptr = self.heap_end;
-        let new_end = self.tr(ptr.checked_add(total as u64), TRAP_OOM)?;
-        if new_end >= self.sp.saturating_sub(MIN_STACK_GAP) { return self.trap(TRAP_OOM); }
-        self.heap_end = new_end;
-        let bm = ((new_end - MEM_BASE) as usize - self.heap_base).div_ceil(8);
-        if self.heap_live.len() < bm { self.heap_live.resize(bm, 0); }
+        let (ptr, cap) = if let Some(pos) = hit {
+            self.free_list.swap_remove(pos)
+        } else {
+            let total = self.tr(need.checked_add(heap::REDZONE), TRAP_OOM)?;
+            let ptr = self.heap_end;
+            let new_end = self.tr(ptr.checked_add(total as u64), TRAP_OOM)?;
+            if new_end < self.sp.saturating_sub(MIN_STACK_GAP) {
+                self.heap_end = new_end;
+                let bm = ((new_end - MEM_BASE) as usize - self.heap_base).div_ceil(8);
+                if self.heap_live.len() < bm { self.heap_live.resize(bm, 0); }
+                (ptr, need)
+            } else {
+                let n = self.free_list.len() as u64;
+                if n < 2 { return self.trap(TRAP_OOM); }
+                self.charge(n * u64::from(1 + n.ilog2()))?;
+                let span = heap::take_adjacent(&mut self.free_list, need);
+                self.tr(span, TRAP_OOM)?
+            }
+        };
         self.mark_live(ptr, 0, size, true);
-        self.live.insert(ptr, (size, need));
+        self.live.insert(ptr, (size, cap));
         Some(ptr)
     }
 

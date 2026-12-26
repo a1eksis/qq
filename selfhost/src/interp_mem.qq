@@ -1,6 +1,7 @@
 /// Miri-grade dynamic memory, initialization shadow, provenance, quarantine, and sync checker for `interp`.
 
 import ast.*; import interp_rt.*; import tys.*; import std/bytes
+const _REDZONE = 16
 
 // Grow upward from the end of the main stack. Padding must be safe to copy
 // even when the guest's initialization bitmap forbids reading its value.
@@ -172,13 +173,43 @@ _quar_pop(vm *Vm, need uint) uint:
    return ci
  NO
 
+_quar_coalesce(vm *Vm, need uint) uint uses alloc:
+ first = NO; start = 0; end = 0
+ for ci..vm.chunks.len:
+  step(vm); if vm.flow != FL_NONE: return NO
+  c = vm.chunks[ci]
+  if c.cap == 0: continue
+  if c.live { first = NO; continue }
+  if first == NO || c.off != end { first = ci; start = c.off }
+  end = c.off + c.cap + _REDZONE
+  cap = end - start - _REDZONE
+  if cap < need: continue
+  step_n(vm, ci - first + vm.quar.len - vm.quar_head)
+  if vm.flow != FL_NONE: return NO
+  // Keep descriptor IDs stable and put the live range at the last matching address.
+  keep_tail = first < ci && cap - need >= 2 * _REDZONE
+  out = if keep_tail: ci - 1 else: ci
+  used_cap = if keep_tail: need else: cap
+  for k in first..ci: vm.chunks[k] = Chunk{off=start}
+  vm.chunks[out] = Chunk{off=start cap=used_cap}
+  q = 0
+  for qi in vm.quar_head..vm.quar.len:
+   k = vm.quar[qi]
+   if k != NO && (k < first || k > ci) { vm.quar[q] = k; q++ }
+  vm.quar.len = q; vm.quar_head = 0
+  if keep_tail:
+   vm.chunks[ci] = Chunk{off=start + need + _REDZONE cap=cap - need - _REDZONE}
+   vm.quar.push(ci)
+  return out
+ NO
+
 vm_alloc(vm *Vm, sz uint) uint uses alloc mem:
  if sz > MEM_SIZE { trap(vm, TRAP_OOM); return 0 }
  need = pool.align_u(if sz == 0: 1 else: sz, 16)
- if need > MEM_SIZE - 16 { trap(vm, TRAP_OOM); return 0 }
+ if need > MEM_SIZE - _REDZONE { trap(vm, TRAP_OOM); return 0 }
  base = if vm.hp <= MEM_END - 15: pool.align_u(vm.hp, 16) else: MEM_END
- if base <= MEM_END && need + 16 <= MEM_END - base:
-  p = vm_bump(vm, need + 16, 16)
+ if base <= MEM_END && need + _REDZONE <= MEM_END - base:
+  p = vm_bump(vm, need + _REDZONE, 16)
   if vm.flow != FL_NONE: return 0
   bm = ((vm.hp - vm.heap_start) + 7) >> 3
   vm.heap_live.grow_zeros(bm)
@@ -190,6 +221,7 @@ vm_alloc(vm *Vm, sz uint) uint uses alloc mem:
   if vm.borrows != 0: interp_borrows.on_alloc(vm, vm.last_ci, p, sz)
   return p
  ci = _quar_pop(vm, need)
+ if ci == NO && vm.flow == FL_NONE: ci = _quar_coalesce(vm, need)
  if ci != NO:
   c = vm.chunks[ci]
   vm.chunks[ci].live = true; vm.chunks[ci].len = sz

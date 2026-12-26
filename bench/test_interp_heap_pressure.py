@@ -1,0 +1,102 @@
+#!/usr/bin/env python3
+"""Check adjacent heap reuse and the remaining free space in both interpreters."""
+
+import argparse
+import os
+from pathlib import Path
+import subprocess
+import tempfile
+
+
+ROOT = Path(__file__).resolve().parents[1]
+SOURCE = """import std/os
+import std/vec
+
+MIB = 1_048_576
+CHUNK = 3*MIB
+
+_seed(split bool) (vec.Vec<byte>,vec.Vec<byte>) uses alloc:
+ use a=vec.with_cap<byte>(CHUNK)
+ middle=if split: vec.with_cap<byte>(MIB) else: vec.new<byte>()
+ use b=vec.with_cap<byte>(CHUNK)
+ use c=vec.with_cap<byte>(CHUNK)
+ tail=vec.with_cap<byte>(CHUNK)
+ a.push(4); b.push(5); c.push(6); tail.push(7)
+ if split: middle.push(8)
+ assert(a[0]+b[0]+c[0]==15)
+ (middle,tail)
+
+_reuse(tail const *vec.Vec<byte>, size, idx uint) uses alloc:
+ use buf=vec.zeros<byte>(size)
+ assert(tail[0]==7)
+ assert(buf[idx]==0)
+ buf[idx]=42
+ assert(tail[0]==7)
+ assert(buf[idx]==42)
+
+_seed_tail() vec.Vec<byte> uses alloc:
+ use left=vec.with_cap<byte>(6*MIB)
+ use right=vec.with_cap<byte>(6*MIB)
+ guard=vec.with_cap<byte>(1)
+ left.push(17); right.push(29); guard.push(55)
+ assert(left[0]==17 && right[0]==29)
+ guard
+
+_reuse_tail(count uint) uses alloc io:
+ use guard=_seed_tail()
+ puts("seeded")
+ use first=vec.zeros<byte>(7*MIB)
+ first[0]=11; first[7*MIB-1]=22
+ puts("first live")
+ use rest=vec.zeros<byte>(count)
+ assert(rest[0]==0 && rest[count-1]==0)
+ rest[0]=33; rest[count-1]=44
+ assert(first[0]==11 && first[7*MIB-1]==22)
+ assert(rest[0]==33 && rest[count-1]==44)
+ assert(guard[0]==55)
+ puts("tail live")
+
+main() uses alloc io:
+ arg=os.argv(1)
+ if arg=="tail" { _reuse_tail(5*MIB); return }
+ if arg=="tail-overflow" { _reuse_tail(5*MIB+1); return }
+ split=arg=="split"
+ middle,tail=_seed(split)
+ defer middle.close()
+ defer tail.close()
+ if split: assert(middle[0]==8)
+ puts("seeded")
+ if !split: _reuse(&tail,5*MIB,4*MIB)
+ _reuse(&tail,8*MIB,7*MIB)
+ puts("reused")
+"""
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--qq", type=Path, default=ROOT / "bin/qq")
+    parser.add_argument("--qqc", type=Path, default=ROOT / "target/release/qqc")
+    args = parser.parse_args()
+    settings = dict(os.environ, QQ_STD=str(ROOT / "std"))
+    with tempfile.TemporaryDirectory() as directory:
+        source = Path(directory) / "heap_pressure.qq"
+        source.write_text(SOURCE, encoding="utf-8")
+        for name, binary, flags, oom in (
+            ("Stage 0", args.qqc, [], b"code 0x12"),
+            ("Selfhost", args.qq, [], b"trap 18 (oom)"),
+            ("Selfhost strict", args.qq, ["--strict-borrows"], b"trap 18 (oom)"),
+        ):
+            cmd = [str(binary.resolve()), "run", "-t", "interp", *flags, str(source)]
+            positive = subprocess.run(cmd, cwd=ROOT, env=settings, capture_output=True, timeout=30)
+            assert (positive.returncode, positive.stdout, positive.stderr) == (0, b"seeded\nreused\n", b""), (name, positive)
+            split = subprocess.run([*cmd, "--", "split"], cwd=ROOT, env=settings, capture_output=True, timeout=30)
+            assert split.returncode == 1 and split.stdout == b"seeded\n" and oom in split.stderr, (name, split)
+            tail = subprocess.run([*cmd, "--", "tail"], cwd=ROOT, env=settings, capture_output=True, timeout=30)
+            assert (tail.returncode, tail.stdout, tail.stderr) == (0, b"seeded\nfirst live\ntail live\n", b""), (name, tail)
+            overflow = subprocess.run([*cmd, "--", "tail-overflow"], cwd=ROOT, env=settings, capture_output=True, timeout=30)
+            assert overflow.returncode == 1 and overflow.stdout == b"seeded\nfirst live\n" and oom in overflow.stderr, (name, overflow)
+            print(f"PASS {name} adjacent, split and retained heap ranges")
+
+
+if __name__ == "__main__":
+    main()

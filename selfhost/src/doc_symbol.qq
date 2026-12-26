@@ -8,6 +8,9 @@ is_query(a str) bool:
  modpath,symbol=str.split_once(a,".") else return false
  modpath.len>4&&symbol.len>0
 
+pkg is_query_arg(sp *Pool,a str,single bool=false) bool uses io alloc mem:
+ is_query(a) && (single || fs.path_kind(resolve_cli_file(sp,a))==fs.PK_MISSING)
+
 _symbol_name(sp *Pool,raw str) str uses alloc mem:
  use stack=vec.new<byte>(); use starts=vec.new<uint>(); use marks=vec.new<byte>()
  out=Buf{};segment=0;generic=false;after_close=false;return_type=false
@@ -175,15 +178,15 @@ _render(sm *tys.Sema,mi,di uint) uses io alloc mem:
  io.println(out.as_str())
 
 /// An absent result leaves file options and output destinations with the file parser.
-run(st,n uint) ?int uses io alloc mem:
+run(st,n uint,compact bool=false) ?int uses io alloc mem:
  for i in st..n: if str.starts_with(os.argv(i),"-"): return none
  use sp=pool_new()
  count=0
+ single=n==st+1&&!compact
  for i in st..n:
-  a=os.argv(i)
-  if is_query(a) && (n==st+1 || fs.path_kind(resolve_cli_file(&sp,a))==fs.PK_MISSING): count++
+  if is_query_arg(&sp,os.argv(i),single): count++
  if count==0: return none
  if count!=n-st:
-  io.eprintln("qq doc: use separate commands for SDK symbols and source files")
+  io.eprintln(if compact: "qq doc: use separate commands for SDK symbols and module cards" else: "qq doc: use separate commands for SDK symbols and source files")
   return 2
  _run_batch(&sp,st,n)

@@ -72,7 +72,7 @@ def main():
     parser.add_argument("--target", required=True, choices=("aarch64", "x86_64-linux"))
     args = parser.parse_args()
     workers = max(1, min(os.cpu_count() or 3, 6))
-    failed = total = 0
+    failed = total = without_inline_tests = 0
     with ThreadPoolExecutor(max_workers=workers) as pool:
         for label, rc, output in pool.map(run_one, jobs(str(args.qq.resolve()), args.target)):
             total += 1
@@ -80,7 +80,10 @@ def main():
                 failed += 1
                 print(f"FAIL {label} (exit {rc})\n{output}", file=sys.stderr)
             elif output:
+                without_inline_tests += int(label.endswith(".qq") and output == "ok 0")
                 print(f"  {label}: {output}")
+    if without_inline_tests:
+        print(f"Source files without inline tests: {without_inline_tests}")
     print(f"{total - failed}/{total} differential and focus jobs passed ({workers} workers)")
     return int(failed != 0)
 

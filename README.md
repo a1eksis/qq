@@ -56,9 +56,9 @@ cargo run --bin qqc -- test -t interp bench/links/links.qq
 cargo run --bin qqc -- run -t interp bench/links/links.qq -- bench/links/fixture.html
 ```
 
-For a first edit, ask your agent to add a test for a link with no `href` and run it. `qq doc std/html.Tag.attr` explains how to tell a missing attribute from an empty one. For the whole module, run `qq doc --no-deps std/html`. Use `qq api std/http std/json` for short public API cards across modules or `qq std http` for the full documented API. The [cheatsheet](ai.txt) fits in one file.
+For a first edit, ask your agent to add a test for a link with no `href` and run it. `qq doc std/html.Tag.attr` explains how to tell a missing attribute from an empty one. For the whole module, run `qq doc --no-deps std/html`. Use `qq api std/http std/json` for short public API cards, `qq std http` for the full documented API or `qq find "read line" "parse decimal"` to search public names, signatures and docs by words. The [cheatsheet](ai.txt) fits in one file.
 
-Run `qq lint` to check selected files or the project entry for leaks, unreachable functions and whitespace problems. `--fix` repairs whitespace and final newlines after a clean recheck.
+Run `qq check --compact --warn-leaks examples/logging.qq` to check types, effects and safety. Use `qq lint` to check selected files or the project entry for leaks, unreachable functions and whitespace problems. `--fix` repairs whitespace and final newlines after a clean recheck.
 
 For something bigger, [find slow requests in a log](examples/latency/main.qq), [audit a site offline](examples/README.md#audit-a-site-offline) or [boot a RISC-V kernel](examples/kernel_rv32.qq).
 

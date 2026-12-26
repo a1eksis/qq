@@ -232,13 +232,26 @@ pkg emit_positional(a *Asm, imps *Vec<str>, write bool) uint uses alloc:
 // WIN32_FIND_DATAA occupies 320 bytes after shadow space. cFileName starts at byte 44.
 _DATA = 32; _NAME = 76; _CAP = 352; _LEFT = 360
 
-_wildcard(a *Asm):
+_wildcard_path_valid(a *Asm, imps *Vec<str>, shorter int) uses alloc:
+ a.mov_rr(RCX, RDI); a.mov_ri64(RDX, 8); a.mov_rr(R8, RBX); a.lea(R9, RSI, shorter)
+ a.xor32(RAX, RAX); a.store(RSP, 32, RAX, 8); a.store(RSP, 40, RAX, 8)
+ k32(a, imps, "MultiByteToWideChar"); a.test32_i(RAX, 0xffffffff)
+
+_wildcard(a *Asm, imps *Vec<str>) uses alloc:
  a.load_idx(RAX, RBX, RSI, 0, -1, 1)
  a.cmp_i(RAX, 47); j_slash = a.jcc_rel32(CC_E)
- a.cmp_i(RAX, 92); j_back = a.jcc_rel32(CC_E)
  a.cmp_i(RAX, 58); j_drive = a.jcc_rel32(CC_E)
+ a.cmp_i(RAX, 92); j_add = a.jcc_rel32(CC_NE)
+ a.cmp_i(RSI, 2); j_one = a.jcc_rel32(CC_B)
+ a.load_idx(RAX, RBX, RSI, 0, -2, 1); a.test32_i(RAX, 0x80); j_ascii = a.jcc_rel32(CC_E)
+ // A final backslash byte completes a character when only the full path decodes.
+ k32(a, imps, "AreFileApisANSI")
+ a.xor32(RDI, RDI); a.test32_i(RAX, 0xffffffff); a.setcc(CC_E, RDI)
+ _wildcard_path_valid(a, imps, -1); j_separator = a.jcc_rel32(CC_NE)
+ _wildcard_path_valid(a, imps, 0); j_invalid = a.jcc_rel32(CC_E)
+ a.patch_here(j_add)
  a.store_idx_i(RBX, RSI, 0, 0, 92, 1); a.add_i(RSI, 1)
- a.patch_here(j_slash); a.patch_here(j_back); a.patch_here(j_drive)
+ a.patch_here(j_slash); a.patch_here(j_drive); a.patch_here(j_one); a.patch_here(j_ascii); a.patch_here(j_separator); a.patch_here(j_invalid)
  a.store_idx_i(RBX, RSI, 0, 0, 42, 1)
  a.store_idx_i(RBX, RSI, 0, 1, 0, 1)
 
@@ -291,7 +304,7 @@ emit_read_dir(a *Asm, imps *Vec<str>, path_pos, alloc_pos, realloc_pos, free_pos
  k32(a, imps, "GetFileAttributesA"); a.mov_rr32(RAX, RAX)
  a.mov_ri64(RCX, 0xffffffff); a.cmp(RAX, RCX); j_missing = a.jcc_rel32(CC_E)
  a.test32_i(RAX, 0x10); j_file = a.jcc_rel32(CC_E)
- _wildcard(a)
+ _wildcard(a, imps)
  a.cmp_i(RSI, 32765); j_pattern = a.jcc_rel32(CC_A)
  a.mov_rr(RCX, RBX); a.lea(RDX, RSP, _DATA as int)
  k32(a, imps, "FindFirstFileA"); a.mov_rr(RDI, RAX)

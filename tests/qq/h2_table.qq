@@ -91,6 +91,18 @@ test "Successful CONNECT opens a tunnel and excludes trailers":
   rs=cli.send_timeout(&cfg,&rq,2,2000) !badh2 { assert(status=="200"||status=="299"); continue }
   assert((rs.status==201&&rs.body=="hi")||rs.status==403)
 
+test "HTTP/2 CONNECT DATA is tunnel traffic after 204 and 205":
+ for status in ["204","205"]:
+  for tunnel in [true,false]:
+   cfg=h2.default_config(); cli,srv=_pair(&cfg)?; dl=net.deadline_after(2000)?
+   h2.write_frame_deadline(&srv,h2.FT_SETTINGS,0,0,"",dl)?
+   block=str.buf_new(); hpack.enc_header(&block,":status",status,false)
+   h2.write_frame_deadline(&srv,h2.FT_HEADERS,h2.FL_END_HEADERS,1,block.as_str(),dl)?
+   h2.write_frame_deadline(&srv,h2.FT_DATA,h2.FL_END_STREAM,1,"hi",dl)?
+   rq=if tunnel: h2.request("CONNECT","one.test:443","","") else: h2.request("GET","one.test","http","/")
+   rs=cli.send_timeout(&cfg,&rq,2,2000) !badh2 { assert(!tunnel); continue }
+   assert(tunnel&&rs.body=="hi")
+
 test "Reject Content-Length on successful CONNECT responses":
  cfg=h2.default_config(); cli,srv=_pair(&cfg)?; dl=net.deadline_after(2000)?
  h2.write_frame_deadline(&srv,h2.FT_SETTINGS,0,0,"",dl)?

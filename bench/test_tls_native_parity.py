@@ -29,7 +29,7 @@ def run_handshake(server: Path, binary: Path, temp: Path, host: str, result: str
     config = temp / f"{result}.cnf"
     config.write_text("openssl_conf=app\n[app]\nssl_conf=ssl\n[ssl]\nsystem_default=policy\n"
                       f"[policy]\nCiphersuites={AES128}\n", encoding="utf-8")
-    environment = {"PATH": os.defpath, "OPENSSL_CONF": str(config)}
+    environment = {"PATH": os.environ.get("PATH", os.defpath), "OPENSSL_CONF": str(config)}
     subprocess.run(
         [sys.executable, "-I", "-B", str(server), "--serve", str(binary), AES128,
          "leaf", "root.pem", host, result],

@@ -36,7 +36,7 @@ class Suite:
         self.exe, self.root = exe, root
         self.cache = root / "cache"
         self.settings = dict(HOME=str(root), TMPDIR=str(root), QQ_STD=str(ROOT / "std"),
-                             PATH=os.defpath, QQ_CACHE_DIR=str(self.cache))
+                             PATH=os.environ.get("PATH", os.defpath), QQ_CACHE_DIR=str(self.cache))
 
     def put(self, name, text):
         path = self.root / name
@@ -193,7 +193,7 @@ exec {shlex.quote(clang)} "$@" -x none start.o
         tools = self.root / "tools"
         tools.mkdir()
         (tools / "clang").symlink_to(wrapper)
-        self.settings["PATH"] = os.pathsep.join([str(tools), os.defpath])
+        self.settings["PATH"] = os.pathsep.join([str(tools), self.settings["PATH"]])
         self.put("live.qq", 'test "live --no-cache": assert(events.sample()?)\n')
         helper = self.put("events.qq", """sample() bool!open|write uses io:
  fs.append_all("runs","x")?

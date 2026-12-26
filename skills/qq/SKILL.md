@@ -15,7 +15,7 @@ Check `qq --version` and use the project SDK. Start at the requested file or `qq
 - Chain branches with `elif`. `pub` is a reserved word. At statement start, `use name = value` declares an ownership binding.
 - Local types follow the name as in `mask byte[4] = [...]`. Constants use `const X:uint = 1`. Declare a zeroed fixed array as `rbuf byte[16384]`. Array literals list elements explicitly.
 - The right operand of `??` must be a value. To return or fail when an optional value is absent, use `if value=opt:` with an `else: return ...` or `else: fail tag` branch. Use braces for nested blocks inside `{ ... }`, including in `!tag: { ... }` handlers.
-- Define an enum with `enum E: a b(uint)` and handle it with `match`. Alternatives in `a|b` need identical bindings. `?T` is a value or `none`. Use `if x=opt:`, `opt ?? fallback` or `opt?` to propagate an optional result.
+- Define an enum with `enum E: a b(uint)` and handle it with `match`. Alternatives in `a|b` need identical bindings. `?T` holds a value or `none`. Test absence with `opt==none` without moving the payload. Unwrap with `if x=opt:`, `opt ?? fallback` or `opt?`.
 - Declare errors with `type E=a|b` and return `R!E`. Use `fail tag` and `?` to propagate. E112 marks an unhandled fallible call. `qq check` accepts typed payloads such as `read() uint!bad(uint): fail bad(3)` handled by `read() !bad(n): n`. Code generation does not support typed payloads yet. Use bare tags for build, run and test.
 - An f-string such as `f"{x:08x}"` creates a `Buf` and needs `uses alloc` where effects are declared. A returned slice borrows from its input root. Use `qq ownership NAME --json FILE` and inspect `return_from`.
 
@@ -26,6 +26,7 @@ Check `qq --version` and use the project SDK. Start at the requested file or `qq
 - E130 and E132 describe borrow conflicts. Run `qq ownership NAME --full --json FILE` for their binding details.
 - Public callers declare effects such as `uses io alloc`. Raw pointer arithmetic and loads need `mem` or `trust`. `trust` masks only `mem`.
 - Values crossing threads must be `Send`. Values in `par.shared` also need `Sync` (E134). Share a `Chan<T>` with `par.shared(sync.chan<T>(cap))`. Clone the handle per worker and use `.as_ref()` for channel operations. Use `par.shared_lock(v)` for `with_mut` or a named `.lock()` guard. Finish using `.as_mut()` before calling `.close()` on the guard.
+- Move owning locals into a worker's job record with `group.go(run_job, .{title=title body=body})?`. The worker takes the record by value. `use group=par.scope()` joins workers on scope exit.
 - For URL percent escapes, use `std/url` and `url.decode(s)?`. A literal `+` stays `+`. `json.obj_iter` yields raw key text. Keep an `fs.DirList` alive while using its names.
 
 ## Find standard library APIs
@@ -53,7 +54,7 @@ std/os  argc() uint uses io  arg_at(i uint) ?str uses io  exit(code int) uses io
 std/time  now() Instant uses io  Instant.elapsed() Dur uses io  Dur.as_ms() uint
 std/math  min_u(a, b uint) uint  max_u(a, b uint) uint  checked_add_u64(a, b uint) ?uint
 std/sync  atomic(v uint) Atomic  Atomic.add(x uint) uint uses sync  pool_new(workers uint) Pool!thread uses alloc io sync  Pool.wait() uses sync
-std/par  shared<T>(v T) Shared<T> uses alloc sync  shared_lock<T>(v T) SharedLock<T> uses alloc sync  SharedLock<T>.with_mut<R>(f Fn(*T) R uses alloc) R uses alloc sync  scope() Scope uses alloc  Scope.spawn<F>(task F)!thread uses alloc sync  Scope.wait() uses sync  pool_submit<A>(p const *sync.Pool, f fn(A), arg A) bool uses alloc sync
+std/par  shared<T>(v T) Shared<T> uses alloc sync  shared_lock<T>(v T) SharedLock<T> uses alloc sync  SharedLock<T>.with_mut<R>(f Fn(*T) R uses alloc) R uses alloc sync  scope() Scope uses alloc  Scope.go<A>(f fn(A),arg A)!thread uses alloc sync  Scope.spawn<F>(task F)!thread uses alloc sync  Scope.wait() uses sync  pool_submit<A>(p const *sync.Pool, f fn(A), arg A) bool uses alloc sync
 std/net  listen(host str, port uint) TcpListener!net uses net  connect(host str, port uint) TcpStream!net uses net  TcpListener.accept() TcpStream!net uses net  TcpStream.fd int  TcpStream.read_into(buf bytes) uint!net uses io  poller() Poller uses alloc  Poller.wait(timeout_ms int) uint!net uses alloc net io
 std/http  serve_listen(host str, port uint) Server!net uses net  Server.accept_conn() Conn!net uses net  Conn.read_req(max_body uint, idle_timeout_ms int = net.DEFAULT_IO_TIMEOUT_MS, read_timeout_ms int = net.DEFAULT_IO_TIMEOUT_MS, raw_query bool = false, ready uint = 0) Req!badhttp|eof|limit|net|timeout uses alloc io net  Conn.write_resp(status uint, ct, body str, keep bool, timeout_ms int = net.DEFAULT_IO_TIMEOUT_MS)!net uses alloc io net  Req.path() str  Req.body() str
 ```

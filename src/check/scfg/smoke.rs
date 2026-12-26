@@ -112,7 +112,9 @@ pub(crate) fn run(c: &Checked, sm: &SourceMap, roots: &[PathBuf]) -> Report {
         let sig = &c.fns[fid.0 as usize];
         let module = &c.program.modules[sig.module];
         let grp = group(&module.name);
-        if (full && grp.is_none())
+        let explicit_std_root = module.is_std
+            && sm.get(module.file).path.as_ref().is_some_and(|path| roots.contains(path));
+        if (full && grp.is_none() && !explicit_std_root)
             || (!full && module.is_std && !sm.get(module.file).path.as_ref().is_some_and(|p| roots.contains(p)))
         {
             continue;
@@ -209,7 +211,8 @@ pub(crate) fn run(c: &Checked, sm: &SourceMap, roots: &[PathBuf]) -> Report {
     }
     // An initializer can be the only body in a module.
     if (full && seen.into_iter().any(|group| !group))
-        || (report.fns_lowered == 0 && (report.fns_total != 0 || report.globals_solved == 0))
+        || (report.fns_lowered == 0
+            && (report.fns_total != 0 || report.globals_solved == 0))
     {
         report.ok = false;
         report.replay_ok = false;

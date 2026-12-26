@@ -198,6 +198,32 @@ read(o *Pair):
  _=o.{field}.n
 """, expected
 
+    # A taken value keeps its own loan when the slot is reused with a different backing.
+    uninit_payload = """import std/mem
+struct Owner: p *byte
+Owner.close() uses alloc: trust { free(p) }
+Owner.view() const *byte: p
+new() Owner uses alloc mem:
+ p=trust { alloc(1) }
+ *p=7
+ Owner{p}
+struct Payload: owner Owner, saved const *byte
+Payload.close() uses alloc: owner.close()
+"""
+    for slot, record in (("slot", False), ("s.first", True)):
+        source = uninit_payload + ("struct Slots: first,second mem.Uninit<Payload>\n" if record else "")
+        source += "main() byte uses alloc mem:\n b=new()\n spare=new()\n"
+        source += (" s=Slots{mem.uninit<Payload>(),mem.uninit<Payload>()}\n" if record
+                   else " slot=mem.uninit<Payload>()\n")
+        write = f" {slot}.write(Payload{{owner=new(), saved=b.view()}})\n"
+        source += write + f" use out={slot}.take()\n"
+        line = len(source.splitlines())
+        case = "uninit_field" if record else "uninit_local"
+        yield case + "_stale", source + " b.close()\n *out.saved\n", [
+            ("E130", (line + 2, 3), (line - 1, write.index("b.view()") + 1), (line + 1, 2))]
+        rewrite = write.replace("b.view()", "spare.view()") + f" use second={slot}.take()\n"
+        yield case + "_rewrite", source + rewrite + " spare.close()\n *out.saved\n", []
+
     # The address refers to the pointer slot. Replacing it must leave the old pointee live.
     yield "replace_field", header + """run(o,m *Pair):
  h=Holder{&o.left}; q=&h; p=&q

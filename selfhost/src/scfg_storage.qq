@@ -190,3 +190,34 @@ pkg storage_close(sm *Sema, cfg const *Scfg, st *ScfgState, op ScfgOp, emit bool
    for k..path.len: st.pc_steps.push(path[k])
    st.partial_closed.push(ScfgPartialClose{owner=h.owner path_s=ps path_n=path.len span=op.span})
  true
+
+// The sole field of a directly selected Uninit holds the stored value.
+_uninit_payload(sm *Sema, cfg const *Scfg, pid uint) uint:
+ if pid>=cfg.places.len: return NO
+ p=cfg.places[pid]
+ if p.root_kind!=SC_ROOT_LOCAL: return NO
+ for i..p.projection_n:
+  pr=cfg.projections[p.projection_s+i]
+  if pr.origin_expr>=sm.ctx.exprs.len: return NO
+  ex=sm.ctx.exprs[pr.origin_expr]
+  if ex.kind!=EK_FIELD || ex.a>=sm.einfo.len: return NO
+  ty=sm.einfo[ex.a].ty
+  if ty>=sm.tys.len || sm.tys[ty].kind!=K_STRUCT: return NO
+ value=compose_field_key(place_key(cfg,pid),0)
+ if (value & (1<<52))!=0: NO else: value
+
+pkg uninit_store_payload(sm *Sema, cfg const *Scfg, st *ScfgState, slot, arg uint) uses alloc:
+ value=_uninit_payload(sm,cfg,slot)
+ if value==NO: return
+ use incoming=vec.new<ScfgDep>()
+ st.collect_copied(value,place_key(cfg,arg),false,&incoming)
+ st.clear_deps_of(place_key(cfg,slot))
+ for d in incoming: _=st.add_dep(d.place,d.target,d.gen,d.origin,d.kind,d.flags,d.storage_place,d.storage_tail)
+
+pkg uninit_take_payload(sm *Sema, cfg const *Scfg, st *ScfgState, op ScfgOp) uses alloc:
+ value=_uninit_payload(sm,cfg,op.place)
+ if value==NO: return
+ dst=place_key(cfg,op.dst)
+ if dst!=NO && op.origin_expr<sm.einfo.len && sm.einfo[op.origin_expr].ty!=T_VOID:
+  st.copy_deps(dst,value)
+ st.clear_deps_of(value)

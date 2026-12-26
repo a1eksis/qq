@@ -20,6 +20,7 @@ mod copy;
 mod storage;
 mod join;
 mod temp_receiver;
+mod uninit;
 #[cfg(test)]
 mod temp_receiver_tests;
 #[cfg(test)]
@@ -446,25 +447,7 @@ fn transfer(c: &Checked, cfg: &Scfg, st: &mut State, sum: &Summary, op: ScfgOp, 
             if emit_it && st.trust == 0 { call::close_effects::cleanup(c, cfg, st, sum, op, out); }
             projection::drop_value(cfg, st, op, emit_it, out);
         }
-        SC_UNINIT => {
-            let key = place_key(cfg, op.place);
-            if key != u64::MAX && op.subkind == 0 {
-                // A new slot loses outgoing loans. Aliases still refer to its prior value.
-                if op.flags != 0 {
-                    if op.dst != SC_NO { st.clear_moved_closed(key); st.vacate(key); }
-                    st.clear_deps(key);
-                }
-                else if !has(&st.uninit_tracked, key) { st.uninit_tracked.push(key); }
-            }
-            else if key != u64::MAX && op.subkind == SC_UNINIT_WRITE {
-                if op.target > 0 && let Some(&arg) = cfg.values.get(op.aux as usize) { check_read(cfg, st, arg, op.span, emit_it, out); }
-                if !has(&st.uninit_tracked, key) { st.uninit_tracked.push(key); }
-                if !has(&st.uninit_init, key) { st.uninit_init.push(key); }
-            } else if key != u64::MAX && op.subkind == SC_UNINIT_TAKE {
-                if emit_it && st.trust == 0 && has(&st.uninit_tracked, key) && !has(&st.uninit_init, key) { emit(out, diag(DIAG_UNINIT_TAKE, cfg, key, op.span, ScfgSpan::default(), op.span)); }
-                swap_retain(&mut st.uninit_init, |k| *k != key); st.inval(key, op.span, false);
-            }
-        }
+        SC_UNINIT => uninit::transfer(c, cfg, st, op, emit_it, out),
         SC_CHECK_SEND => if emit_it && st.trust == 0 && let Some(kind) = send::diagnose(c, facts, op) {
             emit(out, diag(kind, cfg, if op.subkind == 1 { 0 } else { place_key(cfg, op.src) }, op.span, op.span, op.span));
         },

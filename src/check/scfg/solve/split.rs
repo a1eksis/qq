@@ -72,7 +72,15 @@ impl State {
     pub(super) fn update_split(&mut self, c: &Checked, cfg: &Scfg, dst: u64, src: u64, eid: u32) {
         if dst == u64::MAX || root_kind(dst) == SC_ROOT_TEMP || field_tag(dst) != 0 { return; }
         self.kill_splits(dst);
-        if eid != SC_NO && let Some(split) = resolve(c, cfg, self, ExprId(eid), true) { self.set_split(dst, split); return; }
+        // Preserve named slice bounds. Caching the whole array on x = a[..]
+        // would make x[..i] and x[i..] inherit the same interval.
+        if eid != SC_NO && let Some(split) = resolve(c, cfg, self, ExprId(eid), true) {
+            if !matches!(c.program.arena.get_expr(strip_casts(c, ExprId(eid))).0,
+                Expr::Slice { base, start: None, end: None } if matches!(c.types.get(c.ty_of(*base)), Ty::Array { .. })) {
+                self.set_split(dst, split);
+            }
+            return;
+        }
         if src != u64::MAX && field_tag(src) == 0 && let Some(split) = self.splits.iter().find(|s| s.place == src).copied() { self.set_split(dst, split); }
     }
 }
@@ -152,7 +160,8 @@ pub(super) fn guarded_pair(c: &Checked, cfg: &Scfg, st: &State, callee: ExprId, 
 fn resolve(c: &Checked, cfg: &Scfg, st: &State, eid: ExprId, dynamic: bool) -> Option<Split> {
     let mut eid = strip_casts(c, eid);
     if let Expr::Slice { base, start: None, end: None } = c.program.arena.get_expr(eid).0
-        && matches!(c.program.arena.get_expr(*base).0, Expr::Ident(_)) { eid = *base; }
+        && matches!(c.program.arena.get_expr(*base).0, Expr::Ident(_))
+        && !matches!(c.types.get(c.ty_of(*base)), Ty::Array { .. }) { eid = *base; }
     match c.program.arena.get_expr(eid).0 {
         Expr::Ident(_) if matches!(c.expr_res.get(&eid), Some(ExprRes::Local(_))) => {
             return dynamic.then(|| expr_key(c, cfg, eid, 0)).and_then(|key| st.splits.iter().find(|s| s.place == key).copied());

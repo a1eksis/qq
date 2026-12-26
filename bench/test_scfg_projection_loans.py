@@ -114,6 +114,21 @@ f(p,q *R) uint:
 
 
 def prefix_cases():
+    # Full array slices keep their fixed extent, including zero elements.
+    copy = """copy(src const []byte,dst []byte):
+ if src.len>0 && dst.len>0: dst[0]=src[0]
+f():
+"""
+    overlap = [("E132", (5, 2), (5, 2), (5, 2))]
+    for name, storage, args, expected in (
+        ("zero", "b byte[0]", "b[..],b[..]", []),
+        ("prefix", "b byte[2]", "b[..0],b[..]", []),
+        ("suffix", "b byte[2]", "b[..],b[2..]", []),
+        ("overlap", "b byte[2]", "b[..1],b[..]", overlap),
+        ("named", "b byte[2]; x=b[..]", "x[..1],x[1..]", []),
+    ):
+        yield "array_" + name, copy + f" {storage}\n copy({args})\n", expected
+
     # A pointer slot is local even when the record it addresses is allocated.
     job = """struct Job: result uint
 struct Ticket: box *byte, result *uint

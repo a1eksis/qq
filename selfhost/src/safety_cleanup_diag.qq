@@ -25,3 +25,21 @@ managed_move(sc *SCtx, id,vid uint, flags byte) uses alloc mem io:
  else:
   f"cannot move '{name}' from a 'use' binding (bind without 'use' to transfer ownership)"
  err_fix_at(ctx,"E123",ex.file,ex.line,ex.col,ctx.sp.take(&msg),FX_NONE,0,"",origin=_site(sc,vid,deferred),origin_reason="cleanup scheduled here")
+
+_result_owner_site(sc *SCtx, own const *OwnPair, inv Invalidation) ?SourceLoc uses alloc:
+ if inv.mutation.line!=0 || inv.own!=inv.reported || (own.b.len==0 && own.a.len==0): return none
+ for v in own.b: if v!=inv.own: return none
+ for v in own.a: if v!=inv.own: return none
+ name=lname(sc,inv.own)
+ if inv.own>=sc.lid_name.len || name=="?" || str.contains(name,"$"): return none
+ site=sc.lid_name[inv.own].binding
+ if site.line!=0: site else: none
+
+pkg result_view(sc *SCtx, snap *RetSnap, inv Invalidation, view uint) uses alloc mem io:
+ site=_result_owner_site(sc,&snap.own,inv)
+ msg=safety_names.invalidation_msg(sc,inv.reported)
+ if site!=none:
+  name=lname(sc,inv.reported)
+  wording=f"scope cleanup closes '{name}' before this view can be used (keep the owner alive or make an owned copy)"
+  msg=sc.sm.ctx.sp.take(&wording)
+ emit_e130(sc,snap.eid|(1<<28),snap.fi,snap.ln,snap.col,msg,inv.mutation,view,origin=site,reason="owner declared here")

@@ -14,6 +14,21 @@ fn cleanup_origin<'a>(arena: &Arena, mut items: impl Iterator<Item = &'a Cleanup
 }
 
 impl Checker<'_> {
+    pub(super) fn report_cleanup_view(&mut self, arena: &Arena, sc: &mut SCtx, (span, eid, owners): (Span, ExprId, &OwnerPair), inv: Invalidation, view: Option<VarId>) {
+        let name = sc.name_of(inv.reported);
+        let mut roots = owners.0.iter().chain(&owners.1);
+        let site = if inv.mutation.is_none() && inv.own == inv.reported && roots.next() == Some(&inv.own)
+            && roots.all(|&v| v == inv.own) && name != "?" && !name.contains('$') { self.view_site(arena, sc, inv.own) } else { None };
+        let msg = if site.is_some() {
+            format!("scope cleanup closes '{name}' before this view can be used (keep the owner alive or make an owned copy)")
+        } else { Self::invalidation_msg(name, None) };
+        let n = self.diags.items.len();
+        self.emit_e130(sc, eid.0 | (1 << 28), span, msg, inv.mutation, view.map(|v| (arena, v)));
+        if let Some(span) = site && let Some(d) = self.diags.items.get_mut(n) {
+            d.origin = Some(crate::span::EffectOrigin { span, reason: "owner declared here".into(), chain: Vec::new() });
+        }
+    }
+
     pub(super) fn report_managed_move(&mut self, arena: &Arena, (id, span): (ExprId, Span), sc: &mut SCtx, vid: VarId, raii: bool, deferred: bool) {
         if !sc.seen_e123.insert(id.0) { return; }
         let name = sc.name_of(vid);

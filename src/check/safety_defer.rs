@@ -267,26 +267,25 @@ impl Checker<'_> {
             }
         }
         self.run_cleanups_to(arena, from_depth, sum, sc, st);
-        if let Some((span, eid, own, vids, field)) = snap {
+        if let Some((span, eid, owners, vids, field)) = snap {
             let sent_inv = st.invalidated.remove(&sent);
             st.borrows.remove(&sent);
             st.arena_borrows.remove(&sent);
-            if field.is_some() && let Some(&root) = own.0.iter().next() { st.fields.remove(&(sent, root)); }
+            if field.is_some() && let Some(&root) = owners.0.iter().next() { st.fields.remove(&(sent, root)); }
             if let Some(&v) = vids.iter().find(|v| st.closed.contains(v)) {
                 let nm = sc.name_of(v).to_string();
                 self.emit_e123(sc, ExprId(eid.0 | (1 << 28)), *span, format!("returned value '{nm}' is closed by 'defer'/'use' before returning"));
-            } else if let Some(Invalidation { own, reported, mutation }) = sent_inv.or_else(|| {
+            } else if let Some(inv) = sent_inv.or_else(|| {
                 vids.iter().find_map(|v| st.invalidated.get(v).filter(|inv| prior.get(v) != Some(&inv.own)).copied())
             })
                 && !sc.seen_e122.contains(&(span.file.0, span.start)) {
-                let msg = Self::invalidation_msg(sc.name_of(reported), None);
                 let view = match vids.as_slice() {
                     [v] if matches!(arena.get_expr(*eid).0, Expr::Ident(_) | Expr::Field { .. })
-                        && st.invalidated.get(v).is_some_and(|p| p.own == own)
-                        && self.local_root_vid(arena, *eid, sc) == Some(*v) => Some((arena, *v)),
+                        && st.invalidated.get(v).is_some_and(|p| p.own == inv.own)
+                        && self.local_root_vid(arena, *eid, sc) == Some(*v) => Some(*v),
                     _ => None,
                 };
-                self.emit_e130(sc, eid.0 | (1 << 28), *span, msg, mutation, view);
+                self.report_cleanup_view(arena, sc, (*span, *eid, owners), inv, view);
             }
         }
     }

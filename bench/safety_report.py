@@ -553,6 +553,18 @@ bad(s Sink) uses state:
         for exe in filter(None, (qq, seed)):
             err, = run("check", "--json", exe=exe, code=1)["errors"]
             assert err["code"] == "E130" and err["binding"] == {"file": "main.qq", "line": line, "col": 2}, err
+    # An implicit branch cleanup has a declaration but no explicit write site.
+    main.write_text("choose(flag bool) uint uses alloc:\n s=if flag:\n  buf=str.repeat(\"x\",1)\n"
+                    "  buf.as_str()\n else: \"empty\"\n s.len\n")
+    for exe in filter(None, (qq, seed)):
+        err, = run("check", "--json", exe=exe, code=1)["errors"]
+        assert (err["code"], err["line"], err["col"]) == ("E130", 4, 3), err
+        assert err["msg"] == ("scope cleanup closes 'buf' before this view can be used "
+                              "(keep the owner alive or make an owned copy)"), err
+        assert "mutation" not in err and err["origin"] == {
+            "file": "main.qq", "line": 3, "col": 3, "reason": "owner declared here", "chain": []}, err
+        _, notes = run("check", exe=exe, code=1)
+        assert b"main.qq:3:3: note: owner declared here" in notes, notes
     # Repeated writes keep the first site. Building the deferred container is still valid.
     for src, line, col in ((ARENA_VIEW, 6, 2), (PARAM_VIEW, 9, 3)):
         err, = report(src, 1)["errors"]

@@ -43,3 +43,34 @@ test "YAML checks every byte of a comment after an ASCII prefix":
   src=f"# begin\n#       {pad}\t雪\xc2\x85\r\nk: v"
   d=yaml.parse(src.as_str())?
   assert(d.as_str(d.get_path("k")??999)=="v")
+
+test "YAML reserved indicators cannot become plain flow or block values":
+ for bad in [
+  "[%foo]","[@foo]","[`foo]","[|foo]","[>foo]","[- item]","[-]","[-, x]","{-}","{k: -}","[k: -, x]",
+  "{%foo: v}","{@foo: v}","{`foo: v}",
+  "a: %foo\n","a: @foo\n","a: `foo\n",
+  "@key: value\n","`key: value\n",
+  ",foo", "]foo", "}foo", "a: ,foo\n", "a: ]foo\n", "a: }foo\n",
+  ",foo: v\n", "]foo: v\n", "}foo: v\n"
+ ]:
+  rejected=false;_=yaml.parse(bad) !bad_yaml {rejected=true};assert(rejected)
+ d=yaml.parse("[\"-\", -foo, ?foo, :foo, \"%foo\", \"@foo\", \"`foo\", \"|foo\", \">foo\"]")?
+ assert(d.len(d.root())==9)
+ assert(d.as_str(d.at(d.root(),0)??999)=="-"&&d.as_str(d.at(d.root(),1)??999)=="-foo")
+ m=yaml.parse("{-: preserved}")?
+ assert(m.as_str(m.get(m.root(),"-")??999)=="preserved")
+
+test "YAML explicit tags are rejected as unsupported":
+ for tagged in ["a: !tag value\n","!tag key: value\n","{!tag: v}","[!tag foo]"]:
+  rejected=false;_=yaml.parse(tagged) !bad_yaml {rejected=true};assert(rejected)
+
+test "YAML reserved scalar and key starts survive a write and parse cycle":
+ for lead in ["!","%","@","`",",","]","}"]:
+  use key=f"{lead}key"; use value=f"{lead}value"
+  use src=f"\"{key.as_str()}\": \"{value.as_str()}\"\nplain: \"{lead}\"\n"
+  use d=yaml.parse(src.as_str())?
+  use encoded=d.to_yaml()?
+  use round=yaml.parse(encoded.as_str())?
+  keyed=round.get_path(key.as_str()) else { assert(false); return }
+  scalar=round.get_path("plain") else { assert(false); return }
+  assert(round.as_str(keyed)==value.as_str()&&round.as_str(scalar)==lead)

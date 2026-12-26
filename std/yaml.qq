@@ -1,4 +1,4 @@
-/// Parses and writes YAML 1.2 Core Schema configs without `trust` or `uses mem`. Parsing limits nesting and alias expansion and rejects duplicate keys.
+/// Parses and writes YAML 1.2 Core Schema configs without explicit tags, `trust`, or `uses mem`. Parsing limits nesting and alias expansion and rejects duplicate keys.
 import std/json_ext as jx;import std/map;import std/math;import std/str;import std/vec;import std/yaml_idx as yi
 const _MAX_NODES half=16384;const _MAX_ALIAS_NODES uint=4096;const _MAX_INPUT_BYTES uint=16_777_216;const _MAX_OUTPUT_BYTES uint=16_777_216;const _MAX_OUTPUT_RATIO uint=20
 /// YAML 1.2 Core Schema value kind.
@@ -219,6 +219,7 @@ _P._flow_key(d *Doc,depth uint) (uint,uint)!bad_yaml uses alloc:
   if n.kind!=Kind.str_ {fail bad_yaml};return (n.a,n.b)
  if kc=='"': return _dq(d)?
  if kc=='\'': return _sq(d)?
+ if yi.flow_reserved_start(src,pos): fail bad_yaml
  st=pos;pos=yi.flow_plain_key_end(src,pos)
  ks=str.trim_right(src[st..pos]);if ks.len==0 {fail bad_yaml};d._intern(ks)
 _P._flow_colon_sep(i uint) bool: i+1>=src.len||src[i+1] in ' ','\t',',',']','}','[','{','\r','\n'
@@ -270,7 +271,7 @@ _P._flow(d *Doc,depth uint,aidx ?uint=none,implicit_pair bool=false,key_start ui
   kst=if key_start==0: pos else: key_start;o,l=if c=='"': _dq(d)? else: _sq(d)?
   if implicit_pair {if colon=yi.flow_quote_colon(src,pos) {pos=colon;return _flow_pair(d,depth,aidx,kst,o,l)?}}
   id=d._new_node(Kind.str_,o,l)?;_end_anchor(aidx,id);return id
- if c in ']','}'||(c==':'&&_flow_colon_sep(pos)): fail bad_yaml
+ if yi.flow_reserved_start(src,pos)||(c==':'&&_flow_colon_sep(pos)): fail bad_yaml
  st=pos;saved=d._pool.len;multi=false
  while pos < src.len:
   b=src[pos]
@@ -307,6 +308,7 @@ _P._inline(d *Doc,pcol,depth,min_ind uint,aidx ?uint=none) uint!bad_yaml uses al
  if c=='['||c=='{' {id=_flow(d,depth,aidx)?;_skip_eol()?;return id}
  if c=='"' {o,l=_dq(d)?;_skip_eol()?;id=d._new_node(Kind.str_,o,l)?;_end_anchor(aidx,id);return id}
  if c=='\'' {o,l=_sq(d)?;_skip_eol()?;id=d._new_node(Kind.str_,o,l)?;_end_anchor(aidx,id);return id}
+ if yi.reserved_start(c): fail bad_yaml
  if (c in '-','?',':')&&_ws_eol(pos+1): fail bad_yaml
  s=src;n=s.len;st=pos;hit_cmt=yi.scan_plain(s,&pos)
  raw=str.trim_right(s[st..pos]);_skip_eol()?

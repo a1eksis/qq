@@ -58,7 +58,13 @@ def main():
         sdk.mkdir()
         (sdk / "neighbor.qq").write_text("helper() uint: 9\n")
         (sdk / "probe.qq").write_text("import std/neighbor\nvalue() uint: neighbor.helper()\n")
+        (sdk / "global_only.qq").write_text("mut G uint = 1\n")
         (folder / "user.qq").write_text("import std/probe\nmain() uint: probe.value()\n")
+        (folder / "import_only.qq").write_text("import std/global_only\n")
+        (folder / "local_import_only.qq").write_text("import global_only\n")
+        (folder / "user_importing_global.qq").write_text(
+            "import std/global_only\nmain() uint: 1\n"
+        )
         (folder / "declaration_only.qq").write_text("struct Item: n uint\n")
         (folder / "global_only.qq").write_text("mut G uint = 1\n")
         groups = ("prs", "load", "lsp", "arena")
@@ -66,19 +72,24 @@ def main():
             (folder / f"{name}.qq").write_text("value() uint: 1\n")
         imports = "".join(f"import {name}\n" for name in groups)
         (folder / "compiler.qq").write_text(
-            imports + "import std/probe\nmain() uint: prs.value()\n"
+            imports + "import std/probe\nimport std/global_only\nmain() uint: prs.value()\n"
         )
         cases = (
             (["std/probe.qq"], 1, 0, True),
             (["std/probe"], 1, 0, True),
             ([str(sdk / "probe.qq")], 1, 0, True),
             (["user.qq"], 1, 0, True),
+            (["import_only.qq"], 0, 0, False),
+            (["local_import_only.qq"], 0, 1, True),
+            (["user_importing_global.qq"], 1, 0, True),
+            (["user_importing_global.qq", "std/global_only.qq"], 1, 1, True),
             (["user.qq", "std/probe.qq"], 2, 0, True),
             (["user.qq", "./user.qq"], 1, 0, True),
-            (["compiler.qq"], 4, 0, True),
-            (["compiler.qq", "std/probe.qq"], 5, 0, True),
+            (["compiler.qq"], 4, 1, True),
+            (["compiler.qq", "std/probe.qq"], 5, 1, True),
             (["declaration_only.qq"], 0, 0, False),
             (["global_only.qq"], 0, 1, True),
+            (["std/global_only.qq"], 0, 1, True),
         )
         for files, expected, globals_expected, should_ok in cases:
             pair = [check(binary, folder, files, expected, globals_expected, should_ok) for binary in binaries]

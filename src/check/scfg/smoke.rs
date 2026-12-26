@@ -80,6 +80,7 @@ pub(crate) fn run(c: &Checked, sm: &SourceMap, roots: &[PathBuf]) -> Report {
     }
     let full = has_group.into_iter().all(|seen| seen);
     let roots: super::super::fx::FxSet<_> = roots.iter().collect();
+    let is_root = |file| sm.get(file).path.as_ref().is_some_and(|path| roots.contains(path));
     let names = ["prs", "load", "lsp", "arena"];
     let cwd = std::env::current_dir().ok();
     let mut report = Report {
@@ -112,10 +113,9 @@ pub(crate) fn run(c: &Checked, sm: &SourceMap, roots: &[PathBuf]) -> Report {
         let sig = &c.fns[fid.0 as usize];
         let module = &c.program.modules[sig.module];
         let grp = group(&module.name);
-        let explicit_std_root = module.is_std
-            && sm.get(module.file).path.as_ref().is_some_and(|path| roots.contains(path));
+        let explicit_std_root = module.is_std && is_root(module.file);
         if (full && grp.is_none() && !explicit_std_root)
-            || (!full && module.is_std && !sm.get(module.file).path.as_ref().is_some_and(|p| roots.contains(p)))
+            || (!full && module.is_std && !explicit_std_root)
         {
             continue;
         }
@@ -178,7 +178,11 @@ pub(crate) fn run(c: &Checked, sm: &SourceMap, roots: &[PathBuf]) -> Report {
             seen[g] = true;
         }
     }
-    for gi in 0..c.globals.len() {
+    for (gi, global) in c.globals.iter().enumerate() {
+        let module = &c.program.modules[global.module];
+        if !full && module.is_std && !is_root(module.file) {
+            continue;
+        }
         report.globals_total += 1;
         let cfg = lower_global(c, sm, &facts, gi);
         if cfg.failed {

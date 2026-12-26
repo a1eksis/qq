@@ -49,8 +49,8 @@ CASES = (
     GlobalCase("multi_global_identity", "mut A=1\nmut B ?*uint=if true {x=1; &x} else {none}\n", ("E122",), globals=2),
     GlobalCase("replay_groups", "import prs; import load; import lsp; import arena\nmut G ?*uint=if true {x=1; &x} else {none}\n", ("E122",),
                tuple((f"{name}.qq", "probe() uint: 1\n") for name in ("prs", "load", "lsp", "arena"))),
-    GlobalCase("standard_initializer", "import std/scfg_global_probe\n", ("E122",),
-               (("scfg_global_probe.qq", "mut G ?*uint=if true {x=1; &x} else {none}\n"),), True),
+    GlobalCase("standard_initializer", "mut G ?*uint=if true {x=1; &x} else {none}\n",
+               ("E122",), standard=True),
 )
 
 
@@ -84,7 +84,7 @@ def check_case(case, binaries, folder):
         target = (standard if case.standard else directory) / relative
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_text(source)
-    entry = directory / "main.qq"
+    entry = standard / "scfg_global_probe.qq" if case.standard else directory / "main.qq"
     entry.write_text(case.source)
     reports = []
     for binary in binaries:

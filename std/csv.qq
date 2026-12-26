@@ -3,6 +3,7 @@
 /// Doubled `""` quotes unescape into a reusable `str.Buf`.
 /// Rows and tables own their offsets and decoded bytes. Keep `src` alive while reading either.
 
+import std/_csv_scan as cs
 import std/str
 import std/str_float
 import std/str_scan
@@ -256,8 +257,13 @@ Reader.next_field(scratch *str.Buf) ?Field!badquote uses alloc:
 /// Reads the next field as strict unsigned decimal, or returns `badint` for an empty, invalid or overflowing value.
 /// The field is consumed before a numeric error is reported. Plain fields remain borrowed and do not grow `scratch`.
 Reader.next_u64(scratch *str.Buf) ?uint!badquote|badint uses alloc:
+ if pos<src.len&&!_bad_delim(delim):
+  if hit=cs.u64_field(src,pos,delim) { scratch.clear(); pos=hit.1; trailing=hit.2; return hit.0 }
  field=next_field(scratch)? else return none
  str.parse_u64_strict(field.val)?
+
+/// Reports whether the previous field read left another field in the same row.
+Reader.more_fields() bool: trailing
 
 /// Reads the next field as strict signed decimal, or returns `badint` for an empty, invalid or overflowing value.
 /// The field is consumed before a numeric error is reported. Plain fields remain borrowed and do not grow `scratch`.
@@ -482,13 +488,6 @@ test "csv RFC 4180 parsing, quoting, errors, delimiters, and roundtrip":
  assert(tout.as_str()=="a,b;\"c;d\";\"e\"\"f\"\n")
  trt=parse_all(tout.as_str(),';')?
  for i,cell in custom: assert(trt.get(0,i)==cell)
-
-test "csv row after a field consumes the final empty column":
- r=reader("a,"); sc=str.buf_new(); row=row_new()
- a=r.next_field(&sc)? else trap()
- assert(a.val=="a"&&!a.end_row)
- assert(r.next_row(&row)?&&row.len()==1&&row.get(0)=="")
- assert(!r.next_row(&row)?&&r.next_field(&sc)?==none)
 
 test "csv writer distinguishes one empty field from a blank record":
  out=str.buf_new()

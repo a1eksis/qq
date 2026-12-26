@@ -1,0 +1,87 @@
+import std/csv
+import std/str
+
+_by_field(r *csv.Reader,s *str.Buf) (?uint,uint) uses alloc:
+ f=r.next_field(s) !badquote: return (none,2)
+ field=f else return (none,0)
+ v=str.parse_u64_strict(field.val) !badint: return (none,1)
+ (v,0)
+
+_by_number(r *csv.Reader,s *str.Buf) (?uint,uint) uses alloc:
+ v=r.next_u64(s) !badquote { return (none,2) } !badint { return (none,1) }
+ (v,0)
+
+_same(a const *csv.Reader,b const *csv.Reader,sa const *str.Buf,sb const *str.Buf):
+ assert(a.pos==b.pos&&a.trailing==b.more_fields()&&sa.len==sb.len&&sa.cap==sb.cap)
+ assert(sa.as_str()==sb.as_str())
+
+_number(a *csv.Reader,b *csv.Reader,sa *str.Buf,sb *str.Buf) uses alloc:
+ av,ae=_by_field(a,sa); bv,be=_by_number(b,sb)
+ assert(av==bv&&ae==be)
+ _same(a,b,sa,sb)
+
+test "numeric CSV preserves state across input widths and delimiter bytes":
+ for code..256:
+  d=code as byte
+  for sample in ["1","0027","999999999999999999","9999999999999999999","18446744073709551615","18446744073709551616","00000000000000000000001","\"12\"","\"1\"\"2\"","12_8","12\x00","12\r","12\n","\x81"]:
+   raw=str.buf_from(sample); raw.push_byte(d); raw.push("tail\r\n")
+   a=csv.reader(raw.as_str(),d); b=csv.reader(raw.as_str(),d)
+   sa=str.buf_from("previous"); sb=str.buf_from("previous")
+   _number(&a,&b,&sa,&sb)
+   f=a.next_field(&sa) !badquote: continue
+   g=b.next_field(&sb)?
+   if af=f:
+    bf=g else trap()
+    assert(af.val==bf.val&&af.end_row==bf.end_row)
+   else: assert(g==none)
+   _same(&a,&b,&sa,&sb)
+
+test "numeric CSV keeps row status through mixed reads and a delimiter change":
+ a=csv.reader("warm,up\n12345;4:6:9\r\n\"a\"\"b\",20,\"21\",\r\n")
+ b=a; ar=csv.row_new(); br=csv.row_new(); sa=str.buf_from("previous"); sb=str.buf_from("previous")
+ assert(a.next_row(&ar)?&&b.next_row(&br)?)
+ a.delim=';'; b.delim=';'
+ _number(&a,&b,&sa,&sb)
+ assert(b.more_fields()&&b.pos==14)
+ a.delim=':'; b.delim=':'
+ assert(a.next_row(&ar)?&&b.next_row(&br)?)
+ assert(ar.len()==3&&br.len()==3)
+ for i,cell in ["4","6","9"]: assert(ar.get(i)==cell&&br.get(i)==cell)
+ assert(!b.more_fields())
+ a.delim=','; b.delim=','
+ af=a.next_field(&sa)? else trap()
+ bf=b.next_field(&sb)? else trap()
+ assert(af.val==bf.val&&af.val=="a\"b"&&!bf.end_row)
+ _same(&a,&b,&sa,&sb)
+ _number(&a,&b,&sa,&sb)
+ assert(b.more_fields()&&sb.len==0)
+ _number(&a,&b,&sa,&sb)
+ assert(b.more_fields())
+ _number(&a,&b,&sa,&sb)
+ assert(!b.more_fields())
+ _number(&a,&b,&sa,&sb)
+
+test "numeric CSV preserves errors and state after quoted fields":
+ scratch=str.buf_from("prior")
+ r=csv.reader("7,\"12\"\"9\"x,20")
+ assert(r.next_u64(&scratch)?==7&&r.more_fields())
+ failed=false
+ _=r.next_u64(&scratch) !badquote { failed=true; 0 }
+ assert(failed&&!r.more_fields()&&r.pos==r.src.len&&scratch.as_str()=="12\"")
+ assert(r.next_u64(&scratch)?==none&&scratch.len==0)
+ r=csv.reader("\"9\"\"1\",29,")
+ failed=false
+ _=r.next_u64(&scratch) !badint { failed=true; 0 }
+ assert(failed&&r.more_fields()&&r.pos==7&&scratch.as_str()=="9\"1")
+ assert(r.next_u64(&scratch)?==29&&r.more_fields()&&scratch.len==0)
+ failed=false
+ _=r.next_u64(&scratch) !badint { failed=true; 0 }
+ assert(failed&&!r.more_fields()&&r.next_u64(&scratch)?==none)
+
+test "numeric CSV checks line-end and EOF state against field reads":
+ for value in ["0","0027","9999999999999999999","18446744073709551615","18446744073709551616","000000000000000000001","\"42\"","\"4\"\"2\"","-1","12\x00"]:
+  for suffix in ["", ",", ",11", "\n", "\r\n", "\r", "\rX", "\n22", "\r\n33", "\x80"]:
+   raw=str.buf_from(value); raw.push(suffix)
+   a=csv.reader(raw.as_str()); b=csv.reader(raw.as_str())
+   sa=str.buf_from("prior"); sb=str.buf_from("prior")
+   for _..3: _number(&a,&b,&sa,&sb)

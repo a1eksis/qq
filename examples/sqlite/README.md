@@ -2,11 +2,12 @@
 
 The demo creates `qq.sqlite`, commits two rows and rolls back an update when the next insert hits a duplicate key. It refuses to overwrite an existing file. The final query reads the same names as text and blobs, and the same amounts as integers and real numbers.
 
-Install a C compiler, `pkg-config` and SQLite's development files. Run these commands from this directory.
+Install a C compiler, `pkg-config` and SQLite's development files. From this directory in a Unix shell, build and run in a temporary directory. The demo files stay outside the package.
 
 ```sh
-qq build -t native -O2 -o sqlite-demo src/main.qq
-./sqlite-demo
+work=$(mktemp -d)
+qq build -t native -O2 -o "$work/sqlite-demo" src/main.qq
+(cd "$work" && ./sqlite-demo)
 ```
 
 ## Use it from another package
@@ -21,7 +22,7 @@ sqlite = { path = "../sqlite" }
 sqlite = ["trust", "mem", "extern"]
 ```
 
-Run `qq sync` in the app, then build with `qq build -t native`. This client prints `42` when run in the directory containing the demo database.
+Run `qq sync` in the app. Save this client as `src/main.qq`.
 
 ```qq
 import sqlite
@@ -33,6 +34,13 @@ main() i32 uses io alloc:
  amount=rows.integer(0,0) else return 2
  io.println(f"{amount}")
  0
+```
+
+Build from the app. Use the same `work` directory so the client finds the demo database and prints `42`.
+
+```sh
+qq build -t native -o "$work/read-demo" src/main.qq
+(cd "$work" && ./read-demo)
 ```
 
 Each call opens and closes its own connection. Use a file path. Empty paths and `file:` URIs are rejected. Only `query` accepts `:memory:`, since writes there would disappear on close.

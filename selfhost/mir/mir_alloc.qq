@@ -1,0 +1,128 @@
+/// Linear scan on a closed SSA graph. Parameters make every block boundary
+/// a legal split point. Edge transfers reconcile independent assignments.
+import mir_ir.*; import mir_replay; import std/vec
+
+// Locations are register numbers followed by stack slots. A nonempty save
+// splits the live range in dst immediately before this instruction.
+struct Step: dst, x, y, save uint
+struct Move: src, dst uint
+struct Route: first, end uint
+struct Tail: value uint, yes, no Route
+struct Plan:
+ regs, slots uint
+ steps Vec<Step>
+ tails Vec<Tail>
+ moves Vec<Move>
+Plan.close() uses alloc { steps.close(); tails.close(); moves.close() }
+
+_last(m const *Mir) Vec<uint> uses alloc:
+ last=vec.with_cap<uint>(m.code.len)
+ for b in m.blocks:
+  for id in b.first..b.end:
+   last.push(id)
+   v=m.code[id]; n=arity(v.op)
+   if n>0: last[v.x]=id
+   if n>1: last[v.y]=id
+  t=b.term
+  if t.kind!=JUMP: last[t.value]=b.end
+  for arm..edges(t):
+   e=edge_at(t,arm)
+   for j..e.count: last[m.args[e.first+j]]=b.end
+ last
+
+struct Scan:
+ active, spare, home, last Vec<uint>
+ slots uint
+Scan.close() uses alloc { active.close(); spare.close(); home.close(); last.close() }
+
+Scan.slot() uint uses alloc:
+ if s=spare.pop(): return s
+ slots++
+ active.len+slots-1
+
+// Prefer the interval with the earlier end. Parameters arrive together,
+// so a displaced parameter is assigned directly to its incoming slot.
+Scan.place(p *Plan,id uint,param bool) Step uses alloc:
+ best=ABSENT
+ for reg..active.len:
+  cur=active[reg]
+  if cur==ABSENT || (!param && last[cur]<=id):
+   active[reg]=id
+   return Step{dst=reg save=ABSENT}
+  if best==ABSENT || last[cur]>last[active[best]]: best=reg
+ spill=slot()
+ if best==ABSENT || last[id]>=last[active[best]]: return Step{dst=spill save=ABSENT}
+ old=active[best]; home[old]=spill; active[best]=id
+ if param: p.steps[old].dst=spill
+ Step{dst=best save=if param: ABSENT else: spill}
+
+Scan.release(id,at uint) uses alloc:
+ if last[id]==at && home[id]>=active.len: spare.push(home[id])
+
+_scan(m const *Mir,s *Scan,p *Plan) uses alloc:
+ for b in m.blocks:
+  s.spare.clear(); s.slots=0
+  for r..p.regs: s.active[r]=ABSENT
+  for id in b.first..b.end:
+   v=m.code[id]; n=arity(v.op)
+   step=s.place(p,id,v.op==PARAM)
+   if n>0: step.x=s.home[v.x]
+   if n>1: step.y=s.home[v.y]
+   s.home[id]=step.dst; p.steps.push(step)
+   if n>0: s.release(v.x,id)
+   if n>1 && v.y!=v.x: s.release(v.y,id)
+   if v.op!=PARAM: s.release(id,id)
+  if s.slots>p.slots: p.slots=s.slots
+  t=b.term
+  p.tails.push(Tail{value=if t.kind==JUMP: 0 else: s.home[t.value]})
+
+struct Copies:
+ source, reads, pending, ready Vec<uint>
+Copies.close() uses alloc { source.close(); reads.close(); pending.close(); ready.close() }
+
+// Issue destinations with no remaining readers first. Only cycles remain
+// once the worklist is empty. A single temporary breaks each cycle.
+_route(m const *Mir,home const []uint,p *Plan,c *Copies,e Edge) Route uses alloc:
+ first=p.moves.len; base=m.blocks[e.target].first
+ c.pending.clear()
+ for i..e.count:
+  dst=p.steps[base+i].dst; src=home[m.args[e.first+i]]
+  if dst==src: continue
+  c.pending.push(dst); c.source[dst]=src; c.reads[src]++
+ for d in c.pending:
+  if c.reads[d]==0: c.ready.push(d)
+ while dst=c.ready.pop():
+  src=c.source[dst]; c.source[dst]=ABSENT
+  p.moves.push(Move{=src =dst})
+  c.reads[src]--
+  if c.reads[src]==0 && c.source[src]!=ABSENT: c.ready.push(src)
+ tmp=p.regs+p.slots
+ for start in c.pending:
+  if c.source[start]==ABSENT: continue
+  p.moves.push(Move{src=start dst=tmp})
+  dst=start
+  while true:
+   src=c.source[dst]; c.source[dst]=ABSENT; c.reads[src]=0
+   if src==start { p.moves.push(Move{src=tmp =dst}); break }
+   p.moves.push(Move{=src =dst})
+   dst=src
+ Route{=first end=p.moves.len}
+
+allocate(m const *Mir,regs uint) ?Plan uses alloc:
+ if regs>64: return none
+ input=mir_replay.verify(m) else return none
+ p=Plan{=regs steps=vec.with_cap<Step>(m.code.len) tails=vec.with_cap<Tail>(m.blocks.len)}
+ use s=Scan{active=vec.new<uint>() home=vec.zeros<uint>(m.code.len) last=_last(input.body)}
+ s.active.reset_zeros(regs)
+ _scan(input.body,&s,&p)
+ n=regs+p.slots
+ use c=Copies{source=vec.filled<uint>(n,ABSENT) reads=vec.zeros<uint>(n)}
+ for i,b in m.blocks:
+  t=b.term
+  if t.kind!=RET:
+   yes=_route(m,s.home[..],&p,&c,t.yes)
+   p.tails[i].yes=yes
+  if t.kind==BRANCH:
+   no=_route(m,s.home[..],&p,&c,t.no)
+   p.tails[i].no=no
+ p

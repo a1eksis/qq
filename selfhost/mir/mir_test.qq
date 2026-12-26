@@ -1,0 +1,166 @@
+import ast; import mir_source
+import mir_ir.*; import mir_replay; import mir_opt
+import mir_alloc; import mir_locations; import mir_run.*
+
+const _SUM="sum(s str,n uint) uint:\n a=0\n for i..n:\n  if i<s.len: a+=s[i] as uint\n a\n"
+const _FULL="sum(s str) uint:\n a=0\n for i..s.len: a+=s[i] as uint\n a\n"
+const _CHANGED="sum(s,t str) uint:\n a=0\n for i..s.len:\n  a+=s[i] as uint\n  s=t\n a\n"
+const _GCD="gcd(a,b uint) uint:\n while b!=0:\n  x=a%b\n  a=b\n  b=x\n a\n"
+const _IF="branch(a,b uint) uint:\n if b==0: return a+1\n a/b\n"
+const _ROTATE="rotate(a,b,c,n uint) uint:\n while n>0:\n  t=a; a=b; b=c; c=t; n--\n a+10*b+100*c\n"
+const _MIX="mix(a,b,c uint) uint:\n x=(a+b)*(b+c)\n y=(a+b)*(b+c)\n z=x+y\n (z^a)+(b*c)\n"
+const _MASK="masked(a,b uint) uint: a/(b|4)+(b&255)+1\n"
+
+_parse(src str) ?Mir uses alloc mem io:
+ functions=mir_source.parse(src) else return none
+ assert(functions.len==1)
+ functions.pop()
+
+_lower(src str) Mir uses alloc mem io:
+ m=_parse(src) else { io.println(src); assert(false); return Mir{} }
+ m
+
+_opt(m const *Mir) Mir uses alloc:
+ o=mir_opt.optimize(m) else { assert(false); return Mir{} }
+ o
+
+_check(m const *Mir,args const []uint,want uint,status byte) uses alloc:
+ for r in [0,1,2,4,9]:
+  plan=mir_alloc.allocate(m,r) else { assert(false); return }
+  got=run(m,&plan,args,["abc","xyz",""],128)
+  assert(got.status==status && got.value==want)
+
+_case(src str,args const []uint,want uint,status byte=DONE) uses alloc mem io:
+ use m=_lower(src)
+ use o=_opt(&m)
+ _check(&m,args,want,status)
+ _check(&o,args,want,status)
+
+test "execute checked scalar CFGs before and after optimization under pressure":
+ _case(_SUM,[0,9],294)
+ _case(_SUM,[1,0],0)
+ _case(_GCD,[1071,462],21)
+ _case(_GCD,[7,0],7)
+ _case(_IF,[~0,0],0)
+ _case(_IF,[13,3],4)
+ _case(_ROTATE,[1,2,3,10],132)
+ _case(_MASK,[36,0],10)
+ _case(_MIX,[2,3,4],80)
+ _case("loop(n uint) uint { a=0; for i..n { n=0; a+=i }; a }\n",[10],45)
+ _case("choose(x,y uint) uint { if x<y { x=y+1 } else { x-=y }; x }\n",[2,7],8)
+
+test "dead results retain bounds and division traps on the taken path":
+ _case("f(x,d uint) uint { a=x/d; x }\n",[4,0],0,DIV_ZERO)
+ _case("f(x,d uint) uint { a=x/d; x }\n",[4,1],4)
+ _case("f(s str,x uint) uint { a=s[x] as uint; x }\n",[0,3],0,BOUNDS)
+ _case("f(x,d uint) bool: x/d<=x/d\n",[4,0],0,DIV_ZERO)
+ _case("f(x,d uint) bool: x/d<=x/d\n",[4,2],1)
+ _case("f(n uint) uint { while n>0 { n+=2 }; n }\n",[1],0,LIMIT)
+ assert(_parse("f(a int) int: a+1\n")==none)
+ assert(_parse("f(a uint) uint req a!=0: 1/a\n")==none)
+
+_find(m const *Mir,op uint) uint:
+ for i,v in m.code:
+  if v.op==op: return i
+ assert(false)
+ 0
+
+test "guard witnesses bind both operands and the actual branch direction":
+ for src in [_SUM,_GCD,_IF]:
+  use m=_lower(src)
+  use o=_opt(&m)
+  id=_find(&o,if src==_SUM: INDEX elif src==_GCD: ast.BO_REM else: ast.BO_DIV)
+  assert(o.code[id].proof==GUARD)
+  o.code[id].proof=RANGE
+  assert(mir_replay.verify(&o)==none)
+  o.code[id].proof=GUARD
+  if src==_SUM:
+   cmp=_find(&o,ast.BO_LT)
+   for j in cmp+1..o.code.len:
+    if o.code[j].op==ast.BO_LT: cmp=j
+   o.code[cmp].op=ast.BO_LE
+  else: o.code[id].y=o.code[id].x
+  assert(mir_replay.verify(&o)==none)
+ use m=_lower("f(a,b str,i uint) uint { if i<a.len { return b[i] as uint }; 0 }\n")
+ use o=_opt(&m)
+ id=_find(&o,INDEX)
+ assert(o.code[id].proof==CHECKED)
+ o.code[id].proof=GUARD
+ assert(mir_replay.verify(&o)==none)
+
+test "a length equality survives only when all edges transport the same view":
+ _case(_FULL,[0],294)
+ _case(_CHANGED,[0,2],0,BOUNDS)
+ use m=_lower(_FULL)
+ use o=_opt(&m)
+ use again=_opt(&o)
+ assert(again.code[_find(&again,INDEX)].proof==GUARD)
+ // Replace only the length argument on the loop back edge with a
+ // different number. Types and dominance still hold, the equality fails.
+ back=o.blocks[2].term.yes; head=o.blocks[back.target]
+ changed=false
+ for i..back.count:
+  if o.code[head.first+i].proof==LEN_OF:
+   o.args[back.first+i]=_find(&o,INDEX); changed=true
+ assert(changed && mir_replay.verify(&o)==none)
+ use stale=_lower(_CHANGED)
+ use safe=_opt(&stale)
+ idx=_find(&safe,INDEX)
+ assert(safe.code[idx].proof==CHECKED)
+ safe.code[idx].proof=GUARD
+ assert(mir_replay.verify(&safe)==none)
+
+test "known bits and intervals lose unsupported witnesses after a rewrite":
+ use m=_lower(_MASK)
+ use o=_opt(&m)
+ div=_find(&o,ast.BO_DIV)
+ assert(o.code[div].proof==RANGE)
+ mask=_find(&o,ast.BO_OR)
+ o.code[mask].op=ast.BO_AND
+ assert(mir_replay.verify(&o)==none)
+ use add=_lower("f(x uint) uint: (x&255)+1\n")
+ use proof=_opt(&add)
+ sum=_find(&proof,ast.BO_ADD)
+ assert(proof.code[sum].proof==RANGE)
+ proof.code[sum].x=0
+ assert(mir_replay.verify(&proof)==none)
+
+test "dead phi cycles, CSE, split spills and parallel copy cycles":
+ use m=_lower(_MIX)
+ use o=_opt(&m)
+ assert(o.code.len+3<=m.code.len)
+ p=mir_alloc.allocate(&o,1) else { assert(false); return }
+ assert(mir_locations.valid(&o,&p) && p.slots>0)
+ save=ABSENT
+ for i,s in p.steps:
+  if s.save!=ABSENT: save=i
+ assert(save!=ABSENT)
+ p.steps[save].save=ABSENT
+ assert(!mir_locations.valid(&o,&p))
+ use loop=_lower(_ROTATE)
+ use opt=_opt(&loop)
+ assert(opt.code.len<loop.code.len)
+ cycle=mir_alloc.allocate(&opt,8) else { assert(false); return }
+ assert(mir_locations.valid(&opt,&cycle))
+ temp=ABSENT
+ for i,mv in cycle.moves:
+  if mv.dst==cycle.regs+cycle.slots: temp=i
+ assert(temp!=ABSENT)
+ cycle.moves[temp].dst=cycle.moves[temp].src
+ assert(!mir_locations.valid(&opt,&cycle))
+
+test "invalid arenas, stale IDs and malformed exits fail before allocation":
+ use m=_lower(_GCD)
+ n=m.blocks.len
+ m.blocks[0].term.yes.target=n
+ assert(mir_replay.verify(&m)==none)
+ m.blocks[0].term.yes.target=1
+ assert(mir_replay.verify(&m)!=none)
+ m.blocks[0].term.yes.count=~0
+ assert(mir_replay.verify(&m)==none)
+ use branch=_lower(_IF)
+ cmp=_find(&branch,ast.BO_EQ)
+ branch.code[cmp].x=cmp
+ assert(mir_replay.verify(&branch)==none)
+ assert(mir_opt.optimize(&branch)==none)
+ assert(mir_alloc.allocate(&branch,4)==none)

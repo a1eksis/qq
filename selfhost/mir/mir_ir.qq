@@ -1,0 +1,91 @@
+/// Closed block SSA. Every live-in is a parameter and every edge is a
+/// parallel assignment. An instruction's index is its unique result ID.
+import ast.*; import std/vec
+
+// Scalar binary opcodes are the checked AST's BO_EQ through BO_REM.
+PARAM=32; LIT=33; LENGTH=34; INDEX=35
+MOVE=36; DROP=37; REPLACE=38; BORROW=39; END_BORROW=40
+READ=41; WRITE=42; ARM=43; DISARMED=44; PEND_DROP=45
+VOLATILE_LOAD=46; VOLATILE_STORE=47
+NUM=1; BIT=2; TEXT=3; OWN=4; PENDING=5; SHARED=6; EXCLUSIVE=7; PORT=8; UNIT=9
+RET=1; JUMP=2; BRANCH=3
+CHECKED=0; RANGE=1; GUARD=2; LEN_OF=3
+// Scalar execution and C11 consumers report the first failing operation.
+DONE=0; BOUNDS=1; DIV_ZERO=2; BAD=3; LIMIT=4
+ABSENT=~0
+
+struct Inst:
+ op, ty, proof byte
+ x, y uint
+
+struct Edge: target, first, count uint
+struct Exit: kind byte, value uint, yes, no Edge
+struct Block:
+ first, params, end uint
+ term Exit
+
+struct Mir:
+ code Vec<Inst>
+ blocks Vec<Block>
+ args Vec<uint>
+ result byte
+
+Mir.close() uses alloc:
+ code.close(); blocks.close(); args.close()
+
+Mir.start() uint uses alloc:
+ n=code.len
+ blocks.push(Block{first=n end=n})
+ blocks.len-1
+
+Mir.add(v Inst) uint uses alloc:
+ last=blocks.len-1
+ id=code.len
+ code.push(v)
+ blocks[last].end=id+1
+ if v.op==PARAM: blocks[last].params++
+ id
+
+Mir.param(ty byte) uint uses alloc: add(Inst{op=PARAM =ty})
+Mir.lit(x uint,ty byte=NUM) uint uses alloc: add(Inst{op=LIT =ty =x})
+
+Mir.edge(target uint,values const []uint) Edge uses alloc:
+ first=args.len
+ args.extend_slice(values)
+ Edge{=target =first count=values.len}
+
+binary(op uint) bool: op>=BO_EQ && op<=BO_REM
+can_trap(op uint) bool: op in BO_DIV,BO_REM,INDEX
+
+effect(op uint) bool: op>=MOVE && op<=VOLATILE_STORE
+linear(ty uint) bool: ty in OWN,PENDING
+
+arity(op uint) uint:
+ if op in PARAM,LIT,DISARMED: 0
+ elif op in LENGTH,MOVE,DROP,BORROW,END_BORROW,READ,ARM,PEND_DROP,VOLATILE_LOAD: 1
+ else: 2
+
+edges(t Exit) uint: if t.kind==BRANCH: 2 elif t.kind==JUMP: 1 else: 0
+edge_at(t Exit,i uint) Edge: if i==0: t.yes else: t.no
+
+// Used by folding and the executable scalar model. A failed check is
+// observable even when the result of the operation is dead.
+eval(op,x,y uint) ?uint:
+ match op:
+  BO_EQ: (x==y) as uint
+  BO_NE: (x!=y) as uint
+  BO_LT: (x<y) as uint
+  BO_LE: (x<=y) as uint
+  BO_GT: (x>y) as uint
+  BO_GE: (x>=y) as uint
+  BO_OR: x|y
+  BO_XOR: x^y
+  BO_AND: x&y
+  BO_SHL: x<<(y&63)
+  BO_SHR: x>>(y&63)
+  BO_ADD: x+y
+  BO_SUB: x-y
+  BO_MUL: x*y
+  BO_DIV: if y==0: none else: x/y
+  BO_REM: if y==0: none else: x%y
+  _: none

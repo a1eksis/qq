@@ -1,0 +1,77 @@
+/// One live token per owner, including an optional owner carrying its own
+/// drop flag. Loans are block local. A join takes ownership through its
+/// parameters, so the verifier never has to infer a state at a fixed point.
+import mir_ir.*; import std/vec
+
+pkg typed(m const *Mir,b Block,id uint,v Inst) bool:
+ if v.op==DISARMED: return v.ty==PENDING && v.x==0 && v.y==0
+ if v.x<b.first || v.x>=id: return false
+ x=m.code[v.x].ty
+ if arity(v.op)==1 && v.y!=0: return false
+ if arity(v.op)==2 && (v.y<b.first || v.y>=id): return false
+ match v.op:
+  MOVE: x==OWN && v.ty==OWN
+  DROP: x==OWN && v.ty==UNIT
+  REPLACE: x==OWN && m.code[v.y].ty==OWN && v.ty==OWN
+  BORROW: x==OWN && (v.ty in SHARED,EXCLUSIVE)
+  END_BORROW: (x in SHARED,EXCLUSIVE) && v.ty==UNIT
+  READ: (x in SHARED,EXCLUSIVE) && v.ty==NUM
+  WRITE: x==EXCLUSIVE && m.code[v.y].ty==NUM && v.ty==UNIT
+  ARM: x==OWN && v.ty==PENDING
+  PEND_DROP: x==PENDING && v.ty==UNIT
+  VOLATILE_LOAD: x==PORT && v.ty==NUM
+  VOLATILE_STORE: x==PORT && m.code[v.y].ty==NUM && v.ty==UNIT
+  _: false
+
+struct Token: consumed, exclusive bool, readers, edge uint
+struct Ledger:
+ tokens Vec<Token>
+ owners, loans uint
+Ledger.close() uses alloc: tokens.close()
+
+Ledger.take(id uint) bool:
+ t=tokens[id]
+ if t.consumed || t.exclusive || t.readers!=0: return false
+ tokens[id].consumed=true
+ owners--
+ true
+
+Ledger.step(m const *Mir,v Inst) bool:
+ if v.op in MOVE,DROP,ARM,PEND_DROP,REPLACE:
+  if !take(v.x) || (v.op==REPLACE && !take(v.y)): return false
+ elif v.op==BORROW:
+  t=&tokens[v.x]
+  if t.consumed || t.exclusive || (v.ty==EXCLUSIVE && t.readers!=0): return false
+  if v.ty==EXCLUSIVE: t.exclusive=true
+  else: t.readers++
+  loans++
+ elif v.op in END_BORROW,READ,WRITE:
+  if tokens[v.x].consumed: return false
+  if v.op==END_BORROW:
+   loan=m.code[v.x]
+   tokens[v.x].consumed=true
+   if loan.ty==EXCLUSIVE: tokens[loan.x].exclusive=false
+   else: tokens[loan.x].readers--
+   loans--
+ if linear(v.ty): owners++
+ true
+
+// A conditional can transfer a token once on each arm. Within a single
+// arm each live owner must occur exactly once, including on back edges.
+pkg check(m const *Mir) bool uses alloc:
+ use l=Ledger{tokens=vec.filled<Token>(m.code.len,Token{})}
+ for bi,b in m.blocks:
+  l.owners=0
+  for id in b.first..b.end:
+   if !l.step(m,m.code[id]): return false
+  if l.loans!=0 || (b.term.kind==RET && l.owners!=0): return false
+  for arm..edges(b.term):
+   e=edge_at(b.term,arm); mark=2*bi+arm+1; sent=0
+   for i..e.count:
+    id=m.args[e.first+i]
+    if !linear(m.code[id].ty): continue
+    t=&l.tokens[id]
+    if t.consumed || t.edge==mark: return false
+    t.edge=mark; sent++
+   if sent!=l.owners: return false
+ true

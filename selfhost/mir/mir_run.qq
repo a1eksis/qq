@@ -1,0 +1,59 @@
+/// Execute the physical plan with a bounded block budget. Text arguments
+/// index the read-only string table. Each edge runs actual scheduled moves.
+import mir_ir.*; import mir_alloc.*; import mir_locations; import std/vec
+
+struct Result: status byte, value uint
+
+// A token is a one-based input slot. Zero denotes a cleared drop flag.
+// Each abstract port is distinct. No host pointer is ever dereferenced.
+struct Event: op byte, slot, value uint
+
+_apply(v Inst,x,y uint,data *Vec<uint>,events *Vec<Event>) uint uses alloc:
+ if v.op in BORROW,MOVE,ARM: return x
+ if v.op in DISARMED,END_BORROW: return 0
+ if v.op==PEND_DROP && x==0: return 0
+ slot=x-1
+ if v.op==WRITE { data[slot]=y; return 0 }
+ if v.op==READ: return data[slot]
+ if v.op in VOLATILE_LOAD,VOLATILE_STORE:
+  if v.op==VOLATILE_STORE: data[slot]=y
+  events.push(Event{op=v.op =slot value=data[slot]})
+  return if v.op==VOLATILE_LOAD: data[slot] else: 0
+ events.push(Event{op=DROP =slot value=data[slot]})
+ if v.op==REPLACE: y else: 0
+
+run(m const *Mir,p const *Plan,args const []uint,texts const []str,budget uint) Result uses alloc:
+ use events=vec.new<Event>()
+ trace(m,p,args,texts,budget,&events)
+
+trace(m const *Mir,p const *Plan,args const []uint,texts const []str,budget uint,events *Vec<Event>) Result uses alloc:
+ if !mir_locations.valid(m,p) || m.blocks[0].params!=args.len: return Result{status=BAD}
+ use data=vec.from(args)
+ use loc=vec.zeros<uint>(p.regs+p.slots+1)
+ for i,a in args:
+  ty=m.code[i].ty
+  if (ty==BIT && a>1) || (ty==TEXT && a>=texts.len): return Result{status=BAD}
+  loc[p.steps[i].dst]=if ty in OWN,PORT: i+1 else: a
+ block=0
+ for tick..budget:
+  b=m.blocks[block]
+  for id in b.first+b.params..b.end:
+   v=m.code[id]; s=p.steps[id]
+   if s.save!=ABSENT: loc[s.save]=loc[s.dst]
+   if v.op==LIT: loc[s.dst]=v.x
+   elif effect(v.op): loc[s.dst]=_apply(v,loc[s.x],loc[s.y],&data,events)
+   elif v.op==LENGTH: loc[s.dst]=texts[loc[s.x]].len
+   elif v.op==INDEX:
+    t=texts[loc[s.x]]; i=loc[s.y]
+    if i>=t.len: return Result{status=if v.proof==CHECKED: BOUNDS else: BAD}
+    loc[s.dst]=t[i] as uint
+   elif z=eval(v.op,loc[s.x],loc[s.y]): loc[s.dst]=z
+   else: return Result{status=if v.proof==CHECKED: DIV_ZERO else: BAD}
+  t=b.term; tail=p.tails[block]
+  if t.kind==RET: return Result{status=DONE value=loc[tail.value]}
+  yes=t.kind==JUMP || loc[tail.value]!=0
+  route=if yes: tail.yes else: tail.no
+  for i in route.first..route.end:
+   mv=p.moves[i]; loc[mv.dst]=loc[mv.src]
+  block=if yes: t.yes.target else: t.no.target
+ Result{status=LIMIT}

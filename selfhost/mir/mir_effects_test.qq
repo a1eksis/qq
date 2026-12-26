@@ -1,0 +1,108 @@
+import mir_ir.*; import mir_opt; import mir_alloc; import mir_locations; import mir_replay; import mir_run.*; import std/vec
+
+// Each arm passes a tagged owner to the cleanup block. Only the left arm
+// keeps it live. The right arm drops it before clearing the flag.
+_conditional() Mir uses alloc:
+ m=Mir{result=NUM}
+ _=m.start()
+ a=m.param(OWN); take=m.param(BIT)
+ yes=m.edge(1,[a]); no=m.edge(2,[a])
+ m.blocks[0].term=Exit{kind=BRANCH value=take =yes =no}
+ _=m.start()
+ x=m.param(OWN)
+ armed=m.add(Inst{op=ARM ty=PENDING x=x})
+ left=m.edge(3,[armed])
+ m.blocks[1].term=Exit{kind=JUMP yes=left}
+ _=m.start()
+ y=m.param(OWN)
+ _=m.add(Inst{op=DROP ty=UNIT x=y})
+ clear=m.add(Inst{op=DISARMED ty=PENDING})
+ right=m.edge(3,[clear])
+ m.blocks[2].term=Exit{kind=JUMP yes=right}
+ _=m.start()
+ token=m.param(PENDING)
+ _=m.add(Inst{op=PEND_DROP ty=UNIT x=token})
+ zero=m.lit(0)
+ m.blocks[3].term=Exit{kind=RET value=zero}
+ m
+
+test "a conditional cleanup consumes exactly one owner on both edges":
+ use m=_conditional()
+ o=mir_opt.optimize(&m) else { assert(false); return }
+ for bit..2:
+  p=mir_alloc.allocate(&o,bit) else { assert(false); return }
+  use events=vec.new<Event>()
+  r=trace(&o,&p,[17,bit],[],10,&events)
+  assert(r.status==DONE && events.len==1)
+  assert(events[0].op==DROP && events[0].slot==0 && events[0].value==17)
+  // An operand-free flag operation has no location to read, even on the untaken arm.
+  for id,v in o.code:
+   if v.op==DISARMED: p.steps[id].x=~0
+  assert(!mir_locations.valid(&o,&p))
+ // Make an arm transfer a previously consumed value.
+ m.code[6]=Inst{op=ARM ty=PENDING x=4}
+ assert(mir_replay.verify(&m)==none)
+ m.code[6]=Inst{op=DISARMED ty=PENDING}
+ m.code[8]=Inst{op=LIT ty=NUM}
+ assert(mir_replay.verify(&m)==none)
+
+_effects() Mir uses alloc:
+ m=Mir{result=NUM}
+ _=m.start()
+ a=m.param(OWN); b=m.param(OWN); port=m.param(PORT)
+ next=m.add(Inst{op=MOVE ty=OWN x=b})
+ live=m.add(Inst{op=REPLACE ty=OWN x=a y=next})
+ loan=m.add(Inst{op=BORROW ty=EXCLUSIVE x=live})
+ first=m.add(Inst{op=VOLATILE_LOAD ty=NUM x=port})
+ _=m.add(Inst{op=WRITE ty=UNIT x=loan y=first})
+ _=m.add(Inst{op=END_BORROW ty=UNIT x=loan})
+ l=m.add(Inst{op=BORROW ty=SHARED x=live})
+ r=m.add(Inst{op=BORROW ty=SHARED x=live})
+ val=m.add(Inst{op=READ ty=NUM x=l})
+ _=m.add(Inst{op=END_BORROW ty=UNIT x=l})
+ _=m.add(Inst{op=END_BORROW ty=UNIT x=r})
+ _=m.add(Inst{op=DROP ty=UNIT x=live})
+ _=m.add(Inst{op=VOLATILE_LOAD ty=NUM x=port})
+ zero=m.lit(0)
+ _=m.add(Inst{op=VOLATILE_STORE ty=UNIT x=port y=zero})
+ m.blocks[0].term=Exit{kind=RET value=val}
+ m
+
+test "replacement, exclusive and shared loans preserve ordered volatile effects":
+ use m=_effects()
+ o=mir_opt.optimize(&m) else { assert(false); return }
+ for regs..5:
+  p=mir_alloc.allocate(&o,regs) else { assert(false); return }
+  use events=vec.new<Event>()
+  r=trace(&o,&p,[7,8,42],[],1,&events)
+  assert(r.status==DONE && r.value==42 && events.len==5)
+  assert(events[0].op==DROP && events[0].value==7)
+  assert(events[1].op==VOLATILE_LOAD && events[1].value==42)
+  assert(events[2].op==DROP && events[2].slot==1 && events[2].value==42)
+  assert(events[3].op==VOLATILE_LOAD && events[3].value==42)
+  assert(events[4].op==VOLATILE_STORE && events[4].value==0)
+ m.code[10].ty=EXCLUSIVE
+ assert(mir_replay.verify(&m)==none)
+ m.code[10].ty=SHARED
+ m.code[13].x=9
+ assert(mir_replay.verify(&m)==none)
+ m.code[13].x=10
+ m.code[14].x=1
+ assert(mir_replay.verify(&m)==none)
+
+test "an edge cannot duplicate a token or omit a live owner":
+ m=Mir{result=NUM}
+ _=m.start()
+ x=m.param(OWN); y=m.param(OWN)
+ e=m.edge(1,[x,y])
+ m.blocks[0].term=Exit{kind=JUMP yes=e}
+ _=m.start()
+ a=m.param(OWN); b=m.param(OWN)
+ _=m.add(Inst{op=DROP ty=UNIT x=a})
+ _=m.add(Inst{op=DROP ty=UNIT x=b})
+ zero=m.lit(0)
+ m.blocks[1].term=Exit{kind=RET value=zero}
+ assert(mir_replay.verify(&m)!=none)
+ m.args[1]=x
+ assert(mir_replay.verify(&m)==none)
+ assert(mir_opt.optimize(&m)==none)

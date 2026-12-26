@@ -1,0 +1,148 @@
+/// Verification never invents obligations. Replay each purported check
+/// against immutable operands and the actual incoming edge of its block.
+import ast.*; import mir_ir.*; import std/vec; import mir_loans
+
+// A borrowed result, valid only while the body is unchanged. Each
+// consumer checks its own input before relying on a proof or assignment.
+pkg struct VerifiedMir: body const *Mir
+
+_value(m const *Mir,b Block,id,limit uint,ty byte) bool:
+ id>=b.first && id<limit && m.code[id].ty==ty
+
+_inst(m const *Mir,b Block,id uint) bool:
+ v=m.code[id]
+ if id-b.first<b.params:
+  if v.op!=PARAM || v.y!=0: return false
+  if v.proof==LEN_OF: return id>=m.blocks[0].params && v.ty==NUM && _value(m,b,v.x,b.first+b.params,TEXT)
+  return v.proof==CHECKED && (v.ty in NUM,BIT,TEXT,OWN,PENDING,PORT) && v.x==0
+ if effect(v.op): return mir_loans.typed(m,b,id,v)
+ if v.op==LIT: return v.y==0 && (v.ty==NUM || (v.ty==BIT && v.x<=1))
+ if v.op==LENGTH: return v.ty==NUM && v.y==0 && _value(m,b,v.x,id,TEXT)
+ if v.op==INDEX: return v.ty==NUM && _value(m,b,v.x,id,TEXT) && _value(m,b,v.y,id,NUM)
+ if !binary(v.op) || v.x<b.first || v.x>=id: return false
+ ty=m.code[v.x].ty
+ if ty!=NUM && !(ty==BIT && (v.op in BO_EQ,BO_NE)): return false
+ v.ty==(if is_cmp(v.op): BIT else: NUM) && _value(m,b,v.y,id,ty)
+
+_empty(e Edge) bool: e.target==0 && e.first==0 && e.count==0
+
+// The instruction and argument arenas must each be covered exactly once.
+// A block's first incoming edge must be forward, so no orphan SCC can hide
+// behind a back edge. Other incoming edges can target any non-entry block.
+_layout(m const *Mir) bool:
+ if m.blocks.len==0 || !(m.result in NUM,BIT): return false
+ next=0
+ for b in m.blocks:
+  if b.first!=next || b.end<next || b.end>m.code.len || b.params>b.end-next: return false
+  for id in next..b.end:
+   if id<m.blocks[0].params && m.code[id].ty==PENDING: return false
+   if !_inst(m,b,id): return false
+  t=b.term
+  if t.kind==RET:
+   if !_value(m,b,t.value,b.end,m.result) || !_empty(t.yes) || !_empty(t.no): return false
+  elif t.kind==JUMP:
+   if t.value!=0 || !_empty(t.no): return false
+  elif t.kind!=BRANCH || !_value(m,b,t.value,b.end,BIT): return false
+  next=b.end
+ next==m.code.len
+
+// A parameter annotated LEN_OF names its sibling text parameter. The
+// equality must hold on every incoming edge, including each back edge.
+// Only a real length operation can originate a fact on an entry path.
+pkg length(v Inst) bool: v.op==LENGTH || (v.op==PARAM && v.proof==LEN_OF)
+
+pkg carries(m const *Mir,e Edge,dst Block,param,src Inst) bool:
+ length(src) && src.x==m.args[e.first+(param.x-dst.first)]
+
+// Zero means no predecessor, ABSENT means multiple incoming edges.
+// Otherwise the low bit selects the branch arm, even for duplicate targets.
+pkg incoming(m const *Mir,pred *Vec<uint>) bool uses alloc:
+ pred.reset_zeros(m.blocks.len)
+ next=0
+ for bi,b in m.blocks:
+  if bi!=0 && pred[bi]==0: return false
+  for arm..edges(b.term):
+   e=edge_at(b.term,arm)
+   if e.target==0 || e.target>=m.blocks.len || e.first!=next || e.count>m.args.len-next: return false
+   dst=m.blocks[e.target]
+   if dst.params!=e.count: return false
+   for i..e.count:
+    param=m.code[dst.first+i]; arg=m.args[next+i]
+    if !_value(m,b,arg,b.end,param.ty): return false
+    if param.proof==LEN_OF && !carries(m,e,dst,param,m.code[arg]): return false
+   next+=e.count
+   pred[e.target]=if pred[e.target]==0: 2*(bi+1)+arm else: ABSENT
+ next==m.args.len
+
+// Unsigned intervals with known one and possible one bits. Lose precision
+// on wrap. In particular a wrapped addition does not preserve a lower bound.
+pkg struct Range: lo,hi,ones,possible uint
+_top() Range: Range{hi=~0 possible=~0}
+_interval(lo,hi uint) Range: Range{=lo =hi possible=~0}
+_bits(ones,possible uint) Range: Range{lo=ones hi=possible =ones =possible}
+
+_no_wrap(op uint,x,y Range) bool:
+ if op==BO_ADD: x.hi<=~y.hi
+ elif op==BO_SUB: x.lo>=y.hi
+ elif op==BO_MUL: y.hi==0 || x.hi<=(~0)/y.hi
+ else: false
+
+pkg derive(v Inst,rs const []Range) Range:
+ if v.op==LIT: return _bits(v.x,v.x)
+ if v.ty==BIT: return _bits(0,1)
+ if v.op==INDEX: return _bits(0,255)
+ if !binary(v.op): return _top()
+ a=rs[v.x]; b=rs[v.y]
+ if v.op==BO_AND: return _bits(a.ones&b.ones,a.possible&b.possible)
+ if v.op==BO_OR: return _bits(a.ones|b.ones,a.possible|b.possible)
+ if v.op==BO_XOR: return _bits((a.ones & ~b.possible)|(b.ones & ~a.possible),(a.possible & ~b.ones)|(b.possible & ~a.ones))
+ if !_no_wrap(v.op,a,b): return _top()
+ if v.op==BO_ADD: return _interval(a.lo+b.lo,a.hi+b.hi)
+ if v.op==BO_SUB: return _interval(a.lo-b.hi,a.hi-b.lo)
+ _interval(a.lo*b.lo,a.hi*b.hi)
+
+_arg(m const *Mir,b Block,e Edge,id uint) uint:
+ if id>=b.first && id-b.first<e.count: m.args[e.first+id-b.first] else: ABSENT
+
+_guard(m const *Mir,b Block,p uint,v Inst) bool:
+ if p==0 || p==ABSENT || !can_trap(v.op): return false
+ t=m.blocks[(p>>1)-1].term
+ if t.kind!=BRANCH: return false
+ arm=p&1; e=edge_at(t,arm); cond=m.code[t.value]
+ if !is_cmp(cond.op): return false
+ // Negating a comparison pairs EQ/NE, LT/GE and LE/GT.
+ op=cond.op as uint
+ if arm!=0: op=if op<=BO_NE: BO_EQ+BO_NE-op else: BO_LT+BO_GE-op
+ y=_arg(m,b,e,v.y)
+ if y==ABSENT: return false
+ if v.op==INDEX:
+  if !(op in BO_LT,BO_GT): return false
+  index=if op==BO_LT: cond.x else: cond.y
+  bound=m.code[if op==BO_LT: cond.y else: cond.x]
+  return index==y && length(bound) && bound.x==_arg(m,b,e,v.x)
+ if op==BO_LT: return y==cond.y
+ if op==BO_GT: return y==cond.x
+ if !(op in BO_EQ,BO_NE) || (y!=cond.x && y!=cond.y): return false
+ other=m.code[if y==cond.x: cond.y else: cond.x]
+ other.op==LIT && (other.x==0)==(op==BO_NE)
+
+pkg replay(m const *Mir,b Block,p uint,v Inst,rs const []Range) bool:
+ if v.proof==GUARD: return _guard(m,b,p,v)
+ if v.proof!=RANGE: return false
+ if v.op in BO_DIV,BO_REM: return rs[v.y].lo!=0
+ (v.op in BO_ADD,BO_SUB,BO_MUL) && _no_wrap(v.op,rs[v.x],rs[v.y])
+
+pkg verify(m const *Mir) ?VerifiedMir uses alloc:
+ if !_layout(m): return none
+ use pred=vec.new<uint>()
+ if !incoming(m,&pred): return none
+ has_owners=false
+ use rs=vec.with_cap<Range>(m.code.len)
+ for i,b in m.blocks:
+  for id in b.first..b.end:
+   v=m.code[id]
+   if linear(v.ty): has_owners=true
+   if v.op!=PARAM && v.proof!=CHECKED && !replay(m,b,pred[i],v,rs[..]): return none
+   rs.push(derive(v,rs[..]))
+ if has_owners && !mir_loans.check(m): return none
+ VerifiedMir{body=m}

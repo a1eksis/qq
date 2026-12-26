@@ -1,0 +1,61 @@
+/// Symbolic allocation check, independent of the interval and move algorithms.
+/// A cell holds its current SSA ID plus one. Zero is uninitialized.
+import mir_ir.*; import mir_alloc.*; import mir_replay; import std/vec
+
+struct Cells:
+ at Vec<uint>
+ undo Vec<uint>
+ cursor uint
+Cells.close() uses alloc { at.close(); undo.close() }
+
+Cells.edge(m const *Mir,p const *Plan,b Block,e Edge,r Route) bool uses alloc:
+ tmp=at.len-1
+ if r.first!=cursor || r.end<cursor || r.end>p.moves.len: return false
+ at[tmp]=0
+ for i in cursor..r.end:
+  mv=p.moves[i]
+  if mv.src>tmp || mv.dst>tmp || at[mv.src]<=b.first: return false
+  undo.push(at[mv.dst])
+  at[mv.dst]=at[mv.src]
+ first=m.blocks[e.target].first
+ for i..e.count:
+  dst=p.steps[first+i].dst
+  if dst>=tmp || at[dst]!=m.args[e.first+i]+1: return false
+ // Both arms start from the same state, even when they target one block.
+ i=r.end
+ while i>cursor:
+  i--
+  old=undo.pop() else return false
+  at[p.moves[i].dst]=old
+ cursor=r.end
+ true
+
+_empty(r Route) bool: r.first==0 && r.end==0
+
+valid(m const *Mir,p const *Plan) bool uses alloc:
+ input=mir_replay.verify(m) else return false
+ if p.regs>64 || p.slots>m.code.len || p.steps.len!=m.code.len || p.tails.len!=m.blocks.len: return false
+ n=p.regs+p.slots
+ use cells=Cells{at=vec.zeros<uint>(n+1)}
+ for bi,b in input.body.blocks:
+  for id in b.first..b.end:
+   v=m.code[id]; s=p.steps[id]; k=arity(v.op)
+   if s.dst>=n || (k==0 && s.x!=0) || (k<2 && s.y!=0): return false
+   if v.op==PARAM && cells.at[s.dst]>b.first: return false
+   if s.save!=ABSENT:
+    if v.op==PARAM || s.dst>=p.regs || s.save<p.regs || s.save>=n || cells.at[s.dst]<=b.first: return false
+    cells.at[s.save]=cells.at[s.dst]
+   if k>0 && (s.x>=n || cells.at[s.x]!=v.x+1): return false
+   if k>1 && (s.y>=n || cells.at[s.y]!=v.y+1): return false
+   cells.at[s.dst]=id+1
+  t=b.term; tail=p.tails[bi]
+  if t.kind==JUMP:
+   if tail.value!=0: return false
+  elif tail.value>=n || cells.at[tail.value]!=t.value+1: return false
+  if t.kind==RET:
+   if !_empty(tail.yes): return false
+  elif !cells.edge(m,p,b,t.yes,tail.yes): return false
+  if t.kind==BRANCH:
+   if !cells.edge(m,p,b,t.no,tail.no): return false
+  elif !_empty(tail.no): return false
+ cells.cursor==p.moves.len

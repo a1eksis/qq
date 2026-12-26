@@ -1,0 +1,165 @@
+#!/usr/bin/env python3
+"""Exercise closed SSA, verification and allocated C11 against an independent scalar oracle."""
+import argparse
+from collections import Counter
+import json
+import math
+from pathlib import Path
+import random
+import re
+import tempfile
+
+from seed_fixture import ROOT, seed_copy
+from torture_output import run_cmd
+
+PILOT = "selfhost/mir"
+TESTS = [f"{PILOT}/mir_{name}test.qq" for name in ("", "effects_")]
+MASK = (1 << 64) - 1
+DATA = bytes((0, 255, 17, 128, 64, 3, 33))
+SOURCE = """prefix(s str,n uint) uint:
+ a=0
+ for i..n:
+  if i<s.len: a+=s[i] as uint
+ a
+gcd(a,b uint) uint:
+ while b!=0:
+  t=a%b
+  a=b
+  b=t
+ a
+guarded(a,b uint) uint:
+ if b==0: return a+1
+ a/b
+raw(s str,i,d uint) uint: (s[i] as uint)/d
+rotate(a,b,c,n uint) uint:
+ while n>0:
+  t=a; a=b; b=c; c=t; n--
+ a+10*b+100*c
+mix(x,y,z uint) uint:
+ a=(x+y)*(y+z)
+ b=(x+y)*(y+z)
+ ((a+b)^x)+(y*z)
+shift(x,y uint) uint: ((x<<y)^(x>>y))/(y|1)
+full(s str) uint:
+ a=0
+ for i..s.len: a+=s[i] as uint
+ a
+change(s,t str) uint:
+ a=0
+ for i..s.len:
+  a+=s[i] as uint
+  s=t
+ a
+divide(s str,i,d uint) uint: (i/d)+(s[i] as uint)
+"""
+
+
+def run(*cmd, status=0):
+    rc, out, err, expired = run_cmd([str(x) for x in cmd], 90, ROOT)
+    if expired or rc != status or err:
+        raise ValueError(f"{cmd} exit={rc} expired={expired}\n{out}{err}")
+    return out
+
+
+def tests(compiler, target):
+    out = run(compiler, "test", "--json", "--release", "--warn-leaks", "-t", target, *TESTS)
+    report = json.loads(out)
+    expected = Counter((path, name) for path in TESTS for name in
+                       re.findall(r'^test "([^"]+)"', (ROOT / path).read_text(), re.M))
+    cases = report["cases"]
+    seen = Counter((case["file"], case["name"]) for case in cases)
+    if (seen != expected or set(TESTS) != {path for path, _ in seen}
+            or report["total"] != report["passed"] or report["passed"] != seen.total()
+            or report["failed"] or any(c["ok"] is not True or c.get("skipped") for c in cases)):
+        raise ValueError(out)
+    print(f"{target} passed {seen.total()} MIR tests", flush=True)
+
+
+def vectors():
+    rng = random.Random(719)
+    for k in range(64):
+        x, y, z = (rng.getrandbits(64) for _ in range(3))
+        if k < 4:
+            x, y, z = MASK, (0, 1, 63, 64)[k], k
+        n = k % 15
+        yield 0, (0, n), sum(DATA[:n])
+        yield 1, (x, y), math.gcd(x, y)
+        yield 2, (x, y), x // y if y else x + 1
+        d = k % 5
+        yield 3, (0, n, d), DATA[n] // d if n < len(DATA) and d else None
+        a = [x, y, z] * 2
+        i = n % 3
+        yield 4, (x, y, z, n), a[i] + 10 * a[i + 1] + 100 * a[i + 2]
+        yield 5, (x, y, z), (2 * (x + y) * (y + z) ^ x) + y * z
+        yield 6, (x, y), (((x << (y & 63)) & MASK) ^ (x >> (y & 63))) // (y | 1)
+        yield 9, (0, n, d), n // d + DATA[n] if d and n < len(DATA) else None
+    yield 7, (0,), sum(DATA)
+    yield 7, (1,), 0
+    yield 8, (0, 0), sum(DATA)
+    yield 8, (0, 1), None
+    yield 8, (1, 0), 0
+
+
+def harness():
+    rows = []
+    for fid, args, result in vectors():
+        fields = ",".join(f"UINT64_C({arg})" for arg in args)
+        status = 0
+        if result is None:
+            # f3 indexes before dividing, f9 divides before indexing.
+            status = 1 if fid == 8 or (fid == 3 and args[1] >= len(DATA)) or args[2] else 2
+        rows.append(f"{{f{fid},{{{fields}}},{status},UINT64_C({(result or 0) & MASK})}}")
+    body = """
+#include <stdio.h>
+typedef int (*Fn)(uint64_t*,const uint64_t*,const View*,uint64_t);
+static const struct {Fn f; uint64_t args[4]; int status; uint64_t result;} cases[] = {
+""" + ",\n".join(rows) + """
+};
+int main(void) {
+ const unsigned char bytes[]={""" + ",".join(map(str, DATA)) + """};
+ const View views[]={{bytes,sizeof bytes},{NULL,0}};
+ for(size_t i=0;i<sizeof cases/sizeof cases[0];i++) {
+  uint64_t got=0;
+  int status=cases[i].f(&got,cases[i].args,views,2);
+  if(status!=cases[i].status || (!status && got!=cases[i].result)) {
+   fprintf(stderr,"mismatch at case %zu\\n",i);
+   return 1;
+  }
+ }
+ return 0;
+}
+"""
+    return body, len(rows)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--qq", type=Path, default=ROOT / "bin/qq")
+    parser.add_argument("--qqc", type=Path, default=ROOT / "target/release/qqc")
+    args = parser.parse_args()
+    with tempfile.TemporaryDirectory(prefix="qq_mir_") as td:
+        tmp = Path(td)
+        tests(seed_copy(tmp, args.qqc.resolve()), "interp")
+        tests(args.qq.resolve(), "x86_64-linux")
+        driver, src, c, exe = (tmp / name for name in ("driver", "sample.qq", "out.c", "out"))
+        run(args.qq.resolve(), "build", "--release", "--verify-output", "-t", "x86_64-linux",
+            "-o", driver, f"{PILOT}/mir_c11.qq")
+        for extra in ("unsupported(x int) int: x\n", "identity<T>(x T) T: x\n", "const OMITTED=3\n"):
+            src.write_text(SOURCE + extra)
+            if run(driver, src, 2, status=1):
+                raise ValueError(f"partial emission after {extra!r}")
+        src.write_text(SOURCE)
+        body, count = harness()
+        for regs in (0, 1, 2, 8):
+            output = run(driver, src, regs)
+            if output.count("return 1;") != 3 or output.count("return 2;") != 2:
+                raise ValueError("expected three bound checks and two division checks")
+            c.write_text(output + body)
+            run("clang", "-O2", "-std=c11", "-fsanitize=undefined", "-fno-sanitize-recover=all",
+                c, "-o", exe)
+            run(exe)
+            print(f"{regs} registers passed {count} C11 comparisons", flush=True)
+
+
+if __name__ == "__main__":
+    main()

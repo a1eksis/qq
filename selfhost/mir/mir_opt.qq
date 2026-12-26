@@ -1,0 +1,155 @@
+/// Local value numbering, sparse liveness through edge arguments and
+/// check elimination. Both inputs and outputs pass the same verifier.
+import ast.*; import mir_ir.*; import mir_replay.*; import std/vec; import std/map
+
+_same(a,b Inst) bool: a.op==b.op && a.ty==b.ty && a.x==b.x && a.y==b.y
+
+// Hash collisions can cost a CSE opportunity. Only full equality permits reuse.
+_number(m *Mir,table *map.U64Map,ins Inst) uint uses alloc:
+ v=ins
+ if v.op==PARAM || effect(v.op): return m.add(v)
+ if binary(v.op):
+  if (v.op in BO_ADD,BO_MUL,BO_AND,BO_OR,BO_XOR,BO_EQ,BO_NE) && v.x>v.y:
+   t=v.x; v.x=v.y; v.y=t
+  x=m.code[v.x]; y=m.code[v.y]
+  if x.op==LIT && y.op==LIT:
+   if z=eval(v.op,x.x,y.x): v=Inst{op=LIT ty=v.ty x=z}
+  elif v.x==v.y && is_cmp(v.op): v=Inst{op=LIT ty=BIT x=((v.op in BO_EQ,BO_LE,BO_GE) as uint)}
+  elif v.x==v.y && (v.op in BO_OR,BO_AND): return v.x
+  elif v.x==v.y && (v.op in BO_SUB,BO_XOR): v=Inst{op=LIT ty=NUM}
+  elif y.op==LIT:
+   if y.x==0 && (v.op in BO_ADD,BO_SUB,BO_SHL,BO_SHR,BO_XOR,BO_OR): return v.x
+   if y.x==1 && (v.op in BO_MUL,BO_DIV): return v.x
+   if y.x==0 && (v.op in BO_MUL,BO_AND): return v.y
+  elif x.op==LIT:
+   if x.x==0 && (v.op in BO_ADD,BO_XOR,BO_OR): return v.y
+   if x.x==1 && v.op==BO_MUL: return v.y
+   if x.x==0 && (v.op in BO_MUL,BO_AND): return v.x
+ key=v.x*0x9e3779b97f4a7c15 ^ v.y*0xd6e8feb86659fd93 ^ ((v.op as uint)<<8) ^ (v.ty as uint)
+ if id=table.get(key):
+  if id>=m.blocks[m.blocks.len-1].first && _same(m.code[id],v): return id
+ id=m.add(v); table.set(key,id)
+ id
+
+_mark(work *Vec<uint>,live *Vec<bool>,id uint) uses alloc:
+ if !live[id] { live[id]=true; work.push(id) }
+
+// Inverse use lists for block parameters. A dead parameter cycle with
+// no observable use is removed even when it spans several back edges.
+_live(m const *Mir) Vec<bool> uses alloc:
+ live=vec.zeros<bool>(m.code.len)
+ use work=vec.new<uint>()
+ use head=vec.zeros<uint>(m.code.len)
+ use prev=vec.zeros<uint>(m.args.len)
+ for i..m.blocks[0].params: live[i]=true
+ for b in m.blocks:
+  t=b.term
+  if t.kind!=JUMP: _mark(&work,&live,t.value)
+  for arm..edges(t):
+   e=edge_at(t,arm); first=m.blocks[e.target].first
+   for i..e.count:
+    prev[e.first+i]=head[first+i]; head[first+i]=e.first+i+1
+ for i,v in m.code:
+  if effect(v.op) || (can_trap(v.op) && v.proof==CHECKED): _mark(&work,&live,i)
+ while id=work.pop():
+  v=m.code[id]
+  if v.op==PARAM:
+   p=head[id]
+   while p!=0 { _mark(&work,&live,m.args[p-1]); p=prev[p-1] }
+  else:
+   n=arity(v.op)
+   if n>0: _mark(&work,&live,v.x)
+   if n>1: _mark(&work,&live,v.y)
+ live
+
+_edge(src const *Mir,dst *Mir,e Edge,ids const []uint,live const []bool) Edge uses alloc:
+ base=src.blocks[e.target].first; first=dst.args.len
+ for i..e.count:
+  if live.len==0 || live[base+i]: dst.args.push(ids[src.args[e.first+i]])
+ Edge{target=e.target =first count=dst.args.len-first}
+
+_rewrite(src const *Mir,live const []bool) Mir uses alloc:
+ dst=Mir{result=src.result}
+ use ids=vec.zeros<uint>(src.code.len)
+ use table=map.u64_new_fast()
+ for b in src.blocks:
+  block=dst.start()
+  for id in b.first..b.end:
+   if live.len!=0 && !live[id]: continue
+   v=src.code[id]; n=arity(v.op); v.proof=CHECKED
+   if v.op==PARAM: v.x=0
+   if n>0: v.x=ids[v.x]
+   if n>1: v.y=ids[v.y]
+   ids[id]=if live.len==0: _number(&dst,&table,v) else: dst.add(v)
+  t=b.term
+  if t.kind!=JUMP: t.value=ids[t.value]
+  if t.kind!=RET: t.yes=_edge(src,&dst,t.yes,ids[..],live)
+  if t.kind==BRANCH: t.no=_edge(src,&dst,t.no,ids[..],live)
+  dst.blocks[block].term=t
+ dst
+
+struct Link: id, next uint
+
+// Propose identities on the first incoming edge. If another edge
+// disagrees, revoke the fact and all its uses, even through a loop.
+_lengths(m *Mir) uses alloc:
+ use seen=vec.zeros<bool>(m.blocks.len)
+ use dest=vec.zeros<uint>(m.code.len)
+ use head=vec.zeros<uint>(m.code.len)
+ use links=vec.new<Link>()
+ use work=vec.new<uint>()
+ for bi..m.blocks.len:
+  b=m.blocks[bi]
+  for arm..edges(b.term):
+   e=edge_at(b.term,arm); dst=m.blocks[e.target]
+   if !seen[e.target]:
+    seen[e.target]=true
+    for i..e.count: dest[m.args[e.first+i]]=dst.first+i+1
+    for i..e.count:
+     src=m.code[m.args[e.first+i]]
+     if !length(src): continue
+     x=dest[src.x]
+     if x>dst.first && x<=dst.first+dst.params:
+      m.code[dst.first+i].proof=LEN_OF; m.code[dst.first+i].x=x-1
+   for i..e.count:
+    id=dst.first+i; param=m.code[id]
+    if param.proof!=LEN_OF: continue
+    a=m.args[e.first+i]; src=m.code[a]
+    if !carries(m,e,dst,param,src): work.push(id)
+    elif src.op==PARAM:
+     links.push(Link{=id next=head[a]}); head[a]=links.len
+ while id=work.pop():
+  if m.code[id].proof!=LEN_OF: continue
+  m.code[id].proof=CHECKED; m.code[id].x=0
+  link=head[id]
+  while link!=0:
+   next=links[link-1]; work.push(next.id); link=next.next
+
+_prove(m *Mir) bool uses alloc:
+ use pred=vec.new<uint>()
+ if !incoming(m,&pred): return false
+ for i..m.code.len:
+  if m.code[i].op==LENGTH { _lengths(m); break }
+ use rs=vec.with_cap<Range>(m.code.len)
+ for i..m.blocks.len:
+  b=m.blocks[i]
+  for id in b.first..b.end:
+   v=m.code[id]
+   if can_trap(v.op) || (v.op in BO_ADD,BO_SUB,BO_MUL):
+    v.proof=RANGE
+    if !replay(m,b,pred[i],v,rs[..]):
+     v.proof=GUARD
+     if !replay(m,b,pred[i],v,rs[..]): v.proof=CHECKED
+    m.code[id].proof=v.proof
+   r=derive(v,rs[..]); rs.push(r)
+ true
+
+optimize(m const *Mir) ?Mir uses alloc:
+ input=verify(m) else return none
+ use empty=vec.new<bool>()
+ use folded=_rewrite(input.body,empty[..])
+ use needed=_live(&folded)
+ out=_rewrite(&folded,needed[..])
+ if !_prove(&out): return none
+ if checked=verify(&out): return out
+ none

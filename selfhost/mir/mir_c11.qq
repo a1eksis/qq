@@ -1,0 +1,67 @@
+/// Standalone consumer for the scalar pilot. Accept one checked source
+/// module and emit C only if every function and allocation can be verified.
+/// The production driver does not depend on this module.
+import ast; import mir_source
+import mir_ir.*; import mir_opt; import mir_alloc.*; import mir_locations
+import std/fs; import std/str; import std/io; import std/os
+
+_route(out *str.Buf,p const *Plan,r Route,e Edge) uses alloc:
+ for i in r.first..r.end:
+  mv=p.moves[i]
+  out.push(f"r[{mv.dst}]=r[{mv.src}];\n")
+ out.push(f"goto b{e.target};\n")
+
+_step(out *str.Buf,v Inst,s Step) bool uses alloc:
+ if s.save!=ABSENT: out.push(f"r[{s.save}]=r[{s.dst}];\n")
+ if v.op==LIT: out.push(f"r[{s.dst}]=UINT64_C({v.x});\n")
+ elif v.op==LENGTH: out.push(f"r[{s.dst}]=text[r[{s.x}]].len;\n")
+ elif v.op==INDEX:
+  if v.proof==CHECKED: out.push(f"if(r[{s.y}]>=text[r[{s.x}]].len)return {BOUNDS};\n")
+  out.push(f"r[{s.dst}]=text[r[{s.x}]].data[r[{s.y}]];\n")
+ elif binary(v.op):
+  if can_trap(v.op) && v.proof==CHECKED: out.push(f"if(!r[{s.y}])return {DIV_ZERO};\n")
+  ops=["==","!=","<","<=",">",">=","|","^","&","<<",">>","+","-","*","/","%"]
+  sym=ops[v.op-ast.BO_EQ]
+  mask=if v.op in ast.BO_SHL,ast.BO_SHR: "&63" else: ""
+  out.push(f"r[{s.dst}]=r[{s.x}]{sym}(r[{s.y}]{mask});\n")
+ else: return false
+ true
+
+_emit(out *str.Buf,m const *Mir,p const *Plan,fid uint) bool uses alloc:
+ if !mir_locations.valid(m,p): return false
+ out.push(f"int f{fid}(uint64_t *out,const uint64_t *a,const View *text,uint64_t count){{\n")
+ out.push(f"uint64_t r[{p.regs+p.slots+1}];\n")
+ for i..m.blocks[0].params:
+  ty=m.code[i].ty
+  if ty==BIT: out.push(f"if(a[{i}]>1)return {BAD};\n")
+  elif ty==TEXT: out.push(f"if(a[{i}]>=count)return {BAD};\n")
+  elif ty!=NUM: return false
+  out.push(f"r[{p.steps[i].dst}]=a[{i}];\n")
+ for bi,b in m.blocks:
+  if bi!=0: out.push(f"b{bi}:\n")
+  for id in b.first+b.params..b.end:
+   if !_step(out,m.code[id],p.steps[id]): return false
+  t=b.term; tail=p.tails[bi]
+  if t.kind==RET: out.push(f"*out=r[{tail.value}];return 0;\n")
+  elif t.kind==JUMP: _route(out,p,tail.yes,t.yes)
+  else:
+   out.push(f"if(r[{tail.value}]){{\n")
+   _route(out,p,tail.yes,t.yes)
+   out.push("}\n")
+   _route(out,p,tail.no,t.no)
+ out.push("}\n")
+ true
+
+main() int uses io alloc mem:
+ if os.argc()!=3: return 2
+ regs=str.parse_u64(os.argv(2)) !_: return 2
+ use src=fs.read_all(os.argv(1)) !_: return 2
+ functions=mir_source.parse(src.as_str()) else return 1
+ use out=str.buf_new()
+ out.push("#include <stdint.h>\ntypedef struct { const unsigned char *data; uint64_t len; } View;\n")
+ for fid..functions.len:
+  o=mir_opt.optimize(&functions[fid]) else return 1
+  p=allocate(&o,regs) else return 1
+  if !_emit(&out,&o,&p,fid): return 1
+ io.print(out.as_str())
+ 0

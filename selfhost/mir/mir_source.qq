@@ -1,0 +1,26 @@
+/// Use the production parser and type checker for a standalone scalar module.
+import ast; import lex; import tok; import prs; import chk; import tys
+import mir_ir.*; import mir_lower; import std/vec
+
+parse(src str) ?Vec<Mir> uses alloc mem io:
+ use ctx=ast.ctx_new()
+ ctx.files.push(ast.File{path="scalar.qq" =src})
+ tokens=vec.new<tok.Tok>()
+ use indents=vec.new<uint>()
+ lexer=lex.Lexer{ctx=&ctx file=0 out=&tokens indents=&indents}
+ lexer.scan()
+ _=prs.parse_module(&ctx,"scalar",0,tokens)
+ if ctx.errs!=0 || ctx.imports.len!=0: return none
+ _lower(chk.check(&ctx))
+
+_lower(sm tys.Sema) ?Vec<Mir> uses alloc:
+ // Semantic collection can omit templates and synthesize functions.
+ // The standalone ABI numbers only original declarations, in source order.
+ if sm.ctx.errs!=0 || sm.fns.len==0 || sm.fns.len!=sm.ctx.decls.len || sm.fns.len!=sm.ctx.fndecls.len: return none
+ functions=vec.with_cap<Mir>(sm.fns.len)
+ for fid..sm.fns.len:
+  d=sm.ctx.decls[fid]
+  if d.kind!=ast.DK_FN || d.a!=fid || sm.fns[fid].decl!=fid+1 || sm.fns[fid].is_mono: return none
+  m=mir_lower.lower(&sm,fid) else return none
+  functions.push(m)
+ functions

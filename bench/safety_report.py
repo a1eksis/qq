@@ -298,11 +298,16 @@ main() uses alloc:
                " value=v.get()\n g=v.lock()\n value+*g.as_mut()+*s.as_ref()\n")
     locks = {"sync.Mutex.lock", "sync.Mutex.unlock"}
     sites = {r["fn"] for r in d["reachable_trust_sites"]}
-    assert locks <= sites <= locks | {"par.LockGuard.close"}, sites
+    assert sites == locks | {"_core_unsafe.empty"}, sites
     # Writers wake existing waiters without allocating a condition variable.
     d = report("import std/par\nset(v *par.SharedLock<uint>) uses sync: v.set(7)\n")
     sites = {r["fn"] for r in d["reachable_trust_sites"]}
     assert sites == locks | {"sync.Cond.wake_all_if_live", "sync._aload"}, sites
+    d = report("import std/par\njoin(j *par.Future<uint>) uint uses sync alloc: j.join()\n"
+               "close(j *par.Future<uint>) uses sync alloc: j.close()\n")
+    sites = {r["fn"] for r in d["reachable_trust_sites"]}
+    assert d["root_unsafe_blocks"] == d["root_uses_mem"] == 0, d
+    assert sites == {"sync.Thread.join", "_core_unsafe.empty", "_core_unsafe.dispose"}, sites
     # Public Shared/OneShot callers keep `mem` private while initialized values use the live helper.
     d = report('import std/par\nmain() uses alloc sync panic:\n'
                ' s=par.shared(1); _=s.take_last()\n t=par.shared(2); t.close()\n'

@@ -1,6 +1,6 @@
 /// Structured & data-parallel concurrency (`Future`, `Scope`, `Locked`, `Shared`, `SharedLock`, `RwLock`, `OneShot`, `for_each`, `map`, `reduce`, `join`).
 
-import std/cell
+import std/_core_unsafe as raw; import std/cell
 import std/mem
 import std/sync
 import std/vec
@@ -41,18 +41,19 @@ go<A,R>(f fn(A) R,arg A) Future<R>!thread uses alloc sync:
  th=_start(&jb.slot) !thread { _discard(jb); fail thread }
  Future<R>{=th box=trust { jb as *byte } res_ptr=&jb.res}
 
+Future<R>._retire() uses alloc { raw.clear(&res_ptr); raw.dispose(&box) }
 /// Wait for the worker and take its result exactly once. A second join panics.
 Future<R>.join() R uses alloc sync:
  assert((box as uint)!=0); _=th.join()
  out=res_ptr.take_live()
- trust { free(box); box=0 as *byte; res_ptr=0 as *mem.Uninit<R> }
+ _retire()
  out
 
 /// Join the worker and drop any unclaimed result.
 Future<R>.close() uses alloc sync:
  _=th.join(); if (box as uint)==0: return
  if R.has_close: res_ptr.drop_live()
- trust { free(box); box=0 as *byte; res_ptr=0 as *mem.Uninit<R> }
+ _retire()
 
 /// Spawn a thread with a typed Send argument and no result. The handle joins on scope exit.
 go_void<A>(f fn(A),arg A) sync.Thread!thread uses alloc sync:
@@ -96,7 +97,7 @@ LockGuard<T>.get() T { assert((mu as uint)!=0); *ptr }
 /// Replace the protected value and drop the old value while the lock is held.
 LockGuard<T>.set(v T) { assert((mu as uint)!=0); _replace(ptr,v) }
 /// Release the lock and invalidate pointers borrowed through this guard.
-LockGuard<T>.close() uses sync: if (mu as uint)!=0 { mu.unlock(); trust { mu=0 as *sync.Mutex; ptr=0 as *T } }
+LockGuard<T>.close() uses sync: if (mu as uint)!=0 { mu.unlock(); raw.clear(&mu); raw.clear(&ptr) }
 
 /// Data-carrying mutex.
 struct Locked<T>: mu sync.Mutex, val T
@@ -132,7 +133,7 @@ Shared<T>.strong_count() uint uses sync: if (p as uint)==0: 0 else: p.rc.load()
 /// Release this handle and return the value if it was the last reference, else none.
 Shared<T>.take_last() ?T uses alloc sync:
  if (p as uint)==0: return none
- bp=p; trust { p=0 as *ArcBox<T> }
+ bp=p; raw.clear(&p)
  if bp.rc.sub(1)==1 { out=trust { v=(bp as *ArcBox<mem.Uninit<T>>).val.take_live(); free(bp); v }; return out }
  none
 /// Release this handle. The last handle drops the shared value.
@@ -182,7 +183,7 @@ SharedLock<T>.strong_count() uint uses sync: if (p as uint)==0: 0 else: p.rc.loa
 /// Release this handle and take the value if it was the last reference, else none.
 SharedLock<T>.take_last() ?T uses alloc sync:
  if (p as uint)==0: return none
- bp=p; trust { p=0 as *ArcLockBox<T> }
+ bp=p; raw.clear(&p)
  if bp.rc.sub(1)==1 { bp.cv.close(); bp.mu.close(); out=trust { v=(bp as *ArcLockBox<mem.Uninit<T>>).val.take_live(); free(bp); v }; return out }
  none
 /// Release this handle. The last handle frees the mutex and drops the value.

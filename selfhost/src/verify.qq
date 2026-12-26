@@ -196,7 +196,11 @@ pkg ver_rec(v *Ver, e *Env, kind uint, ln uint, st uint, det str, eid uint, g Sm
   if eff == ST_PROVED && v.elid[eid] == 0 { v.elid[eid] = 1; v.elid_trail.push(eid) }
   elif eff != ST_PROVED { if v.elid[eid] == 0: v.elid_trail.push(eid); v.elid[eid] = 2 }
  if !v.want_obs: return
- if !v.opts.counts_only: v.obs.push(Ob{=fn_name=v.fn_name line=ln kind status=eff detail=if eff == ST_DISPROVED: det else: ""})
+ if !v.opts.counts_only:
+  origin = if g.gl==GL_BOOL: g.e1 elif kind in OK_DIV,OK_MOD,OK_BOUNDS: eid else: NO
+  file = if origin<v.ctx.exprs.len && v.ctx.exprs[origin].line==ln: v.ctx.exprs[origin].file
+  elif v.fid<v.sm.fns.len: v.sm.fns[v.fid].file else: NO
+  v.obs.push(Ob{fn_name=v.fn_name file line=ln kind status=eff detail=if eff == ST_DISPROVED: det else: ""})
  if eff == ST_PROVED: v.proved++
  elif eff == ST_DISPROVED: v.disproved++
  elif eff == ST_UNKNOWN:
@@ -318,11 +322,11 @@ run_verify(sm *Sema, opts VerOpts, roots ?const *Vec<bool> = none) VerRes uses a
   cert_hash_ext(&h, ctx, ex)
   for j..ex.req_n:
    re = ctx.ids[ex.req_s + j]
-   v.obs.push(Ob{fn_name=ex.name line=ctx.exprs[re].line kind=OK_FFI status=ST_ASSUMED detail="extern req"})
+   v.obs.push(Ob{fn_name=ex.name file=ctx.exprs[re].file line=ctx.exprs[re].line kind=OK_FFI status=ST_ASSUMED detail="extern req"})
    v.assumed++
   for j..ex.ens_n:
    ee = ctx.ids[ex.ens_s + j]
-   v.obs.push(Ob{fn_name=ex.name line=ctx.exprs[ee].line kind=OK_FFI status=ST_ASSUMED detail="extern ens"})
+   v.obs.push(Ob{fn_name=ex.name file=ctx.exprs[ee].file line=ctx.exprs[ee].line kind=OK_FFI status=ST_ASSUMED detail="extern ens"})
    v.assumed++
  if !opts.counts_only:
   v.fn_names.reserve(sm.fns.len)
@@ -343,7 +347,7 @@ run_verify(sm *Sema, opts VerOpts, roots ?const *Vec<bool> = none) VerRes uses a
    smt_emit(ctx, sm, v.smt_q[i], &tpc, &tpn, &tpv)
  cert = cert_finish(&h, &v.obs, &ctx.sp)
  st = RepStats{=proved=v.proved disproved=v.disproved unknown=v.unknown assumed=v.assumed elidable=v.elidable cert brief=opts.brief json=opts.json}
- VerRes{proved=v.proved disproved=v.disproved unknown=v.unknown assumed=v.assumed root_unknown=v.root_unknown std_unknown=v.std_unknown dependency_unknown=v.dependency_unknown text=fmt_report(&v.obs, st, &ctx.sp)}
+ VerRes{proved=v.proved disproved=v.disproved unknown=v.unknown assumed=v.assumed root_unknown=v.root_unknown std_unknown=v.std_unknown dependency_unknown=v.dependency_unknown text=fmt_report(&v.obs, st, ctx)}
 
 /// Counts static bounds obligations proved/elidable vs retained across live functions.
 bounds_stats(ctx *Ctx, sm *Sema, fn_live *Vec<bool>, assume_req bool, roots ?const *Vec<uint> = none) (uint, uint) uses alloc:

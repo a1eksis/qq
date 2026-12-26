@@ -12,6 +12,43 @@ impl Walk<'_> {
         if matches!(self.c.types.get(self.c.ty_of(base)), Ty::Ptr { .. }) { self.cur.close_borrow |= m.2; }
     }
 
+    // A child cleanup may delegate through a pointer even when its summary
+    // has no resolved close. Keep the loan if it can reach another owner.
+    fn inline_storage(&self, ty: TyId, budget: &mut u8) -> bool {
+        if *budget == 0 || ty == self.c.types.error { return false; }
+        if !self.facts.escape(ty) { return true; }
+        *budget -= 1;
+        match *self.c.types.get(ty) {
+            Ty::Str | Ty::Bytes => true,
+            Ty::Ptr { inner, .. } => !self.facts.owns(inner) && self.inline_storage(inner, budget),
+            Ty::Struct(s) => {
+                if let Some((_, _, elem)) = self.c.vec_buf_elem(ty) {
+                    return self.inline_storage(elem, budget);
+                }
+                self.c.types.structs[s.0 as usize].fields.iter().all(|f| self.inline_storage(f.ty, budget))
+            }
+            _ => false,
+        }
+    }
+
+    // A structural drop takes the address of its storage. Only the child
+    // cleanup can close a borrowed owner through that field.
+    fn inline_drop(&self, call: ExprId, arg: ExprId) -> bool {
+        let c = self.c;
+        let Expr::AddrOf(field) = *c.program.arena.get_expr(arg).0 else { return false };
+        let Some(ExprRes::Builtin(Builtin::DropVal(Some(fid)))) = c.expr_res.get(&call) else { return false };
+        if c.drops.helpers.get(fid) != Some(&c.ty_of(field))
+            || self.sum.fns.get(fid.0 as usize).is_none_or(|s| s.close_borrow != 0) { return false; }
+        let Ty::Struct(s) = *c.types.get(c.ty_of(field)) else { return false };
+        let direct = match (c.program.arena.get_expr(field).0, c.expr_res.get(&field)) {
+            (Expr::Ident(_), Some(ExprRes::SelfField(..))) => true,
+            (Expr::Field { base, .. }, Some(ExprRes::FieldAccess(..))) => self.receiver_ident(*base),
+            _ => false,
+        };
+        direct && c.types.structs[s.0 as usize].fields.iter()
+            .all(|f| !self.facts.owns(f.ty) || self.inline_storage(f.ty, &mut 64))
+    }
+
     fn scalar_storage(&self, mut id: ExprId) -> bool {
         for _ in 0..16 {
             match self.c.program.arena.get_expr(id).0 {
@@ -175,7 +212,7 @@ impl Walk<'_> {
                 arg.filter(|a| self.direct_param(a.expr)).map_or(EMPTY, |_| argument)
             };
             if let Some(a) = arg {
-                self.close_borrow(argument, a.expr);
+                if argument.0 & 1 != 0 && !self.inline_drop(id, a.expr) { self.close_borrow(argument, a.expr); }
                 if matches!(c.program.arena.get_expr(a.expr).0, Expr::Field { .. }) {
                     self.close_path(a.expr, argument, EMPTY, 0, false);
                 }

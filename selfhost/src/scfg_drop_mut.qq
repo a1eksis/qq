@@ -88,9 +88,43 @@ pkg finish_close(w *SumWalk, f FnInfo) uses alloc mem:
  w.has_calls=true
  w.cur.close_borrow=if child<w.sum.fns.len && w.sum.fns[child].close_borrow!=0: 1 else: 0
 
-pkg close_borrow(w *SumWalk, m SumMask, id uint, nested uint=0):
+// Keep loans reachable through a child cleanup with an unresolved close.
+_inline_storage(sm *Sema, ty uint, budget *uint) bool:
+ if *budget==0 || ty==T_ERR || ty>=sm.tys.len: return false
+ if !is_view_ty(sm,ty): return true
+ *budget-=1
+ t=sm.tys[ty]
+ if t.kind in K_STR,K_BYTES: return true
+ if t.kind==K_PTR: return !is_owns_ty(sm,t.a) && _inline_storage(sm,t.a,budget)
+ if t.kind!=K_STRUCT: return false
+ elem=sm.vec_buf_elem(ty)
+ if elem!=NO: return _inline_storage(sm,elem,budget)
+ info=sm.structs[t.a]
+ for i..info.f_n:
+  if !_inline_storage(sm,sm.sfields[info.f_s+i].ty,budget): return false
+ true
+
+// A structural drop takes the address of its storage. Only the child
+// cleanup can close a borrowed owner through that field.
+_inline_drop(w *SumWalk, callee, field uint) bool:
+ sm=w.sm
+ if callee>=sm.einfo.len || field>=sm.einfo.len: return false
+ ei=sm.einfo[callee]
+ if ei.rk!=RK_BUILTIN || ei.r1!=BI_DROP_VAL || ei.r2>=w.sum.fns.len || w.sum.fns[ei.r2].close_borrow!=0: return false
+ ty=sm.einfo[field].ty
+ if ty>=sm.tys.len || sm.tys[ty].kind!=K_STRUCT || drop_plan.helper_ty(sm,ei.r2)!=ty: return false
+ f=sm.ctx.exprs[field]; rk=sm.einfo[field].rk
+ if !(f.kind==EK_IDENT && rk==RK_SELF_FIELD) && !(f.kind==EK_FIELD && rk==RK_FIELD && is_receiver_ident(w,f.a)): return false
+ info=sm.structs[sm.tys[ty].a]
+ for i..info.f_n:
+  child=sm.sfields[info.f_s+i].ty; budget=64
+  if is_owns_ty(sm,child) && !_inline_storage(sm,child,&budget): return false
+ true
+
+pkg close_borrow(w *SumWalk, m SumMask, id uint, nested uint=0, callee uint=NO):
  if (m.b & 1)==0 || id>=w.sm.ctx.exprs.len: return
  e=w.sm.ctx.exprs[id]
+ if e.kind==EK_ADDROF && callee!=NO && _inline_drop(w,callee,e.a): return
  base=if e.kind==EK_DEREF: e.a else: id
  if base>=w.sm.einfo.len: return
  ty=w.sm.einfo[base].ty

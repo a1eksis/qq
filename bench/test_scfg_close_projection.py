@@ -150,6 +150,20 @@ f() uint:
 """, ()
     close_field = pair.replace("f():", "Pair.close(): x.close()\nf():")
     yield "borrowed_owner", close_field.replace("(**q).x.close()", "p.close()"), (("E123", 14),)
+    # Dropping the inline record reaches a borrowed owner only through a child cleanup.
+    for name, close in (("storage", ""), ("direct", "p.close()"), ("defer", "defer p.close()"), ("callback", "cb(p)")):
+        method = "Loan.close(): " + close if close else ""
+        yield "inline_" + name, f"""struct Owner: n uint
+Owner.close(): n=0
+struct Loan: p *Owner, cb fn(*Owner)
+{method}
+struct State: loan Loan, own Owner
+struct Holder: value State
+Holder.close(): drop_val(&value)
+run(cb fn(*Owner)):
+ o=Owner{{1}}
+ h=Holder{{value=State{{loan=Loan{{p=&o =cb}} own=Owner{{2}}}}}}
+""", (("E123", 10),) if close else ()
     # A sibling field can still be read after the record's pointer loses its owner.
     record = """struct Owner: n uint
 Owner.close(): n=0

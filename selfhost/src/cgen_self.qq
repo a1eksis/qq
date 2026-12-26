@@ -1,0 +1,173 @@
+/// Infer C receiver qualifiers from the method bodies and their call dependencies.
+import ast.*; import tys.*
+
+// A zero state is rejected, one is eligible, and two records a forward dependency.
+struct _Use: caller, next uint
+
+struct _Scan:
+ sm *Sema
+ const_ok Vec<byte>
+ heads, pending Vec<uint>
+ uses_of Vec<_Use>
+ caller uint
+ tracking bool
+
+// A caller may keep its qualifier only while each receiver it passes on can keep its qualifier.
+_Scan.require_const(callee uint) bool uses alloc:
+ state = const_ok[callee]
+ if state == 0: return false
+ if !tracking:
+  if callee > caller && state == 1: const_ok[callee] = 2
+  return true
+ if callee == caller: return true
+ if heads.len == 0: heads.reset_zeros(const_ok.len)
+ prev = heads[callee]
+ if prev == 0 || uses_of[prev - 1].caller != caller:
+  uses_of.push(_Use{=caller next=prev})
+  heads[callee] = uses_of.len
+ true
+
+// Invalidate the callers already visited. Later callers see the new qualifier during their walk.
+_Scan.reject(first uint) uses alloc:
+ const_ok[first] = 0
+ if heads.len == 0: return
+ callee = first
+ while true:
+  edge = heads[callee]
+  while edge != 0:
+   use_ = uses_of[edge - 1]
+   if const_ok[use_.caller] != 0:
+    const_ok[use_.caller] = 0
+    if heads[use_.caller] != 0: pending.push(use_.caller)
+   edge = use_.next
+  if next = pending.pop(): callee = next
+  else: return
+
+_body(scan *_Scan, fi uint) bool uses alloc:
+ scan.caller = fi
+ f = scan.sm.fns[fi]
+ _es(scan, f.req_s, f.req_n) && _es(scan, f.ens_s, f.ens_n) && _blk(scan, f.body_s, f.body_n)
+
+pkg compute(sm *Sema, r *reach.Reach) Vec<byte> uses alloc:
+ scan = _Scan{=sm const_ok=vec.with_cap<byte>(sm.fns.len) heads=vec.new<uint>()
+  pending=vec.new<uint>() uses_of=vec.new<_Use>()}
+ for fi..sm.fns.len: scan.const_ok.push(if r.fn_live[fi] && sm.fns[fi].recv != NO: 1 else: 0)
+ for fi..sm.fns.len:
+  state = scan.const_ok[fi]
+  if state == 0 || _body(&scan, fi): continue
+  scan.const_ok[fi] = 0
+  // An earlier method used this qualifier before the body was checked.
+  if state == 2:
+   scan.tracking = true
+   break
+ // Build the reverse edges only after finding a caller that may need to change.
+ if scan.tracking:
+  for fi..sm.fns.len:
+   if scan.const_ok[fi] != 0 && !_body(&scan, fi): scan.reject(fi)
+ scan.const_ok.take()
+
+_self_root(sm *Sema, eid uint) bool:
+ if eid == NO: return false
+ ei = sm.einfo[eid]; ex = sm.ctx.exprs[eid]
+ if ei.rk in RK_SELF, RK_SELF_FIELD: return true
+ if ex.kind == EK_FIELD && ei.rk == RK_FIELD: return if ei.r3 == 0: _self_root(sm, ex.a) else: sm.einfo[ex.a].rk == RK_SELF
+ if ex.kind == EK_DEREF: return sm.einfo[ex.a].rk == RK_SELF
+ ex.kind == EK_INDEX && !ex.flag && sm.tys[sm.einfo[ex.a].ty].kind == K_ARRAY && _self_root(sm, ex.a)
+
+_ex(scan *_Scan, eid uint, allow_s bool) bool:
+ sm = scan.sm
+ if eid == NO: return true
+ ei = sm.einfo[eid]; ex = sm.ctx.exprs[eid]; k = ex.kind
+ if ei.rk == RK_SELF: return allow_s
+ if ei.rk == RK_CLOSURE:
+  for i..ei.r4:
+   if sm.caps[ei.r3 + i].is_self: return false
+  return true
+ if k in EK_UNARY, EK_CAST, EK_TRY: return _ex(scan, if k == EK_TRY: ex.a else: ex.b, false)
+ if k == EK_BINARY: return _ex(scan, ex.b, false) && _ex(scan, ex.c, false)
+ if k in EK_COALESCE, EK_INDEX: return _ex(scan, ex.a, false) && _ex(scan, ex.b, false)
+ if k == EK_SLICE: return !(_self_root(sm, ex.a) && sm.is_mut_slice(ei.ty)) && _ex(scan, ex.a, false) && _ex(scan, ex.b, false) && _ex(scan, ex.c, false)
+ if k in EK_CHAINED, EK_ARRAY: return _es(scan, ex.a, if k == EK_CHAINED: ex.d + 1 else: ex.b)
+ if k == EK_IN: return _ex(scan, ex.a, false) && _es(scan, ex.b, ex.c)
+ if k == EK_ADDROF: return !_self_root(sm, ex.a) && _ex(scan, ex.a, false)
+ if k in EK_DEREF, EK_FIELD: return !(k == EK_FIELD && ei.rk == RK_SLICE_PTR && ei.r1 != 0 && _self_root(sm, ex.a)) && _ex(scan, ex.a, true)
+ if k == EK_IF: return _if(scan, ex.a)
+ if k == EK_MATCH: return _match(scan, ex.a, ex.b, ex.c)
+ if k == EK_TRUST: return _blk(scan, ex.a, ex.b)
+ if k == EK_STRUCT { for i..ex.c { if !_ex(scan, sm.ctx.lfields[ex.b + i].val, false): return false }; return true }
+ if k == EK_CATCH:
+  if !_ex(scan, ex.a, false): return false
+  for i..ex.c:
+   ca = sm.ctx.carms[ex.b + i]
+   if !_blk(scan, ca.b_s, ca.b_n): return false
+  return true
+ if k == EK_FSTR:
+  for i..ex.c:
+   pe = sm.ctx.ids[ex.a + i]
+   if pe == NO: continue
+   fmt = sm.fns[sm.tids[ei.ord_s + i]]
+   if fmt.par_n > 0:
+    ty = sm.fparams[fmt.par_s].ty
+    if sm.is_ptr(ty) && !sm.is_const_ptr(ty) && _self_root(sm, pe): return false
+   if !_ex(scan, pe, false): return false
+  return true
+ if k == EK_CALL:
+  ci = sm.einfo[ex.a]
+  if ei.rk == RK_PUSH_FSTR:
+   b = sm.ctx.exprs[ex.a].a
+   return ci.r2 == 0 && !_self_root(sm, b) && _ex(scan, b, false) && _ex(scan, ei.r1, false)
+  if ci.rk == RK_METHOD:
+   if ci.r2 != 0 { if !scan.require_const(ci.r1): return false }
+   else:
+    b = sm.ctx.exprs[ex.a].a
+    if _self_root(sm, b):
+     if !sm.is_ptr(sm.einfo[b].ty) && ex.ival > 0: return false
+     if !scan.require_const(ci.r1): return false
+    if !_ex(scan, b, true): return false
+  elif ci.rk == RK_BUILTIN && ci.r1 == BI_DROP_VAL { if ex.ival > 0 && _self_root(sm, sm.ctx.cargs[ex.d].val): return false }
+  elif ci.rk == RK_IFACE_CALL { if !_ex(scan, sm.ctx.exprs[ex.a].a, false): return false }
+  elif !(ci.rk in RK_FN, RK_EXTERN, RK_BUILTIN, RK_ENUM_VAL) { if !_ex(scan, ex.a, false): return false }
+  for i..ex.ival { if !_ex(scan, sm.ctx.cargs[ex.d + i].val, false): return false }
+ true
+
+_es(scan *_Scan, s, n uint) bool:
+ ctx = scan.sm.ctx
+ for i..n: if !_ex(scan, ctx.ids[s + i], false): return false
+ true
+
+_blk(scan *_Scan, s, n uint) bool:
+ ctx = scan.sm.ctx
+ for i..n: if !_st(scan, ctx.ids[s + i]): return false
+ true
+
+_match(scan *_Scan, scrutinee, s, n uint) bool:
+ if !_ex(scan, scrutinee, true): return false
+ ctx = scan.sm.ctx
+ for i..n:
+  a = ctx.arms[s + i]
+  if !_blk(scan, a.b_s, a.b_n): return false
+ true
+_if(scan *_Scan, id uint) bool:
+ sm = scan.sm
+ d = sm.ctx.ifs[id]
+ if !_ex(scan, d.cond, false) || !_blk(scan, d.th_s, d.th_n) || !_blk(scan, d.eb_s, d.eb_n): return false
+ for i..d.el_n { el = sm.ctx.elifs[d.el_s + i]; if !_ex(scan, el.cond, false) || !_blk(scan, el.b_s, el.b_n): return false }
+ true
+
+_st(scan *_Scan, sid uint) bool:
+ sm = scan.sm
+ st = sm.ctx.stmts[sid]; si = sm.sinfo[sid]; k = st.kind
+ if k in SK_EXPR, SK_RETURN: return _ex(scan, st.a, false)
+ if k == SK_DECL: return _ex(scan, st.b, false)
+ if k == SK_UNPACK: return _ex(scan, st.c, false)
+ if k == SK_ASSIGN: return (si.is_new || (!_self_root(sm, st.a) && _ex(scan, st.a, false))) && _ex(scan, st.c, false)
+ if k in SK_INCDEC, SK_WITH, SK_USE: return !_self_root(sm, st.a) && _ex(scan, st.a, false)
+ if k == SK_GUARD: return _ex(scan, st.a, false) && (st.b != GK_RETURN || _ex(scan, st.c, false))
+ if k == SK_IF: return _if(scan, st.a)
+ if k == SK_WHILE: return _ex(scan, st.a, false) && _es(scan, st.e, st.f) && _blk(scan, st.b, st.c)
+ if k in SK_FOR_RANGE, SK_FOR_ITER:
+  if k == SK_FOR_RANGE && st.filter != NO && !_ex(scan, st.filter, false): return false
+  return _ex(scan, st.a, false) && _ex(scan, st.b, false) && _es(scan, st.e, st.f) && _blk(scan, st.c, st.d)
+ if k == SK_MATCH: return _match(scan, st.a, st.b, st.c)
+ if k in SK_DEFER, SK_TRUST: return _blk(scan, st.a, st.b)
+ true

@@ -344,42 +344,6 @@ emit_slice(g *CGen, eid uint, ex ast.Expr, ty uint) uses alloc mem:
  g.eb.len = mbp
  ew_tm(g, rtm)
 
-cs_blk(sm *Sema, cs *Vec<bool>, s, n uint) bool { for i..n { if !_cs_st(sm, cs, sm.ctx.ids[s + i]): return false }; true }
-cs_es(sm *Sema, cs *Vec<bool>, s, n uint) bool { for i..n { if !cs_ex(sm, cs, sm.ctx.ids[s + i], false): return false }; true }
-cs_match(sm *Sema, cs *Vec<bool>, sc, s, n uint) bool { if !cs_ex(sm, cs, sc, true): return false; for i..n { a = sm.ctx.arms[s + i]; if !cs_blk(sm, cs, a.b_s, a.b_n): return false }; true }
-cs_if(sm *Sema, cs *Vec<bool>, id uint) bool:
- d = sm.ctx.ifs[id]
- if !cs_ex(sm, cs, d.cond, false) || !cs_blk(sm, cs, d.th_s, d.th_n) || !cs_blk(sm, cs, d.eb_s, d.eb_n): return false
- for i..d.el_n { el = sm.ctx.elifs[d.el_s + i]; if !cs_ex(sm, cs, el.cond, false) || !cs_blk(sm, cs, el.b_s, el.b_n): return false }
- true
-
-_cs_st(sm *Sema, cs *Vec<bool>, sid uint) bool:
- st = sm.ctx.stmts[sid]; si = sm.sinfo[sid]; k = st.kind
- if k in SK_EXPR, SK_RETURN, SK_DECL, SK_UNPACK: return cs_ex(sm, cs, if k == SK_DECL: st.b elif k == SK_UNPACK: st.c else: st.a, false)
- if k == SK_ASSIGN: return (si.is_new || (!self_root(sm, st.a) && cs_ex(sm, cs, st.a, false))) && cs_ex(sm, cs, st.c, false)
- if k in SK_INCDEC, SK_WITH, SK_USE: return !self_root(sm, st.a) && cs_ex(sm, cs, st.a, false)
- if k == SK_GUARD: return cs_ex(sm, cs, st.a, false) && (st.b != GK_RETURN || cs_ex(sm, cs, st.c, false))
- if k == SK_IF: return cs_if(sm, cs, st.a)
- if k == SK_WHILE: return cs_ex(sm, cs, st.a, false) && cs_es(sm, cs, st.e, st.f) && cs_blk(sm, cs, st.b, st.c)
- if k in SK_FOR_RANGE, SK_FOR_ITER:
-  if k == SK_FOR_RANGE && st.filter != NO && !cs_ex(sm, cs, st.filter, false): return false
-  return cs_ex(sm, cs, st.a, false) && cs_ex(sm, cs, st.b, false) && cs_es(sm, cs, st.e, st.f) && cs_blk(sm, cs, st.c, st.d)
- if k == SK_MATCH: return cs_match(sm, cs, st.a, st.b, st.c)
- if k in SK_DEFER, SK_TRUST: return cs_blk(sm, cs, st.a, st.b)
- true
-
-compute_const_self(sm *Sema, r *reach.Reach) Vec<bool> uses alloc:
- cs = vec.with_cap<bool>(sm.fns.len)
- for fi..sm.fns.len: cs.push(r.fn_live[fi] && sm.fns[fi].recv != NO)
- chg = true
- while chg:
-  chg = false
-  for fi..sm.fns.len:
-   if !cs[fi]: continue
-   f = sm.fns[fi]
-   if !cs_es(sm, &cs, f.req_s, f.req_n) || !cs_es(sm, &cs, f.ens_s, f.ens_n) || !cs_blk(sm, &cs, f.body_s, f.body_n) { cs[fi] = false; chg = true }
- cs
-
 // Resolve SDK names once per file. User files keep their source path even in directories named std.
 pkg debug_paths(ctx *Ctx) Vec<str> uses alloc mem:
  paths = vec.with_cap<str>(ctx.files.len)

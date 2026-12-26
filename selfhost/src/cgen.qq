@@ -16,7 +16,9 @@ struct CGen:
  ctys, debug_paths Vec<str>
  callbacks Vec<uint>
  abi Vec<str>
- elid, const_self Vec<bool>; con verify_contract.ConElid
+ elid Vec<bool>
+ const_self Vec<byte>
+ con verify_contract.ConElid
  aoff, alen, clos_lids Vec<uint>
 
 is_elid(g *CGen, eid uint) bool: eid < g.elid.len && g.elid[eid]
@@ -121,10 +123,11 @@ pkg emit_with_abi(sm *Sema, abi Vec<str>, entry uint, release, is_test, unchecke
  use costs = if release && !debug && !trace: vec.filled<reach.InlineCost>(sm.fns.len, reach.InlineCost{}) else: vec.new<reach.InlineCost>()
  usage = reach.Usage{costs=costs[..] addressed=vec.zeros<bool>(sm.fns.len)}
  r = reach.compute(sm, entry, is_test, callbacks=if release && !trace: &callbacks else: none, usage=&usage)
+ const_self = cgen_self.compute(sm, &r)
  g = CGen{=sm =abi =usage out=str.buf_with_cap(cap) eb=str.buf_with_cap(65536) cur_fn=NO crc_operand=NO
   =release =unchecked =trace =debug need_capture=cgen_proc.has_capture_proc(sm, &r)
   clean=vec.new<Cleanup>() =ctys =callbacks elid=vec.new<bool>() con=verify_contract.con_elid_new()
-  const_self=cgen_rt.compute_const_self(sm, &r) aoff=vec.with_cap<uint>(32) alen=vec.with_cap<uint>(32) clos_lids=vec.new<uint>()}
+  =const_self aoff=vec.with_cap<uint>(32) alen=vec.with_cap<uint>(32) clos_lids=vec.new<uint>()}
  // Require the complete scalar fallback before enabling the hardware fold.
  if has(&g, BI_CRC32_U8) && has(&g, BI_CRC32_U32) && has(&g, BI_CRC32_U64):
   g.need_crc32_str = cgen_isa.has_crc32_str(sm, &r)
@@ -410,7 +413,7 @@ _emit_fn_sig(g *CGen, fid uint):
  f = g.sm.fns[fid]
  w(g, if g.usage.addressed[fid]: c_link.SINGLE_FN elif _inline_wrapper(g,f): "static inline " else: "static "); w_retty(g, f.fallible, f.ret); w(g, " qqf_"); wu(g, fid); wb(g, '(')
  any = false
- if f.recv != NO { rt_ = g.sm.recv_ty(f.recv); rts = cty(g, rt_); if fid < g.const_self.len && g.const_self[fid]: w(g, "const "); w(g, rts); w(g, " *qqv_self"); any = true }
+ if f.recv != NO { rt_ = g.sm.recv_ty(f.recv); rts = cty(g, rt_); if fid < g.const_self.len && g.const_self[fid] != 0: w(g, "const "); w(g, rts); w(g, " *qqv_self"); any = true }
  for i..f.par_n { if any: w(g, ", "); w(g, cty(g, g.sm.fparams[f.par_s + i].ty)); wb(g, ' '); w_lv(g, i); any = true }
  if !any: w(g, "void")
  wb(g, ')')
@@ -449,43 +452,3 @@ _emit_fn_defs(g *CGen, r *reach.Reach):
   if g.need_crc32_str && cgen_isa.is_std_bytes_crc32_str(g.sm, &g.sm.fns[i]): cgen_isa.emit_crc32_pclmul_guard(g)
   btop = g.out.len; g.clos_lids.len = 0
   cbody.emit_fn_body(g, i); cframe.splice(g, btop); w(g, "}\n")
-
-self_root(sm *Sema, eid uint) bool:
- if eid == NO: return false
- ei = sm.einfo[eid]; ex = sm.ctx.exprs[eid]
- if ei.rk in RK_SELF, RK_SELF_FIELD: return true
- if ex.kind == EK_FIELD && ei.rk == RK_FIELD: return if ei.r3 == 0: self_root(sm, ex.a) else: sm.einfo[ex.a].rk == RK_SELF
- if ex.kind == EK_DEREF: return sm.einfo[ex.a].rk == RK_SELF
- ex.kind == EK_INDEX && !ex.flag && sm.tys[sm.einfo[ex.a].ty].kind == K_ARRAY && self_root(sm, ex.a)
-
-cs_ex(sm *Sema, cs *Vec<bool>, eid uint, allow_s bool) bool:
- if eid == NO: return true
- ei = sm.einfo[eid]; ex = sm.ctx.exprs[eid]; k = ex.kind
- if ei.rk == RK_SELF: return allow_s
- if ei.rk == RK_CLOSURE { for i..ei.r4 { if sm.caps[ei.r3 + i].is_self: return false }; return true }
- if k in EK_UNARY, EK_CAST, EK_TRY: return cs_ex(sm, cs, if k == EK_TRY: ex.a else: ex.b, false)
- if k in EK_BINARY, EK_COALESCE, EK_INDEX: return cs_ex(sm, cs, if k == EK_BINARY: ex.b else: ex.a, false) && cs_ex(sm, cs, if k == EK_BINARY: ex.c else: ex.b, false)
- if k == EK_SLICE: return !(self_root(sm, ex.a) && sm.is_mut_slice(ei.ty)) && cs_ex(sm, cs, ex.a, false) && cs_ex(sm, cs, ex.b, false) && cs_ex(sm, cs, ex.c, false)
- if k in EK_CHAINED, EK_ARRAY: return cgen_rt.cs_es(sm, cs, ex.a, if k == EK_CHAINED: ex.d + 1 else: ex.b)
- if k == EK_IN: return cs_ex(sm, cs, ex.a, false) && cgen_rt.cs_es(sm, cs, ex.b, ex.c)
- if k == EK_ADDROF: return !self_root(sm, ex.a) && cs_ex(sm, cs, ex.a, false)
- if k in EK_DEREF, EK_FIELD: return !(k == EK_FIELD && ei.rk == RK_SLICE_PTR && ei.r1 != 0 && self_root(sm, ex.a)) && cs_ex(sm, cs, ex.a, true)
- if k == EK_IF: return cgen_rt.cs_if(sm, cs, ex.a)
- if k == EK_MATCH: return cgen_rt.cs_match(sm, cs, ex.a, ex.b, ex.c)
- if k == EK_TRUST: return cgen_rt.cs_blk(sm, cs, ex.a, ex.b)
- if k == EK_STRUCT { for i..ex.c { if !cs_ex(sm, cs, sm.ctx.lfields[ex.b + i].val, false): return false }; return true }
- if k == EK_CATCH { if !cs_ex(sm, cs, ex.a, false): return false; for i..ex.c { ca = sm.ctx.carms[ex.b + i]; if !cgen_rt.cs_blk(sm, cs, ca.b_s, ca.b_n): return false }; return true }
- if k == EK_FSTR:
-  for i..ex.c { pe = sm.ctx.ids[ex.a + i]; if pe == NO: continue; fn_ = sm.fns[sm.tids[ei.ord_s + i]]; if (fn_.par_n > 0 && sm.is_ptr(sm.fparams[fn_.par_s].ty) && !sm.is_const_ptr(sm.fparams[fn_.par_s].ty) && self_root(sm, pe)) || !cs_ex(sm, cs, pe, false): return false }
-  return true
- if k == EK_CALL:
-  ci = sm.einfo[ex.a]
-  if ei.rk == RK_PUSH_FSTR: return ci.r2 == 0 && !self_root(sm, sm.ctx.exprs[ex.a].a) && cs_ex(sm, cs, sm.ctx.exprs[ex.a].a, false) && cs_ex(sm, cs, ei.r1, false)
-  if ci.rk == RK_METHOD:
-   if ci.r2 != 0 { if !cs[ci.r1]: return false }
-   else { b = sm.ctx.exprs[ex.a].a; if (self_root(sm, b) && (!cs[ci.r1] || (!sm.is_ptr(sm.einfo[b].ty) && ex.ival > 0))) || !cs_ex(sm, cs, b, true): return false }
-  elif ci.rk == RK_BUILTIN && ci.r1 == BI_DROP_VAL { if ex.ival > 0 && self_root(sm, sm.ctx.cargs[ex.d].val): return false }
-  elif ci.rk == RK_IFACE_CALL { if !cs_ex(sm, cs, sm.ctx.exprs[ex.a].a, false): return false }
-  elif !(ci.rk in RK_FN, RK_EXTERN, RK_BUILTIN, RK_ENUM_VAL) { if !cs_ex(sm, cs, ex.a, false): return false }
-  for i..ex.ival { if !cs_ex(sm, cs, sm.ctx.cargs[ex.d + i].val, false): return false }
- true

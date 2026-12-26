@@ -1,0 +1,50 @@
+import ast; import chk; import lex; import prs; import reach
+
+const _SOURCE = r"struct Cell: value uint
+
+Cell.forward() uint: self.left() + self.right()
+Cell.top() uint: self.forward()
+Cell.left() uint:
+ if self.value == 0: return self.forward()
+ self.set_value()
+Cell.right() uint: self.set_value()
+Cell.set_value() uint:
+ self.value += 1
+ self.value
+
+Cell.read_cycle(n uint) uint:
+ if n == 0: return self.value
+ self.read_tail(n - 1)
+Cell.read_tail(n uint) uint: self.read_cycle(n)
+Cell.other(c *Cell) uint: c.set_value() + self.value
+
+main():
+ a = Cell{1}
+ b = Cell{2}
+ _ = a.top() + a.read_cycle(3) + a.other(&b)
+"
+
+test "receiver writes propagate without changing independent readers":
+ use ctx = ast.ctx_new()
+ ctx.files.push(ast.File{path="qualifiers.qq" src=_SOURCE})
+ tokens = lex.lex_vec(&ctx, 0, _SOURCE)
+ _ = prs.parse_module(&ctx, "app", 0, tokens)
+ use sm = chk.check(&ctx)
+ assert(ctx.errs == 0)
+ entry = ast.NO
+ for fi,f in sm.fns:
+  if f.name == "main": entry = fi
+ assert(entry != ast.NO)
+ use live = reach.compute(&sm, entry, false)
+ use flags = cgen_self.compute(&sm, &live)
+ reads = 0
+ writes = 0
+ for fi,f in sm.fns:
+  if !(live.fn_live[fi] && f.recv != ast.NO): continue
+  if f.name in "read_cycle", "read_tail", "other":
+   assert(flags[fi] != 0)
+   reads++
+  elif f.name in "forward", "top", "left", "right", "set_value":
+   assert(flags[fi] == 0)
+   writes++
+ assert(reads == 3 && writes == 5)

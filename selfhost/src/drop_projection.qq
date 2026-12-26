@@ -1,11 +1,6 @@
 /// Automatic cleanup after independent projections of temporary owners.
 import ast.*; import drop_live.*; import safety_state.*; import tys.*
 
-_plain(sm *Sema, ty uint) bool:
- if ty == NO: return false
- t = sm.unwrap_opts(ty)
- t == T_BOOL || sm.is_int(t) || sm.is_float(t)
-
 // A public standard builder returns its buffer by value, even across branches.
 _buf_result(sm *Sema, fid, ty uint, receiver uint=NO) bool:
  if ty == NO || sm.tys[ty].kind != K_STRUCT || sm.structs[sm.tys[ty].a].name != "Buf" || sm.vec_buf_elem(ty) != T_U8: return false
@@ -14,7 +9,7 @@ _buf_result(sm *Sema, fid, ty uint, receiver uint=NO) bool:
  start = f.par_s; n = f.par_n
  for i..n:
   p = sm.fparams[start+i].ty
-  if p != T_STR && !_plain(sm,p): return false
+  if p != T_STR && !drop_snapshot.independent_scalar(sm,p): return false
  true
 
 // A numeric handle can still own storage. Only accept a read-only formatter
@@ -59,7 +54,7 @@ _fresh_constructor(sc *SCtx, id uint, depth uint = 0) bool uses alloc mem:
  if ex.kind == EK_CALL:
   ci = sm.einfo[ex.a]; ty = sm.einfo[id].ty
   if ci.rk != RK_FN || sm.fns[ci.r1].recv != NO || !safety_field.simple_call(sm, id): return false
-  if _plain(sm,value) || owned.is_closure(sm,value): return true
+  if drop_snapshot.independent_scalar(sm,value) || drop_snapshot.copy_record(sc,id) || owned.is_closure(sm,value): return true
   if safety_field.scalar_storage(sm,ty) && (_buf_result(sm,ci.r1,ty) || safety_field.fresh_storage(sm,ci.r1,ty)): return true
   gv = safety_util.getter_result(sm,ci.r1)
   return gv != NO && (_returns_owner(sc,ci.r1,gv) || (sc.sum.is_owning_ty(sm,value) && _fresh_constructor(sc,gv,depth+1)))
@@ -68,7 +63,7 @@ _fresh_constructor(sc *SCtx, id uint, depth uint = 0) bool uses alloc mem:
  if ex.kind == EK_FSTR:
   for i..ex.c { if fstr.expr_may_exit(sm.ctx, sm.ctx.ids[ex.a + i]): return false }
   return true
- _plain(sm, value) && !fstr.expr_may_exit(sm.ctx, id)
+ (drop_snapshot.independent_scalar(sm,value) || drop_snapshot.copy_record(sc,id)) && !fstr.expr_may_exit(sm.ctx,id)
 
 // Only scalar field writes can intervene between construction and return.
 _local_constructor(sm *Sema, fid uint) uint:
@@ -84,7 +79,7 @@ _local_constructor(sm *Sema, fid uint) uint:
    if !reserve.scalar_leaf(sm,s.c): return NO
   elif s.kind!=SK_INCDEC: return NO
   place=ctx.exprs[s.a]
-  if place.kind!=EK_FIELD || !_plain(sm,sm.einfo[s.a].ty): return NO
+  if place.kind!=EK_FIELD || !drop_snapshot.independent_scalar(sm,sm.einfo[s.a].ty): return NO
   base=sm.einfo[place.a]
   if base.rk!=RK_LOCAL || base.r1!=sm.einfo[last.a].r1: return NO
  init
@@ -135,7 +130,7 @@ _fresh_match(sc *SCtx, s,n uint, storage, length bool) bool uses alloc mem:
 _fresh_std_owner(sm *Sema, fi uint) bool uses alloc:
  safety_flags.std_owned_transfer(sm,fi,false)
 // Check the payload of (value as ?T)? for freshness, keeping cleanup on the unwrap.
-_lifted_source(sm *Sema, base uint) uint:
+pkg lifted_source(sm *Sema, base uint) uint:
  value=sm.einfo[base].ty
  while true:
   id=_peel_src(sm,base); ex=sm.ctx.exprs[id]
@@ -173,8 +168,7 @@ pkg fresh_base(sc *SCtx, base uint, storage bool, length bool=false) bool uses a
   if v == NO && n > 2: v = _local_constructor(sm, fid)
   if v == NO && n == 2:
    first = sm.ctx.stmts[sm.ctx.ids[start]]; last = sm.ctx.stmts[sm.ctx.ids[start + 1]]
-   if first.kind == SK_GUARD && first.b == GK_FAIL && !fstr.expr_may_exit(sm.ctx, first.a):
-    if last.kind in SK_EXPR,SK_RETURN: v = last.a
+   if (last.kind in SK_EXPR,SK_RETURN) && drop_snapshot.failure_guard(sm,first): v=last.a
   return v!=NO && (_fresh_constructor(sc,v) || _returns_owner(sc,fid,v))
  false
 
@@ -388,8 +382,12 @@ plan_projection(sc *SCtx, id, base uint, dest byte) uint uses alloc mem io:
  index = sm.ctx.exprs[id].kind == EK_INDEX; ch = root != base
  if dest != DEST_PLACE && sc.dl.fid != NO && sc.sum.is_owning_expr(sm, root):
   storage = if index: safety_field.scalar_storage(sm, sm.einfo[base].ty) else: sm.vec_buf_elem(sm.einfo[root].ty) != NO
-  copy = if index: storage else: sm.einfo[id].rk == RK_FIELD && _plain(sm, sm.einfo[id].ty)
-  if copy && fresh_base(sc, if index: root else: _lifted_source(sm,root), storage) { note_temp(sc, root, sc.in_trust, false, index); return root }
+  record = !index && sm.einfo[id].rk==RK_FIELD && sm.einfo[id].r4!=drop_snapshot.FIELD_RECEIVER && drop_snapshot.copy_record(sc,id)
+  copy = if index: storage else: record || (sm.einfo[id].rk == RK_FIELD && drop_snapshot.independent_scalar(sm, sm.einfo[id].ty))
+  if copy && fresh_base(sc, if index: root else: lifted_source(sm,root), storage):
+   if record: sm.einfo[id].r4=drop_snapshot.FIELD_COPY
+   note_temp(sc, root, sc.in_trust, false, index)
+   return root
  wid = if ch && !index: root else: base
  if sc.warn_leaks && !sc.dl.pend_seen.has(wid): safety_view.warn_projection(sc, wid)
  NO
@@ -414,20 +412,22 @@ _stores_static(sc *SCtx, fid, id uint) bool:
 // record or array, retain the complete owner until dispatch finishes.
 plan_receiver(sc *SCtx, fid, recv, id uint) uint uses alloc mem:
  sm=sc.sm
- if sc.dl.fid==NO || !sc.sum.is_owning_expr(sm,recv): return NO
+ if sc.dl.fid==NO: return NO
+ base=drop_snapshot.receiver_root(sc,fid,recv)
+ if base==NO: return NO
  f=sm.fns[fid]
  if !fstr.independent_result(sm,f.ret,f.fallible): return NO
  if sc.sum.closes_slot(fid,0) || sc.sum.stores_to_global(fid,0) || !_stores_static(sc,fid,id): return NO
  if sm.ctx.exprs[recv].kind==EK_FSTR && sm.einfo[recv].r3!=0:
   if sm.einfo[recv].r3==1: sm.einfo[recv].r3=2
   return recv
- base=recv
  if owned.is_invoke(sm,fid):
   while sm.ctx.exprs[base].kind in EK_FIELD,EK_INDEX:
    base=sm.ctx.exprs[base].a
    if !sc.sum.is_owning_expr(sm,base): return NO
  storage=safety_field.scalar_storage(sm,sm.einfo[base].ty)
- if !computed_owner(sm,base) && !fresh_base(sc,_lifted_source(sm,base),storage): return NO
+ projected=base!=recv && !owned.is_invoke(sm,fid)
+ if (projected || !computed_owner(sm,base)) && !fresh_base(sc,lifted_source(sm,base),storage): return NO
  note_temp(sc,base,sc.in_trust,false)
  base
 
@@ -436,7 +436,7 @@ plan_arg_address(sc *SCtx, fid, pi, place uint) uses alloc mem:
  if sc.dl.fid==NO: return
  sm=sc.sm; base=place; k=sm.ctx.exprs[place].kind; ty=sm.einfo[place].ty
  if k==EK_FIELD:
-  if sm.einfo[place].rk!=RK_FIELD || !_plain(sm,ty): return
+  if sm.einfo[place].rk!=RK_FIELD || !drop_snapshot.independent_scalar(sm,ty): return
   base=sm.ctx.exprs[place].a
  elif !(k in EK_STRUCT,EK_CALL,EK_TRY,EK_FSTR) || ty==NO || sm.tys[ty].kind!=K_STRUCT: return
  if !sc.sum.is_owning_expr(sm,base) || !fresh_base(sc,base,safety_field.scalar_storage(sm,sm.einfo[base].ty)): return
@@ -446,7 +446,7 @@ plan_arg_address(sc *SCtx, fid, pi, place uint) uses alloc mem:
  if pt==NO || !sm.is_const_ptr(pt): return
  for i..f.par_n:
   ot = sm.fparams[f.par_s+i].ty
-  if i!=pi && !_plain(sm,ot) && !(ot!=NO && sm.is_const_ptr(ot)): return
+  if i!=pi && !drop_snapshot.independent_scalar(sm,ot) && !(ot!=NO && sm.is_const_ptr(ot)): return
  if !sc.sum.closes_slot(fid,pi+1) && !fstr.may_keep_view(sc,fid,pi+1): note_temp(sc,base,sc.in_trust,false)
 
 // A view may borrow a temporary until its synchronous call or byte comparison finishes.

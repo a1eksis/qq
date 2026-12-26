@@ -1,0 +1,40 @@
+/// Select independent copies and borrowed receivers of temporary records.
+import ast.*; import tys.*
+
+// A guard or a plain if that can only fail leaves one successful constructor.
+pkg failure_guard(sm *Sema, first Stmt) bool:
+ if first.kind==SK_GUARD: return first.b==GK_FAIL && !fstr.expr_may_exit(sm.ctx,first.a)
+ if first.kind!=SK_IF: return false
+ d=sm.ctx.ifs[first.a]
+ if d.has_bind || d.el_n!=0 || d.eb_n!=0 || d.th_n!=1: return false
+ sm.ctx.stmts[sm.ctx.ids[d.th_s]].kind==SK_FAIL && !fstr.expr_may_exit(sm.ctx,d.cond)
+
+// RK_FIELD keeps the consumer in r4. A method borrows its receiver.
+pkg const FIELD_COPY=1
+pkg const FIELD_RECEIVER=2
+
+pkg independent_scalar(sm *Sema, ty uint) bool:
+ if ty == NO: return false
+ t = sm.unwrap_opts(ty)
+ t == T_BOOL || sm.is_int(t) || sm.is_float(t)
+
+// A numeric record may itself own a handle. Only copy independent values.
+pkg copy_record(sc *safety_state.SCtx, id uint) bool:
+ sm=sc.sm
+ ty=sm.einfo[id].ty
+ if ty==NO: return false
+ safety_field.flat_fields(sm,sm.unwrap_opts(ty),false,false)!=none && !sc.sum.is_move_ty(sm,ty) && !sc.sum.is_owning_ty(sm,ty)
+
+// A method borrows the field. Its owner stays live until dispatch completes.
+pkg receiver_root(sc *safety_state.SCtx, fid, recv uint) uint uses alloc mem:
+ sm=sc.sm
+ if sc.sum.is_owning_expr(sm,recv): return recv
+ while sm.ctx.exprs[recv].kind==EK_CAST:
+  inner=sm.ctx.exprs[recv].b
+  if sm.einfo[recv].ty!=sm.einfo[inner].ty: return NO
+  recv=inner
+ if sm.einfo[recv].rk!=RK_FIELD || !copy_record(sc,recv): return NO
+ root=view_coerce.field_root(sm,recv)
+ if !sc.sum.is_owning_expr(sm,root): return NO
+ sm.einfo[recv].r4=FIELD_RECEIVER
+ if sc.sum.mut_self[fid]==0: root else: NO

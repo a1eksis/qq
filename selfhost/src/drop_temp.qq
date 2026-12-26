@@ -109,11 +109,9 @@ wasm_push_pending(g *wasm_gen.WGen, eid, dst, act uint) uses alloc mem:
  wasm_enc.lget(&g.b, vl); g.wcur--
 
 // The base was built directly in owner, with no pin or second aggregate copy.
-// Optional fields need a copy before close can overwrite the tag or payload.
-is_plain_scalar(sm *tys.Sema, ty uint) bool:
- if ty == ast.NO: return false
- t = sm.unwrap_opts(ty)
- t == tys.T_BOOL || sm.is_int(t) || sm.is_float(t)
+// Copy optional and record fields before close can overwrite their storage.
+finishes_field(sm *tys.Sema, id, ty uint) bool:
+ drop_snapshot.independent_scalar(sm,ty) || (sm.einfo[id].rk==tys.RK_FIELD && sm.einfo[id].r4==drop_snapshot.FIELD_COPY)
 
 field_pending(sm *tys.Sema, base uint) (uint, uint, uint):
  cur = base; off = 0
@@ -126,29 +124,33 @@ field_pending(sm *tys.Sema, base uint) (uint, uint, uint):
   cur = ex.a
  (ast.NO, ast.NO, 0)
 
-field_needs_copy(sm *tys.Sema, ty, base uint) bool { if !sm.is_opt(ty): return false; _, cf, _ = field_pending(sm, base); cf != ast.NO }
+field_needs_copy(sm *tys.Sema, id, ty, base uint) bool:
+ if !sm.is_opt(ty) && sm.einfo[id].r4!=drop_snapshot.FIELD_COPY: return false
+ _, cf, _ = field_pending(sm, base)
+ cf != ast.NO
+
 _field_offset(sm *tys.Sema, ei tys.ExprInfo) uint: sm.sfields[sm.structs[ei.r1].f_s + ei.r2].off
 
 a64_field(g *a64_gen.AGen, owner uint, ei tys.ExprInfo, cf, dst uint, extra uint = 0) uses alloc mem:
- src = owner + extra + _field_offset(g.sm, ei); opt = g.sm.is_opt(ei.ty)
- saved = if !opt: a64_gen.alloc_tmp(g, 8) elif dst != 0: dst else: a64_gen.alloc_tmp_ty(g, ei.ty)
- if opt: a64_opt4.emit_copy_fp_fp(g, saved, src, g.sm.ty_size(ei.ty))
+ src = owner + extra + _field_offset(g.sm, ei); aggregate = !a64_gen.is_scalar(g.sm, ei.ty)
+ saved = if !aggregate: a64_gen.alloc_tmp(g, 8) elif dst != 0: dst else: a64_gen.alloc_tmp_ty(g, ei.ty)
+ if aggregate: a64_opt4.emit_copy_fp_fp(g, saved, src, g.sm.ty_size(ei.ty))
  else { a64_gen.ld_fp_scalar(g, 0, src, ei.ty); a64_gen.st64_fp(g, 0, saved) }
  a64_gen.fp_addr(g, 0, owner)
  ci = g.a.reserve(); g.a.add_fix(a64_asm.FX_FN, ci, cf, 0, false)
- if opt: a64_gen.fp_addr(g, 0, saved) else: a64_gen.ld64_fp(g, 0, saved)
+ if aggregate: a64_gen.fp_addr(g, 0, saved) else: a64_gen.ld64_fp(g, 0, saved)
 
 x64_field(g *x64_gen.XGen, owner uint, ei tys.ExprInfo, cf, dst uint, extra uint = 0) uses alloc mem:
- src = owner - extra - _field_offset(g.sm, ei); opt = g.sm.is_opt(ei.ty)
- saved = if !opt: x64_gen.alloc_tmp(g, 8, 8) elif dst != 0: dst else: x64_gen.alloc_tmp_ty(g, ei.ty)
- if opt: x64_gen.emit_copy_fp(g, saved, src, g.sm.ty_size(ei.ty))
+ src = owner - extra - _field_offset(g.sm, ei); aggregate = !x64_gen.is_scalar(g.sm, ei.ty)
+ saved = if !aggregate: x64_gen.alloc_tmp(g, 8, 8) elif dst != 0: dst else: x64_gen.alloc_tmp_ty(g, ei.ty)
+ if aggregate: x64_gen.emit_copy_fp(g, saved, src, g.sm.ty_size(ei.ty))
  else { x64_gen.ld_fp_scalar(g, x64_asm.RAX, src, ei.ty); x64_gen.st64_fp(g, x64_asm.RAX, saved) }
  x64_call.call_close_slot(g, owner, cf, false)
- if opt: x64_gen.fp_addr(g, x64_asm.RAX, saved) else: x64_gen.ld64_fp(g, x64_asm.RAX, saved)
+ if aggregate: x64_gen.fp_addr(g, x64_asm.RAX, saved) else: x64_gen.ld64_fp(g, x64_asm.RAX, saved)
 
 wasm_field(g *wasm_gen.WGen, owner uint, ei tys.ExprInfo, cf, dst uint, extra uint = 0) uses alloc mem:
  off = extra + _field_offset(g.sm, ei)
- if g.sm.is_opt(ei.ty):
+ if !wasm_gen.is_scalar(g.sm, ei.ty):
   wasm_enc.op(&g.b, wasm_enc.DROP)
   saved = if dst != ast.NO: dst else: wasm_gen.alloc_tmp_ty(g, ei.ty)
   wasm_gen.emit_copy_fp(g, saved, owner + off, g.sm.ty_size(ei.ty)); wasm_gen.fp_addr(g, saved)

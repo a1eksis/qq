@@ -80,7 +80,8 @@ impl Lowerer<'_> {
                     if c.types.is_slice_like(c.types.unwrap_opts(c.ty_of(*lhs)))
                         || c.is_str_buf_ty(c.ty_of(*lhs)) || c.is_str_buf_ty(c.ty_of(*rhs)) => self.run_cleanups_from(base, true),
                 Expr::InList { val, .. } if c.is_byte_cmp_ty(c.ty_of(*val)) => self.run_cleanups_from(base, true),
-                Expr::Field { .. } if matches!(c.types.get(c.types.unwrap_opts(ty)), Ty::Bool | Ty::Int { .. } | Ty::Float { .. }) => val = self.finish_projection(base, val, ty, true),
+                Expr::Field { .. } if matches!(c.types.get(c.types.unwrap_opts(ty)), Ty::Bool | Ty::Int { .. } | Ty::Float { .. })
+                    || c.drops.implicit.copied_field(id) => val = self.finish_projection(base, val, ty, true),
                 Expr::Index { .. } | Expr::Deref(_) => val = self.finish_projection(base, val, ty, false),
                 Expr::StructLit { .. } | Expr::ArrayLit(_) => self.cleanups.truncate(base),
                 _ => {}

@@ -55,10 +55,14 @@ impl Owner {
 #[derive(Clone, Copy)]
 pub(crate) enum Temp { Pending, ArgGuard, Deref, Discard }
 
+#[derive(Clone, Copy)]
+pub(crate) enum FieldUse { Copy, Receiver }
+
 #[derive(Default)]
 pub(crate) struct Plans {
     pub owners: Vec<Owner>,
     pub temps: FxMap<ExprId, (FnId, Temp)>,
+    pub field_uses: FxMap<ExprId, FieldUse>,
     pub frame_slots: FxMap<FnId, Vec<TyId>>,
     pub by_site: FxMap<Binding, usize>,
     pub arm_moves: FxMap<Arm, usize>,
@@ -90,6 +94,8 @@ pub(super) struct Locals {
 }
 
 impl Plans {
+    pub fn copied_field(&self, id: ExprId) -> bool { matches!(self.field_uses.get(&id), Some(FieldUse::Copy)) }
+
     pub(super) fn ret_local(&self, sc: &SCtx, name: &str, id: ExprId, aggregate: ExprId, out: &mut Vec<VarId>) {
         let Some(v) = sc.lookup(name) else { return };
         // A moved owner can only be closed on another path. An earlier operand

@@ -6,6 +6,25 @@ impl Checker<'_> {
         ty != NO_TY && matches!(self.types.get(self.types.unwrap_opts(ty)), Ty::Bool | Ty::Int { .. } | Ty::Float { .. })
     }
 
+    // A numeric record may itself own a handle. Only copy independent values.
+    pub(super) fn copy_record(&self, sum: &SafetySummaries, id: ExprId) -> bool {
+        let ty = self.expr_ty[id.0 as usize];
+        ty != NO_TY && self.flat_fields(self.types.unwrap_opts(ty), false, false).is_some()
+            && !sum.is_move_ty(&self.types, ty) && !sum.is_owning_ty(&self.types, ty)
+    }
+
+    // An identity cast does not detach a method receiver from its owner.
+    pub(super) fn receiver_root(&mut self, arena: &Arena, sum: &SafetySummaries, func: FnId, mut recv: ExprId) -> Option<ExprId> {
+        if sum.is_owning_expr(&self.types, &self.expr_ty, recv) { return Some(recv); }
+        while let Expr::Cast { inner, .. } = *arena.get_expr(recv).0
+            && self.expr_ty[recv.0 as usize] == self.expr_ty[inner.0 as usize] { recv = inner; }
+        if !matches!(self.expr_res.get(&recv), Some(ExprRes::FieldAccess(..))) || !self.copy_record(sum, recv) { return None; }
+        let root = self.field_root(arena, recv);
+        if !sum.is_owning_expr(&self.types, &self.expr_ty, root) { return None; }
+        self.drops.implicit.field_uses.insert(recv, super::implicit::FieldUse::Receiver);
+        (!sum.mutates_receiver(func)).then_some(root)
+    }
+
     // A public standard builder returns its buffer by value, even across branches.
     fn buf_result(&self, fid: FnId, sid: StructId, receiver: Option<StructId>) -> bool {
         let f = &self.fns[fid.0 as usize];
@@ -53,7 +72,7 @@ impl Checker<'_> {
             Expr::StructLit { fields, .. } => fields.iter().all(|f| self.fresh_constructor(arena, f.value, sum, depth + 1)),
             Expr::Call { .. } => self.free_call(id).is_some_and(|f| {
                 (value != NO_TY && self.is_owned_closure(value))
-                    || Self::simple_call(arena, id) && (self.independent_scalar(value)
+                    || Self::simple_call(arena, id) && (self.independent_scalar(value) || self.copy_record(sum, id)
                         || self.scalar_storage(id) && self.fresh_storage(arena, f)
                         || self.getter_result(arena, f).is_some_and(|v| self.returns_owner(arena, f, v, sum)
                             || (sum.is_owning_ty(&self.types, value) && self.fresh_constructor(arena, v, sum, depth + 1))))
@@ -61,7 +80,7 @@ impl Checker<'_> {
             Expr::None => true,
             Expr::Str(_) => self.expr_ty[id.0 as usize] == self.types.str_,
             Expr::FStr(parts) => !parts.iter().any(|p| matches!(p, FPart::Expr(e, _) if super::fstr::may_exit(arena, *e))),
-            _ => self.independent_scalar(value) && !super::fstr::may_exit(arena, id),
+            _ => (self.independent_scalar(value) || self.copy_record(sum, id)) && !super::fstr::may_exit(arena, id),
         }
     }
 
@@ -262,7 +281,13 @@ impl Checker<'_> {
         if storage && self.fresh_storage(arena, f) { return true; }
         let result = self.getter_result(arena, f).or_else(|| self.local_constructor(arena, f)).or_else(|| {
             let [guard, tail] = self.fn_bodies[f.0 as usize].4.as_slice() else { return None };
-            let Stmt::Guard { cond, action: GuardAction::Fail(_) } = *arena.get_stmt(*guard).0 else { return None };
+            let cond = match arena.get_stmt(*guard).0 {
+                Stmt::Guard { cond, action: GuardAction::Fail(_) } => *cond,
+                Stmt::If { cond_bind: None, cond, then_body, elifs, else_body }
+                    if elifs.is_empty() && else_body.is_empty() && then_body.len() == 1
+                        && matches!(arena.get_stmt(then_body[0]).0, Stmt::Fail(_)) => *cond,
+                _ => return None,
+            };
             let (Stmt::Expr(v) | Stmt::Return(Some(v))) = *arena.get_stmt(*tail).0 else { return None };
             (!super::fstr::may_exit(arena, cond)).then_some(v)
         });

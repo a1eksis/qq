@@ -220,21 +220,22 @@ impl Checker<'_> {
     // Return the live owner. Projected callbacks borrow their entire temporary
     // record or array until dispatch, including returns from later arguments.
     pub(super) fn plan_receiver(&mut self, arena: &Arena, sc: &SCtx, sum: &SafetySummaries, func: FnId, recv: ExprId, call: ExprId) -> Option<ExprId> {
-        if sc.auto.caller.is_none() || !sum.is_owning_expr(&self.types, &self.expr_ty, recv) { return None; }
+        sc.auto.caller?;
+        let mut owner = self.receiver_root(arena, sum, func, recv)?;
         let f = &self.fns[func.0 as usize];
         if !self.independent_result(f) || sum.closes_slot(func, 0) || sum.stores_to_global(func, 0)
             || !self.receiver_stores_static(arena, sum, func, call) {
             return None;
         }
-        let mut owner = recv;
         if self.is_owned_invoke(func) {
             while let Expr::Field { base, .. } | Expr::Index { base, .. } = *arena.get_expr(owner).0 {
                 if !sum.is_owning_expr(&self.types, &self.expr_ty, base) { return None; }
                 owner = base;
             }
         }
-        if !self.computed_owner(arena, owner)
-            && !self.fresh_base(arena, owner, self.scalar_storage(owner), sum) { return None; }
+        let projected = owner != recv && !self.is_owned_invoke(func);
+        if (projected || !self.computed_owner(arena, owner))
+            && !self.fresh_base(arena, self.lifted_source(arena, owner), self.scalar_storage(owner), sum) { return None; }
         if let Some(ExprRes::FStr { mode, .. }) = self.expr_res.get_mut(&recv) {
             if *mode == FStrMode::ArgGuard { *mode = FStrMode::ViewHeap; return Some(owner); }
             if *mode != FStrMode::Owned { return Some(owner); }
@@ -465,14 +466,23 @@ impl Checker<'_> {
             return None;
         }
         let index = matches!(arena.get_expr(read).0, Expr::Index { .. });
-        let independent = if index { self.scalar_storage(base) } else {
-            self.independent_scalar(self.expr_ty[read.0 as usize]) && matches!(self.expr_res.get(&read), Some(ExprRes::FieldAccess(..)))
-        };
-        let storage = if index { self.scalar_storage(base) } else { let rt = self.expr_ty[root.0 as usize]; rt != NO_TY && self.vec_buf_elem(rt).is_some() };
-        if dest != Dest::Place && sc.auto.caller.is_some() && sum.is_owning_expr(&self.types, &self.expr_ty, root)
-            && independent && self.fresh_base(arena, if index { root } else { self.lifted_source(arena, root) }, storage, sum) {
-            self.drop_temp(arena, sc, root, sc.in_trust, Temp::Pending);
-            return Some(root);
+        if dest != Dest::Place && sc.auto.caller.is_some() && sum.is_owning_expr(&self.types, &self.expr_ty, root) {
+            let storage = if index {
+                self.scalar_storage(base)
+            } else {
+                let rt = self.expr_ty[root.0 as usize];
+                rt != NO_TY && self.vec_buf_elem(rt).is_some()
+            };
+            let ty = self.expr_ty[read.0 as usize];
+            let field = !index && matches!(self.expr_res.get(&read), Some(ExprRes::FieldAccess(..)));
+            let record = field && self.copy_record(sum, read)
+                && !matches!(self.drops.implicit.field_uses.get(&read), Some(super::implicit::FieldUse::Receiver));
+            let independent = if index { storage } else { field && (record || self.independent_scalar(ty)) };
+            if independent && self.fresh_base(arena, if index { root } else { self.lifted_source(arena, root) }, storage, sum) {
+                if record { self.drops.implicit.field_uses.insert(read, super::implicit::FieldUse::Copy); }
+                self.drop_temp(arena, sc, root, sc.in_trust, Temp::Pending);
+                return Some(root);
+            }
         }
         let warn_id = if chained && !index { root } else { base };
         if self.warn_leaks && !self.drops.implicit.temps.contains_key(&warn_id) { self.warn_projection(arena, sc, sum, warn_id); }

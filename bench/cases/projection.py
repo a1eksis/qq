@@ -762,6 +762,21 @@ f() *uint uses alloc sync:
  use l=par.locked<uint>(1)
  use g=l.lock()
  *(&g.as_mut())""", "err:E122"),
+    Case("projection_temp_record_copy", "temporal", "run", "pass", """mut closed=0
+struct Id: value uint
+struct Owner: tag byte, id Id
+Owner.close() uses state:
+ id.value=99
+ closed++
+make(n uint) Owner: Owner{1,Id{n}}
+Id.read() uint uses state: value+100*closed
+take(x Id,count uint) uint: x.value+10*count
+main() uses state:
+ x=make(41).id
+ assert(x.value==41 && closed==1)
+ assert(take(make(42).id,closed)==62 && closed==2)
+ assert(make(43).id.read()==243 && closed==3)
+""", profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True),
     Case("projection_temp_pointer_field_read", "temporal", "run", "pass", """mut closed=0
 struct Box: x uint
 struct Guard: item Box

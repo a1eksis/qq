@@ -29,14 +29,18 @@ def check_frame(driver, src, slots):
 
 
 def check(compiler, tmp, src, c, count, functions, name, arch, limit, slots, entry, flags, runner):
-    driver, asm, exe = (tmp / (name + suffix) for suffix in ("-driver", ".s", "-test"))
+    driver, asm, exe, oracle = (tmp / (name + suffix)
+                                for suffix in ("-driver", ".s", "-test", "-oracle.o"))
     run(compiler, "build", "--release", "--verify-output", "-t", "x86_64-linux",
         "-o", driver, f"selfhost/mir/mir_{name}.qq")
     check_frame(driver, tmp / "pressure.qq", slots)
     if run(driver, src, limit + 1, status=2):
         raise ValueError("invalid register file emitted output")
+    c_flags = link_flags = ()
     if entry:
-        flags = (*flags, f"--target={arch}-linux-gnu", "-ffreestanding", "-nostdlib", "-static", "-fuse-ld=lld")
+        flags = (*flags, f"--target={arch}-linux-gnu", "-static")
+        c_flags = ("-ffreestanding",)
+        link_flags = ("-nostdlib", "-fuse-ld=lld")
         entry = f".text\n.globl _start\n_start:\n{entry}\n"
     for regs in range(limit + 1):
         code = run(driver, src, regs)
@@ -44,7 +48,9 @@ def check(compiler, tmp, src, c, count, functions, name, arch, limit, slots, ent
             raise ValueError(f"{arch} incomplete module")
         if runner is not None:
             asm.write_text(entry + code)
-            run("clang", "-O2", "-std=c11", *flags, c, asm, "-o", exe)
+            if regs == 0:
+                run("clang", "-O2", "-std=c11", *flags, *c_flags, "-c", c, "-o", oracle)
+            run("clang", *flags, *link_flags, oracle, asm, "-o", exe)
             run(*runner, exe)
     if runner is not None:
         print(f"{arch} passed {count * (limit + 1)} comparisons at 0 through {limit} registers")

@@ -29,6 +29,7 @@ _decl(ctx const *Ctx,root,mi uint,nm str,pk uint) ?Location:
   if pk==imports.PK_CALLABLE&&!(d.kind in DK_FN,DK_EXTERN): continue
   if pk==imports.PK_VALUE&&!(d.kind in DK_FN,DK_EXTERN,DK_CONST,DK_GLOBAL): continue
   if pk==imports.PK_CONST && d.kind!=DK_CONST: continue
+  if pk==imports.PK_ERRALIAS && d.kind!=DK_ERRALIAS: continue
   if (pk in imports.PK_TYPE,imports.PK_GTYPE) && !(d.kind in DK_STRUCT,DK_ENUM,DK_IFACE): continue
   if found!=NO: return none
   found=m.decl_s+i
@@ -151,14 +152,6 @@ Search.record(ctx const *Ctx,fi uint,name str,loc Location) uses alloc mem:
  if state==2 {conflict=true;return}
  if state==0: positions.push(pos)
  if state!=1: seen.set(pos,1)
-
-member(ctx const *Ctx,loc Location) bool uses mem:
- token=ctx.files[loc.file].src[loc.start..].ptr
- for f in ctx.fields: if f.name.ptr==token: return true
- for v in ctx.variants: if v.name.ptr==token: return true
- for im in ctx.imethods: if im.name.ptr==token: return true
- for f in ctx.fndecls: if f.name.ptr==token&&f.recv.len>0: return true
- false
 
 _generic_at(ctx const *Ctx,fi,off uint) bool:
  m=ctx.mods[fi]
@@ -407,6 +400,10 @@ _untyped(sm *Sema,root,i uint) ?Location:
   if owner=lsp_complete.qualifier(sm,root,base.a): return _enum_member_at(sm,root,owner,base.s,e.s)
  none
 
+Search._error_alias(sm *Sema,root uint,site err_syntax.AliasSite):
+ if site.file!=sm.ctx.mods[root].file||!wants(site.name): return
+ if loc=_named(sm,root,site.qual,site.name,imports.PK_ERRALIAS): record(sm.ctx,site.file,site.name,loc)
+
 Search.scan(sm *Sema,root uint) uses alloc mem io:
  ctx=sm.ctx
  fi=ctx.mods[root].file
@@ -416,6 +413,7 @@ Search.scan(sm *Sema,root uint) uses alloc mem io:
  for i..ctx.stmts.len:
   if ctx.stmts[i].file==fi: _statement(sm,root,i)
  _names(sm,root)
+ for site in ctx.error_alias_sites: _error_alias(sm,root,site)
 
 scan_all(sm *Sema,queries *Vec<Search>) uses alloc mem io:
  ctx=sm.ctx
@@ -427,6 +425,8 @@ scan_all(sm *Sema,queries *Vec<Search>) uses alloc mem io:
   if fi<queries.len&&queries[fi].word.len>0: queries[fi]._statement(sm,fi,i)
  for i..queries.len:
   if queries[i].word.len>0: queries[i]._names(sm,i)
+ for site in ctx.error_alias_sites:
+  if site.file<queries.len&&queries[site.file].word.len>0: queries[site.file]._error_alias(sm,site.file,site)
 
 Search._names(sm *Sema,root uint):
  ctx=sm.ctx

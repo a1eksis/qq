@@ -13,7 +13,8 @@ Modes:
       Executes win-x64 PE32+ binaries on real Windows (x64 or ARM64 via Prism).
 
   --verify-windows-package <bundle>
-      Checks test and offline updater JSON and links DLL and static C11 consumers with an extracted Windows x64 SDK.
+      Uses an extracted Windows x64 SDK to check test and offline updater JSON, capture
+      a child process, and link DLL and static C11 consumers.
 
   --verify-linux --arch x64|arm64 --dir <dir>
       Executes linux-x64 / linux-a64 ELF64 binaries on real Linux.
@@ -561,6 +562,30 @@ def _verify_update_json(qq: Path, tmp: Path, env: dict[str, str]) -> int:
     return 0
 
 
+def _verify_windows_capture(qq: Path, tmp: Path, env: dict[str, str]) -> int:
+    src = tmp / "capture fixture.qq"
+    exe = src.with_suffix(".exe")
+    shutil.copyfile(ROOT / "bench" / "windows_capture_fixture.qq", src)
+    result = _run(
+        [str(qq), "build", "-t", "x86_64-windows", "--release", "--strict-borrows",
+         "--verify-output", str(src), "-o", str(exe)],
+        cwd=tmp,
+        env=env,
+    )
+    if result.returncode:
+        print(f"FAIL installed qq build for Windows capture: rc={result.returncode}\n"
+              f"{result.stdout}\n{result.stderr}", file=sys.stderr)
+        return 1
+    result = _run([str(exe), "parent", str(exe)], cwd=tmp, env=env, timeout=30.0)
+    expected = "capture argc and streams agree"
+    if result.returncode or result.stdout != expected + "\n" or result.stderr:
+        print(f"FAIL installed qq Windows capture: rc={result.returncode}\n"
+              f"stdout={result.stdout!r}\nstderr={result.stderr!r}", file=sys.stderr)
+        return 1
+    print("  PASS  Windows capture preserves arguments, streams and exit code")
+    return 0
+
+
 def cmd_verify_windows_package(bundle: Path) -> int:
     if os.name != "nt" or os.environ.get("OS") != "Windows_NT":
         print("error: --verify-windows-package requires Windows with OS=Windows_NT", file=sys.stderr)
@@ -591,6 +616,8 @@ def cmd_verify_windows_package(bundle: Path) -> int:
             print(f"FAIL Windows user cache: {result.stdout!r} {result.stderr}", file=sys.stderr)
             return 1
         if _verify_test_json(qq, tmp, env) or _verify_update_json(qq, tmp, env):
+            return 1
+        if _verify_windows_capture(qq, tmp, env):
             return 1
         src = tmp / "src" / fixture.name
         src.parent.mkdir()

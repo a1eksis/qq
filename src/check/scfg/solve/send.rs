@@ -83,6 +83,7 @@ fn par_fn(c: &Checked, facts: &Facts, fid: FnId, call: Option<ExprId>) -> bool {
     if subst.iter().any(|(param, ty)| {
         let shared = matches!(name, "shared" | "for_each" | "reduce") || (name == "map" && param == "T");
         !send_ty(c, *ty) || check_ty(c, facts, *ty, if shared { 3 } else { 2 }, &mut Vec::new()).is_some()
+            || thread::worker_cleanup_uses_state(&c.types, &c.fns, &c.drops, name, f.recv.is_some(), param, *ty)
     }) { return true; }
     if c.globals.is_empty() || !matches!(name, "go" | "go_void" | "pool_submit" | "for_each" | "map" | "reduce" | "join" | "join2") { return false; }
     if let Some(args) = args {

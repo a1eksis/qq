@@ -54,6 +54,14 @@ _par_worker_state(sc *safety_state.SCtx, fid, call_id uint, bn str, fi, ln, col 
   msg = trust { pool.join3(&sm.ctx.sp, "'par.", bn, "' worker cannot access mutable global state ('uses state') across threads") }
   err_code(sm.ctx, "E134", fi, ln, col, msg)
 
+// A discarded result stays on the worker. Only its cleanup runs there.
+pkg worker_cleanup_uses_state(sm *Sema, name str, recv uint, sub Subst) bool uses alloc mem:
+ if sub.name!="F" || !((name=="spawn" && recv!=NO) || (name=="pool_spawn" && recv==NO)): return false
+ if !owned.is_closure(sm,sub.ty): return false
+ target=owned.invoke(sm,sm.tys[sub.ty].a)
+ close=drop_plan.call_of(&sm.drops,sm.fns[target].ret)
+ close!=NO && (safety_util.fn_eff(sm.fns[close]) & EFF_STATE)!=0
+
 check_par_call_send(sc *safety_state.SCtx, fid, call_id, fi, ln, col uint) uses alloc mem io:
  if sc.in_trust || sc.fn_has_mem || sc.skip_send: return
  sm = sc.sm; f = sm.fns[fid]
@@ -81,6 +89,9 @@ check_par_call_send(sc *safety_state.SCtx, fid, call_id, fi, ln, col uint) uses 
   sub = sm.substs[f.sub_s+i]
   shared = (bn in "shared","for_each","reduce") || (bn=="map" && sub.name=="T")
   if check_thread_type(sc, sub.ty, fi, ln, col, if shared: 3 else: 2): return
+  if worker_cleanup_uses_state(sm,bn,f.recv,sub) && safety_util.set_has_add(&sc.seen_e134,(fi<<36)^(ln<<12)^col):
+   err_code(sm.ctx,"E134",fi,ln,col,"worker result cleanup cannot access mutable global state ('uses state') across threads")
+   return
  _par_worker_state(sc, fid, call_id, bn, fi, ln, col)
 
 ensure_iface_methods(sm *Sema, sid, iid, fi, ln, col uint) uses alloc mem io:

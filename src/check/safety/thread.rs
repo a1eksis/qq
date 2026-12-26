@@ -29,6 +29,19 @@ pub(in super::super) fn is_view_free_ty(types: &TypeArena, m: ModMeta<'_>, ty: T
     }
 }
 
+// Scope.spawn and pool_spawn discard the result on the worker. A free
+// spawn transfers the result to a Future, which has its own Send check.
+pub(in super::super) fn worker_cleanup_uses_state(
+    types: &TypeArena, fns: &[FnSig], drops: &super::super::destruction::Destructors,
+    name: &str, method: bool, param: &str, ty: TyId,
+) -> bool {
+    if param != "F" || !matches!((name, method), ("spawn", true) | ("pool_spawn", false)) || ty == NO_TY { return false; }
+    let Ty::Struct(sid) = *types.get(ty) else { return false };
+    let Some(invoke) = types.owned_invoke(sid) else { return false };
+    let Some(close) = drops.call(fns[invoke.0 as usize].ret) else { return false };
+    fns[close.0 as usize].effective_effects().0 & Effects::STATE.0 != 0
+}
+
 impl Checker<'_> {
     pub(in super::super) fn check_binding_send(&mut self, arena: &Arena, value: Option<ExprId>, ty: TyId, span: Span, sc: &mut SCtx) {
         // Calls and record literals check their own types. Optionals check the same payload.
@@ -121,7 +134,10 @@ impl Checker<'_> {
         } else {
             tys.into_iter().find_map(|(param, ty)| {
                 let shared = matches!(name, "shared" | "for_each" | "reduce") || (name == "map" && param == "T");
-                self.thread_error(ty, if shared { 3 } else { 2 }, &mut Vec::new())
+                self.thread_error(ty, if shared { 3 } else { 2 }, &mut Vec::new()).or_else(|| {
+                    worker_cleanup_uses_state(&self.types, &self.fns, &self.drops, name, sig.recv.is_some(), param, ty)
+                        .then(|| "worker result cleanup cannot access mutable global state ('uses state') across threads".into())
+                })
             }).or_else(|| self.par_worker_state_error(func, name, call))
         };
         if let Some(msg) = error && sc.seen_e134.insert((span.file.0, span.start)) {

@@ -33,6 +33,21 @@ make(n uint) Cell: Cell{n}
 """
 
 CASES = [
+    _check("worker_cleanup", """import std/sync
+mut count uint
+struct Result: x uint
+Result.close() uses state: count+=x
+struct Box: inner Result
+run(p *sync.Pool) uses alloc sync state:
+ task=move || { Box{Result{1}} }
+ s=par.scope()
+ s.spawn(task) !thread: return
+ other=move || { Result{2} }
+ _=par.pool_spawn(p,other)""", "err:E134", min_count=2, must_contain=("uses state",)),
+    _check("worker_local_result", _BOUND + """run() uses alloc sync:
+ task=move || { Handle{_thread=os.ThreadBound{}} }
+ s=par.scope()
+ s.spawn(task) !thread: return"""),
     # The lock and the exposed field need different checks on the same type.
     _check("sync_nested", """import std/sync
 struct State: guarded par.SharedLock<par.Future<uint>>, pending par.Future<uint>

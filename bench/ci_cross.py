@@ -41,6 +41,7 @@ from pathlib import Path
 
 from bundled_c_fixture import check_bundled_c_library
 from test_kv_recovery import MODE_PROG as KV_RECOVERY_SOURCE, check_windows_binary
+from test_win_read_eof import PROGRAM as WIN_READ_EOF_SOURCE, check_windows_eof
 
 ROOT = Path(__file__).resolve().parent.parent
 STD_DIR = ROOT / "std"
@@ -289,10 +290,12 @@ def cmd_build(qq_path: Path, out_dir: Path) -> int:
         sync_src = tmp / "sync_threads.qq"
         trap_src = tmp / "trap_oob.qq"
         kv_src = tmp / "kv_recovery.qq"
+        read_eof_src = tmp / "read_eof.qq"
         sqrt_src.write_text(SQRT_CHECK_SRC, encoding="utf-8")
         sync_src.write_text(SYNC_THREADS_SRC, encoding="utf-8")
         trap_src.write_text(TRAP_OOB_SRC, encoding="utf-8")
         kv_src.write_text(KV_RECOVERY_SOURCE, encoding="utf-8")
+        read_eof_src.write_text(WIN_READ_EOF_SOURCE, encoding="utf-8")
 
         hello_src = ROOT / "examples" / "hello.qq"
         ui_src = ROOT / "examples" / "ui_demo.qq"
@@ -321,6 +324,7 @@ def cmd_build(qq_path: Path, out_dir: Path) -> int:
                     *programs,
                     ("fs_mkdir_all_paths", ROOT / "tests/qq/fs_mkdir_all_paths.qq"),
                     ("kv_recovery", kv_src),
+                    ("read_eof", read_eof_src),
                 ]
             for name, src in target_programs:
                 out_bin = subdir / f"{name}{ext}"
@@ -854,6 +858,9 @@ def main(argv: list[str] | None = None) -> int:
             with tempfile.TemporaryDirectory(prefix="qq_win_kv_") as td:
                 check_windows_binary(kv_binary, Path(td), dict(os.environ))
             print("  PASS  win-x64/kv_recovery: recovery, compaction and append")
+            with tempfile.TemporaryDirectory(prefix="qq_win_pipe_") as td:
+                check_windows_eof(Path(args.dir).resolve() / "read_eof.exe", Path(td))
+            print("  PASS  win-x64/read_eof: stream EOF, whole-file EOF and invalid handle")
             return _verify_windows_dll(Path(args.dir))
         if args.verify_linux:
             if not args.dir or not args.arch:

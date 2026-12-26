@@ -56,6 +56,25 @@ test "csv field completion keeps mixed row reads aligned after short and quoted 
   else: assert(row.len()==1&&row.get(0)=="")
  assert(reader.next_field(&scratch)?==none&&!reader.next_row(&row)?)
 
+test "csv row delimiter cache follows changes between rows":
+ r=csv.reader("warm\nx;y;\r\n"); row=csv.row_new()
+ assert(r.next_row(&row)?&&row.len()==1&&row.get(0)=="warm")
+ r.delim=';'
+ assert(r.next_row(&row)?)
+ assert(row.len()==3&&row.get(0)=="x"&&row.get(1)=="y"&&row.get(2)=="")
+ assert(!r.next_row(&row)?)
+
+test "csv row delimiter cache follows field reads with a different delimiter":
+ r=csv.reader("warm\nlong-prefix;x:y:\r\n"); row=csv.row_new(); scratch=str.buf_new()
+ assert(r.next_row(&row)?&&row.len()==1&&row.get(0)=="warm")
+ r.delim=';'
+ field=r.next_field(&scratch)? else trap()
+ assert(field.val=="long-prefix"&&!field.end_row)
+ r.delim=':'
+ assert(r.next_row(&row)?)
+ assert(row.len()==3&&row.get(0)=="x"&&row.get(1)=="y"&&row.get(2)=="")
+ assert(!r.next_row(&row)?)
+
 test "csv streams strict integers from borrowed fields":
  scratch=str.buf_new()
  r=csv.reader("\"7\",-9223372036854775808\r\n18446744073709551615,9223372036854775807,-0\n")

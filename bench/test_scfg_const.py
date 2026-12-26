@@ -88,6 +88,26 @@ Ctx.draw(list const *List): submit(list.read())
     for name, write in (("export", "saved=data"), ("mutate", "data[0].n.n=42")):
         body = upload.replace("buffer uint", "buffer uint, saved []Rec")
         yield name, body.replace(" trust", " " + write + "\n trust"), [("E114", 9, 36)]
+    arena = """struct Pool: slots Vec<*byte>
+Pool.bytes(n uint) *byte uses alloc:
+ trust arena:
+  p = alloc(n)
+  slots.push(p)
+  slots[slots.len-1]
+Pool.dup(s str) str uses alloc:
+ p=bytes(s.len)
+ trust:
+  memcpy(p,s.ptr,s.len)
+  p[..s.len] as str
+f(out *Pool) str uses alloc:
+ b byte[2]=[65,66]
+ out.dup(b as str)
+"""
+    yield "arena_payload", arena, []
+    retained = arena.replace("slots Vec<*byte>", "slots Vec<*byte>, saved str").replace(
+        " p=bytes(s.len)", " saved=s\n p=bytes(s.len)")
+    yield "arena_saved_source", retained, [("E122", 15, 2)]
+    yield "arena_returns_input", arena.replace("p[..s.len] as str", "s"), [("E122", 12, 1), ("E122", 14, 2)]
     yield "descriptor_bytes", """cp(dst *byte,src []byte) uses mem: memcpy(dst,src.ptr as const *byte,src.len)
 copy(dst *str) uses mem:
  b byte[32]

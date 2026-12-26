@@ -60,10 +60,50 @@ impl Walk<'_> {
             && width == c.types.layout(inner).size
     }
 
-    fn copied_views(&self, destination: ExprId, source: ExprId, count: ExprId) -> bool {
+    // A string initialized in arena storage borrows the destination arena.
+    // Match the reservation, payload and returned range against the same input.
+    fn arena_string_copy(&self, dst: Mask, destination: ExprId, source: ExprId, count: ExprId) -> bool {
+        let c = self.c;
+        if dst.0 != 0 || dst.1 != 1 || dst.5 != NONE || dst.7 != NONE
+            || self.sig.recv.is_none() || self.sig.ret != c.types.str_ || self.sig.fallible { return false; }
+        let expr = |e| c.program.arena.get_expr(e).0;
+        let local = |id| match c.expr_res.get(&id) {
+            Some(ExprRes::Local(name)) if matches!(expr(id), Expr::Ident(_)) => Some(name),
+            _ => None,
+        };
+        let Expr::Field { base, .. } = *expr(source) else { return false };
+        let (Some(p), Some(s)) = (local(destination), local(base)) else { return false };
+        if !matches!(c.expr_res.get(&source), Some(ExprRes::SlicePtr)) || c.ty_of(base) != c.types.str_
+            || !self.direct_param(base) || self.direct_param(destination)
+            || !matches!(c.types.get(c.ty_of(destination)), Ty::Ptr { is_const: false, inner } if *inner == c.types.u8_) { return false; }
+        let length = |e| matches!(expr(e), Expr::Field { base, .. } if local(*base) == Some(s))
+            && matches!(c.expr_res.get(&e), Some(ExprRes::SliceLen));
+        if !length(count) { return false; }
+        let Some((id, _, _, _, body)) = c.fn_bodies.get(self.fid as usize) else { return false };
+        let [.., reserve, block] = body.as_slice() else { return false };
+        let stmt = |sid| c.program.arena.get_stmt(sid).0;
+        let Stmt::Assign { target, op: crate::ast::AssignOp::Set, value } = *stmt(*reserve) else { return false };
+        let Expr::Call { callee, ref args, .. } = *expr(value) else { return false };
+        let Some(fid) = direct_call_id(c, value.0) else { return false };
+        let allocator = &c.fns[fid as usize];
+        if id.0 != self.fid || local(target) != Some(p) || !matches!(expr(callee), Expr::Ident(_))
+            || allocator.recv != self.sig.recv || !allocator.has_arena_trust || allocator.ret != c.ty_of(destination)
+            || args.len() != 1 || !length(args[0].value) { return false; }
+        let Stmt::Trust { body, .. } = stmt(*block) else { return false };
+        let [copy, result] = body.as_slice() else { return false };
+        let (Stmt::Expr(call), Stmt::Expr(view)) = (stmt(*copy), stmt(*result)) else { return false };
+        let Expr::Call { ref args, .. } = *expr(*call) else { return false };
+        if args.first().is_none_or(|a| a.value != destination) { return false; }
+        let Expr::Cast { inner, .. } = *expr(*view) else { return false };
+        let Expr::Slice { base, start, end: Some(end) } = *expr(inner) else { return false };
+        local(base) == Some(p) && start.is_none_or(|e| matches!(expr(e), Expr::Int(0))) && length(end)
+    }
+
+    fn copied_views(&self, dst: Mask, destination: ExprId, source: ExprId, count: ExprId) -> bool {
         // Const validation tracks exported references. The lifetime solver must
         // still account for descriptors copied through scalar storage.
         if self.facts.const_validation && self.scalar_slice_copy(source, count) { return false; }
+        if self.arena_string_copy(dst, destination, source, count) { return false; }
         if !self.scalar_storage(destination) { return true; }
         let source = super::super::super::safety_util::peel_casts(&self.c.program.arena, source);
         match *self.c.types.get(self.c.ty_of(source)) {
@@ -149,7 +189,7 @@ impl Walk<'_> {
                 self.cur.glob_mut |= global;
                 if global != 0 { self.mark(s, GLOBAL); }
                 if self.view(args[1].value) { self.add_edges(d, s); }
-            } else if args.len() != 3 || self.copied_views(args[0].value, args[1].value, args[2].value) {
+            } else if args.len() != 3 || self.copied_views(d, args[0].value, args[1].value, args[2].value) {
                 // Copying a descriptor retains its views. Copying scalar elements does not.
                 self.add_edges(d, s);
             }

@@ -373,9 +373,42 @@ _scalar_slice_copy(sm *Sema, src, count uint) bool:
  other=sm.ctx.exprs[n].a
  other<sm.einfo.len && sm.einfo[other].rk==RK_LOCAL && sm.einfo[base].r1==sm.einfo[other].r1 && width==sm.ty_size(elem)
 
-pkg memcpy_copies_views(sm *Sema, dst_eid, src_eid, count uint, const_validation bool) bool:
+_copy_local(sm *Sema, e uint) uint:
+ if e<sm.einfo.len && sm.einfo[e].rk==RK_LOCAL && sm.ctx.exprs[e].kind==EK_IDENT: sm.einfo[e].r1 else: NO
+
+_copy_length(sm *Sema, e, input uint) bool:
+ e<sm.einfo.len && sm.einfo[e].rk==RK_SLICE_LEN && sm.ctx.exprs[e].kind==EK_FIELD && _copy_local(sm,sm.ctx.exprs[e].a)==input
+
+// Keep the arena loan when the reservation, copy and output cover one string.
+_arena_string_copy(w *SumWalk, dst SumMask, dest, src, count uint) bool:
+ sm=w.sm; f=sm.fns[w.fid]
+ if dst.b!=0 || dst.a!=1 || dst.high.start!=dst.high.end || dst.globals.start!=dst.globals.end || f.recv==NO || f.ret!=T_STR || f.fallible || f.body_n<2: return false
+ if src>=sm.einfo.len || sm.einfo[src].rk!=RK_SLICE_PTR || sm.ctx.exprs[src].kind!=EK_FIELD: return false
+ base=sm.ctx.exprs[src].a; p=_copy_local(sm,dest); s=_copy_local(sm,base)
+ if p==NO || p<f.par_n || s>=f.par_n || sm.einfo[base].ty!=T_STR || !_copy_length(sm,count,s): return false
+ ty=sm.einfo[dest].ty
+ if ty>=sm.tys.len || sm.tys[ty].kind!=K_PTR || sm.tys[ty].flag || sm.tys[ty].a!=T_U8: return false
+ r=sm.ctx.stmts[sm.ctx.ids[f.body_s+f.body_n-2]]
+ if r.kind!=SK_ASSIGN || r.b!=AO_SET || _copy_local(sm,r.a)!=p: return false
+ fid=resolved_callee_fid(sm,r.c)
+ if fid>=sm.fns.len: return false
+ alloc_f=sm.fns[fid]; reserve=sm.ctx.exprs[r.c]
+ if (alloc_f.recv!=f.recv || !alloc_f.has_arena_trust || alloc_f.ret!=ty || sm.ctx.exprs[reserve.a].kind!=EK_IDENT ||
+    reserve.ival!=1 || !_copy_length(sm,sm.ctx.cargs[reserve.d].val,s)): return false
+ block=sm.ctx.stmts[sm.ctx.ids[f.body_s+f.body_n-1]]
+ if block.kind!=SK_TRUST || block.b!=2: return false
+ copy=sm.ctx.stmts[sm.ctx.ids[block.a]]; view=sm.ctx.stmts[sm.ctx.ids[block.a+1]]
+ if copy.kind!=SK_EXPR || view.kind!=SK_EXPR: return false
+ call=sm.ctx.exprs[copy.a]; cast=sm.ctx.exprs[view.a]
+ if call.kind!=EK_CALL || call.ival!=3 || sm.ctx.cargs[call.d].val!=dest || cast.kind!=EK_CAST: return false
+ slice=sm.ctx.exprs[cast.b]
+ slice.kind==EK_SLICE && _copy_local(sm,slice.a)==p && (slice.b==NO || (sm.ctx.exprs[slice.b].kind==EK_INT && sm.ctx.exprs[slice.b].ival==0)) && _copy_length(sm,slice.c,s)
+
+pkg memcpy_copies_views(w *SumWalk, dst SumMask, dst_eid, src_eid, count uint) bool:
+ sm=w.sm
  // Preserve lifetime edges for descriptor bytes carried through scalar storage.
- if const_validation && _scalar_slice_copy(sm,src_eid,count): return false
+ if w.const_validation && _scalar_slice_copy(sm,src_eid,count): return false
+ if _arena_string_copy(w,dst,dst_eid,src_eid,count): return false
  if !is_scalar_storage_dst(sm, dst_eid): return true
  cur=src_eid
  for _..16:

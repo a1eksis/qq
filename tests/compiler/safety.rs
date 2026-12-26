@@ -137,6 +137,15 @@ ok(v *vec.Vec<uint>, i uint) uint:
  v[i] + K[0] as uint
 ",
     );
+    let check_effect = |name: &str, body: &str, effect: &str| {
+        let path = dir.write(name, body);
+        let Err((sm, diags)) = load_and_check_opts_std(&[path], CheckOpts::default(), Some(&dir.0.join("std"))) else {
+            panic!("{name} should require {effect}");
+        };
+        let [diag] = diags.items.as_slice() else { panic!("{name}: {}", diags.render_json(&sm)) };
+        assert_eq!(diag.code, "E105", "{name}: {}", diag.msg);
+        assert_eq!(diag.msg.rsplit_once(": ").map(|(_, effects)| effects), Some(effect), "{name}: {}", diag.msg);
+    };
     for (name, body) in [
         ("null_cast.qq", "f(): _ = 0 as *int\n"),
         ("int_cast.qq", "f(): _ = 42 as *int\n"),
@@ -154,20 +163,16 @@ ok(v *vec.Vec<uint>, i uint) uint:
         ("raw_realloc.qq", "f(p *byte) uses alloc: _ = realloc(p, 16)\n"),
         ("ext_call.qq", "extern c_fn() uint\nf() uint: c_fn()\n"),
     ] {
-        let p = dir.write(name, body);
-        let (ok, json) = check_dir_json(&dir, &p, CheckOpts::default());
-        assert!(!ok && json.contains("E105") && json.contains("mem"), "{name}: got ok={ok} {json}");
+        check_effect(name, body, "mem");
     }
-    // Mutable globals require `uses state`, NOT unsafe `uses mem`, and remain contextual + thread-checked.
+    // Mutable globals require state even inside a trust block.
     for (name, body) in [
         ("mut_glob_read.qq", "mut G = 1\nf() uint: G\n"),
         ("mut_glob_write.qq", "mut G = 1\nf(): G = 2\n"),
         ("mut_glob_addr.qq", "mut G = 1\nf(): _ = &G\n"),
         ("mut_glob_trust.qq", "mut G = 1\nf() uint: trust { G }\n"),
     ] {
-        let p = dir.write(name, body);
-        let (ok, json) = check_dir_json(&dir, &p, CheckOpts::default());
-        assert!(!ok && json.contains("E105") && json.contains("state") && !json.contains("mem"), "{name}: got ok={ok} {json}");
+        check_effect(name, body, "state");
     }
     dir.accepts("uses_state_ok", "\
 mut state uint = 0

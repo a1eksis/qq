@@ -434,6 +434,7 @@ impl Checker<'_> {
             let mark = sc.match_owners.len();
             sc.scopes.push(FxMap::default());
             if let Some(name) = bind {
+                if name != "_" { self.check_temp_owner_view(arena, cond, self.expr_ty[cond.0 as usize], sum, sc); }
                 let v = self.bind_condition(arena, cond, (name, escaped, alias), sum, sc, &mut arm);
                 sc.set_var_ty(v, self.types.unwrap_opt(self.expr_ty[cond.0 as usize]).unwrap_or(self.expr_ty[cond.0 as usize]));
                 self.note_const_view(v, self.expr_ty[cond.0 as usize], &mut arm);
@@ -442,9 +443,7 @@ impl Checker<'_> {
             let out = if has_else { dest } else { Dest::Statement };
             esc |= self.safety_arm(arena, body, sum, sc, &mut arm, out) && has_else;
             if out == Dest::Return && !arm.diverged { merge_ret_snap(&mut rsnap, sc.ret_snap.take()); }
-            sc.scopes.pop();
-            sc.match_owners.truncate(mark);
-            State::merge_into(&mut acc, arm);
+            sc.scopes.pop(); sc.match_owners.truncate(mark); State::merge_into(&mut acc, arm);
         };
         branch(p.cond, p.cond_bind.as_deref(), p.then_body, st);
         let mut cur = st.clone();

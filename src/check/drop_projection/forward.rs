@@ -58,4 +58,110 @@ impl Checker<'_> {
         self.projection_values(arena, stmt, &mut |this, tail| safe &= this.stable_source(arena, tail, sum, depth));
         safe
     }
+
+    pub(in crate::check) fn has_temp_view(&mut self, arena: &Arena, id: ExprId, sum: &SafetySummaries, in_loop: bool, depth: u8) -> bool {
+        if depth > 64 || !self.is_escape_expr_ty(id) { return false; }
+        let next = depth + 1;
+        let start = projection_source(arena, id);
+        let mut view = start;
+        while let Expr::Slice { base, .. } = arena.get_expr(view).0 {
+            view = projection_source(arena, *base);
+        }
+        if view != start {
+            return self.temporary_owner(arena, view, sum).is_some() || self.has_temp_view(arena, view, sum, in_loop, next);
+        }
+        if let Some(cond) = self.guarded_input(arena, view) {
+            return self.has_temp_view(arena, cond, sum, in_loop, next);
+        }
+        let check_base = |this: &mut Self, b: ExprId| {
+            this.temporary_owner(arena, b, sum).is_some() || this.has_temp_view(arena, b, sum, in_loop, next)
+        };
+        match arena.get_expr(view).0 {
+            Expr::IfExpr { .. } | Expr::MatchExpr { .. } => {
+                let mut found = false;
+                self.projection_values(arena, &Stmt::Expr(view), &mut |this, tail| {
+                    found |= this.has_temp_view(arena, tail, sum, in_loop, next);
+                });
+                found
+            }
+            Expr::Coalesce { lhs, rhs } => self.has_temp_view(arena, *lhs, sum, in_loop, next) || self.has_temp_view(arena, *rhs, sum, in_loop, next),
+            Expr::Catch { inner, arms, .. } => {
+                if self.has_temp_view(arena, *inner, sum, in_loop, next) { return true; }
+                let mut found = false;
+                for a in arms {
+                    if let Some((&last, prefix)) = a.body.split_last() && !self.stmts_diverge(arena, prefix) {
+                        self.projection_values(arena, arena.get_stmt(last).0, &mut |this, tail| {
+                            found |= this.has_temp_view(arena, tail, sum, in_loop, next);
+                        });
+                    }
+                }
+                found
+            }
+            Expr::Field { base, .. } | Expr::Index { base, .. } => self.has_temp_view(arena, *base, sum, in_loop, next),
+            Expr::StructLit { fields, .. } => fields.iter().enumerate().any(|(i, f)| {
+                let ft = self.view_field_type(arena, view, i, f);
+                (self.owner_view(f.value, ft) && self.temporary_owner(arena, f.value, sum).is_some())
+                    || self.has_temp_view(arena, f.value, sum, in_loop, next)
+            }),
+            Expr::ArrayLit(es) => {
+                let et = self.array_element_type(view);
+                es.iter().any(|&x| (self.owner_view(x, et) && self.temporary_owner(arena, x, sum).is_some())
+                    || self.has_temp_view(arena, x, sum, in_loop, next))
+            }
+            Expr::AddrOf(place) => {
+                if let Expr::Index { base, .. } = *arena.get_expr(self.field_root(arena, *place)).0 {
+                    let base = self.slice_source(arena, base);
+                    let ty = self.expr_ty[base.0 as usize];
+                    if ty != NO_TY && self.vec_buf_elem(ty).is_some() {
+                        return check_base(self, base);
+                    }
+                }
+                false
+            }
+            Expr::Call { callee, args, .. } => {
+                let res = self.expr_res.get(&view).cloned();
+                let ord = self.call_arg_order.get(&view).cloned();
+                let check_arg = |this: &mut Self, ai: usize, av: ExprId| {
+                    let pi = ord.as_ref().and_then(|o| o.get(ai).copied()).unwrap_or(ai);
+                    let pt = this.call_param_type(*callee, res.as_ref(), pi).unwrap_or(NO_TY);
+                    (this.owner_view(av, pt) && this.temporary_owner(arena, av, sum).is_some())
+                        || this.has_temp_view(arena, av, sum, in_loop, next)
+                };
+                match res {
+                    Some(ExprRes::MethodCall { recv, func }) => {
+                        let mask = sum.fn_ret_borrows[func.0 as usize] | sum.fn_ret_arena[func.0 as usize];
+                        let recv_bad = mask & 1 != 0 && (self.temporary_owner(arena, recv, sum).is_some()
+                            || (in_loop && self.computed_owner(arena, recv) && !self.is_ty(recv, |t| matches!(t, Ty::Ptr { .. })))
+                            || self.has_temp_view(arena, recv, sum, in_loop, next));
+                        recv_bad || args.iter().enumerate().any(|(ai, a)| {
+                            let pi = ord.as_ref().and_then(|o| o.get(ai).copied()).unwrap_or(ai);
+                            (pi >= 63 || mask & (1u64 << (pi + 1)) != 0) && check_arg(self, ai, a.value)
+                        })
+                    }
+                    Some(ExprRes::Fn(func)) => {
+                        let mask = sum.fn_ret_borrows[func.0 as usize] | sum.fn_ret_arena[func.0 as usize];
+                        args.iter().enumerate().any(|(ai, a)| {
+                            let pi = ord.as_ref().and_then(|o| o.get(ai).copied()).unwrap_or(ai);
+                            (pi >= 63 || mask & (1u64 << (pi + 1)) != 0) && check_arg(self, ai, a.value)
+                        })
+                    }
+                    Some(ExprRes::IfaceCall { recv, .. }) => {
+                        self.temporary_owner(arena, recv, sum).is_some()
+                            || (in_loop && self.computed_owner(arena, recv) && !self.is_ty(recv, |t| matches!(t, Ty::Ptr { .. })))
+                            || self.has_temp_view(arena, recv, sum, in_loop, next)
+                            || args.iter().enumerate().any(|(ai, a)| check_arg(self, ai, a.value))
+                    }
+                    Some(ExprRes::EnumConstruct(..)) => args.iter().enumerate().any(|(ai, a)| check_arg(self, ai, a.value)),
+                    None | Some(ExprRes::Local(_) | ExprRes::FieldAccess(..) | ExprRes::SelfField(..) | ExprRes::WithField(..) | ExprRes::Capture(..) | ExprRes::Global(_)) => {
+                        let ct = self.expr_ty[callee.0 as usize];
+                        if ct != NO_TY && matches!(self.types.get(ct), Ty::FnPtr { .. } | Ty::Closure { .. }) {
+                            args.iter().enumerate().any(|(ai, a)| check_arg(self, ai, a.value))
+                        } else { false }
+                    }
+                    _ => false,
+                }
+            }
+            _ => false,
+        }
+    }
 }

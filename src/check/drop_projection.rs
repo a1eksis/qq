@@ -57,12 +57,7 @@ impl Checker<'_> {
     }
 
     pub(super) fn check_projection_view(&mut self, arena: &Arena, id: ExprId, sum: &SafetySummaries, sc: &mut SCtx, msg: &'static str) {
-        let ty = self.expr_ty[id.0 as usize];
-        if sc.in_trust || sc.fn_has_mem || ty == NO_TY
-            || !matches!(self.types.get(self.types.unwrap_opts(ty)), Ty::Ptr { .. } | Ty::Slice { .. } | Ty::Str | Ty::Bytes)
-        {
-            return;
-        }
+        if sc.in_trust || sc.fn_has_mem || !self.is_escape_expr_ty(id) { return; }
         let start = projection_source(arena, id);
         let mut view = start;
         while let Expr::Slice { base, .. } = arena.get_expr(view).0 {
@@ -72,17 +67,19 @@ impl Checker<'_> {
             self.emit_e122(sc, arena.get_expr(id).1, msg.into());
             return;
         }
-        let base = match arena.get_expr(view).0 {
+        if let Some(cond) = self.guarded_input(arena, view) {
+            self.check_projection_view(arena, cond, sum, sc, msg);
+            return;
+        }
+        match arena.get_expr(view).0 {
             Expr::IfExpr { .. } | Expr::MatchExpr { .. } => {
                 self.projection_values(arena, &Stmt::Expr(view), &mut |this, tail| {
                     this.check_projection_view(arena, tail, sum, sc, msg);
                 });
-                return;
             }
             Expr::Coalesce { lhs, rhs } => {
                 self.check_projection_view(arena, *lhs, sum, sc, msg);
                 self.check_projection_view(arena, *rhs, sum, sc, msg);
-                return;
             }
             Expr::Catch { inner, arms, .. } => {
                 self.check_projection_view(arena, *inner, sum, sc, msg);
@@ -93,25 +90,10 @@ impl Checker<'_> {
                         });
                     }
                 }
-                return;
             }
-            Expr::Call { .. } => {
-                let Some(&ExprRes::MethodCall { recv, func }) = self.expr_res.get(&view) else { return };
-                let fi = func.0 as usize;
-                if (sum.fn_ret_borrows[fi] | sum.fn_ret_arena[fi]) & 1 == 0 { return; }
-                recv
+            _ => if self.has_temp_view(arena, view, sum, sc.auto.cloop > 0, 0) {
+                self.emit_e122(sc, arena.get_expr(id).1, msg.into());
             }
-            Expr::AddrOf(place) => {
-                let Expr::Index { base, .. } = *arena.get_expr(self.field_root(arena, *place)).0 else { return };
-                let base = self.slice_source(arena, base);
-                let ty = self.expr_ty[base.0 as usize];
-                if ty == NO_TY || self.vec_buf_elem(ty).is_none() { return; }
-                base
-            }
-            _ => return,
-        };
-        if self.temporary_owner(arena, base, sum).is_some() {
-            self.emit_e122(sc, arena.get_expr(id).1, msg.into());
         }
     }
 

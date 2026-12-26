@@ -471,11 +471,102 @@ write(f *fs.File) uses io alloc:
     _check("view_mem", """struct Writer: fd int
 Writer.emit(s str) bool uses io mem: io.write_all_fd(fd,s)
 f(w *Writer) uses alloc io mem: _=w.emit(f"n={42}")""", "err:E122"),
-    Case("projection_view_result", "temporal", "check", "warn:E131", """echo(s str) str: s
+    _check("projection_view_result", """echo(s str) str: s
 read() uint uses alloc:
  s=echo(path.join("x","y").as_str())
  s.len
-""", check_flags=("--warn-leaks",), selfhost_strict=True),
+""", "err:E122", must_contain=("bind the owner first",)),
+    *[_check("temp_view_forward_" + name, body, "err:E122", must_contain=("bind the owner first",))
+      for name, body in (
+          ("id_custom", """struct Own: s str
+Own.close(): _ = s
+Own.view() str: s
+mk() Own: Own{s="ok"}
+id(s str) str: s
+f() uint { s = id(mk().view()); s.len }"""),
+          ("pick_two", """struct Own: s str
+Own.close(): _ = s
+Own.view() str: s
+mk() Own: Own{s="ok"}
+pick(a, b str) str: a
+f() uint { s = pick(mk().view(), mk().view()); s.len }"""),
+          ("chained", """id1(s str) str: s
+id2(s str) str: id1(s)
+f() uint uses alloc { s = id2(id1(str.buf_from("abc").as_str())); s.len }"""),
+          ("method_arg", """struct Pass: tag uint
+Pass.echo(s str) str: s
+f() uint uses alloc { p = Pass{tag=0}; s = p.echo(str.buf_from("abc").as_str()); s.len }"""),
+          ("struct_wrap", """struct Wrap: s str
+wrap(s str) Wrap: Wrap{s=s}
+f() uint uses alloc { w = wrap(str.buf_from("abc").as_str()); w.s.len }"""),
+          ("unpack_tuple", """pair(s str) (str, str): (s, s)
+f() uint uses alloc { l, r = pair(str.buf_from("a:b").as_str()); l.len + r.len }"""),
+          ("if_bind_split", """f() uint uses alloc:
+ if p = str.split_once(str.buf_from("a:b").as_str(), ":"): return p.0.len + p.1.len
+ 0"""),
+          ("sync_id", """id(s str) str: s
+f() uses io alloc: io.println(id(str.buf_from("abc").as_str()))"""),
+          ("indirect_fnptr", """id(s str) str: s
+f(fp fn(str) str) uint uses alloc { s = fp(str.buf_from("abc").as_str()); s.len }"""),
+          ("indirect_closure", """f() uint uses alloc:
+ cl = |s str| s
+ s = cl(str.buf_from("abc").as_str())
+ s.len"""),
+          ("indirect_iface", """iface Echo:
+ id(s str) str
+struct Impl: x uint
+Impl.id(s str) str: s
+f() uint uses alloc:
+ im = Impl{x=0}
+ iv Echo = &im
+ s = iv.id(str.buf_from("abc").as_str())
+ s.len"""),
+          ("wrapper_iter", """struct Hold: b str.Buf
+struct View: p const *Hold
+Hold.view() View: View{p=self}
+mk() Hold uses alloc: Hold{b=str.buf_from("hi")}
+f() uint uses alloc { v = mk().view(); v.p.b.len }"""),
+          ("nonowning_temp_view", """struct Data: x uint
+struct View: p const *Data
+Data.view() View: View{p=self}
+mk(n uint) Data: Data{x=n}
+f() uint:
+ d0 = Data{x=0}
+ saved = d0.view()
+ for i..2:
+  v = mk(i).view()
+  if i == 0: saved = v
+ saved.p.x"""),
+          ("opt_else_return", """struct Hold: b str.Buf
+Hold.opt_mut() ?*str.Buf: &self.b
+mk() Hold uses alloc: Hold{b=str.buf_from("hi")}
+f() uint uses alloc { p = mk().opt_mut() else return 0; p.len }"""),
+          ("stdlib_trim", """f() uint uses alloc { s = str.trim(str.repeat("A", 16).as_str()); s.len }"""),
+      )],
+    Case("temp_view_nonowning_frame_scoped", "temporal", "run", "pass", """struct Data: x uint
+struct View: p const *Data
+Data.view() View: View{p=self}
+mk(n uint) Data: Data{x=n}
+main():
+ v = mk(42).view()
+ assert(v.p.x == 42)
+""", profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True),
+    Case("temp_view_sync_nonretaining", "temporal", "run", "pass", """import std/str
+mut closed = 0
+struct Own: s str
+Own.close() uses state: closed += 1
+Own.view() str: s
+mk() Own: Own{s="ok"}
+read_len(s str) uint: s.len
+pick_first(a, b str) str: a
+main() uses io alloc state:
+ assert(read_len(mk().view()) == 2 && closed == 1)
+ s = pick_first("ok", mk().view())
+ assert(s == "ok" && closed == 2)
+ total uint = 0
+ for line in str.lines(str.buf_from("a\\nb").as_str()): total += line.len
+ assert(total == 2)
+""", profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True),
     Case("projection_view_unproven", "temporal", "check", "warn:E131", """read(s str) uint: s.len
 copy(p *str.Buf) str.Buf: trust { load(p) }
 f(p *str.Buf) uint: read(copy(p).as_str())

@@ -241,7 +241,8 @@ impl Checker<'_> {
         if sc.in_trust || sc.fn_has_mem { return; }
         let source = self.slice_source(arena, arg);
         let writable = self.writable_slice(source, arg, pt);
-        if (writable || self.owner_view(source, pt)) && self.temporary_owner(arena, source, sum).is_some()
+        let direct = (writable || self.owner_view(source, pt)) && self.temporary_owner(arena, source, sum).is_some();
+        if (direct || self.has_temp_view(arena, arg, sum, sc.auto.cloop > 0, 0))
             && self.may_keep_call_view(sum, func, slot, writable)
         {
             self.emit_e122(sc, arena.get_expr(arg).1, TEMP_VIEW.into());
@@ -266,8 +267,9 @@ impl Checker<'_> {
         let Expr::Call { callee, .. } = *arena.get_expr(call).0 else { return };
         let Some(pt) = self.call_param_type(callee, self.expr_res.get(&call), pi) else { return };
         let source = self.slice_source(arena, arg);
-        if (self.owner_view(source, pt) || self.writable_slice(source, arg, pt))
-            && self.temporary_owner(arena, source, sum).is_some()
+        let direct = (self.owner_view(source, pt) || self.writable_slice(source, arg, pt))
+            && self.temporary_owner(arena, source, sum).is_some();
+        if (direct || self.has_temp_view(arena, arg, sum, sc.auto.cloop > 0, 0))
             && self.indirect_may_keep_view(call, pi + 1, limit, gm, stores)
         {
             self.emit_e122(sc, arena.get_expr(arg).1, TEMP_VIEW.into());

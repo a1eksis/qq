@@ -287,6 +287,9 @@ impl Checker<'_> {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn safety_unpack(&mut self, arena: &Arena, sid: StmtId, names: &[String], value: ExprId, shadow: bool, span: Span, sum: &super::safety_sum::SafetySummaries, sc: &mut SCtx, st: &mut super::safety_state::State) {
         let pa = self.is_param_alias_expr(arena, value, sum, sc, st);
+        if names.iter().any(|n| n != "_") {
+            self.check_temp_owner_view(arena, value, self.expr_ty[value.0 as usize], sum, sc);
+        }
         let esc = self.safety_expr(arena, value, sum, sc, st, super::safety_state::Dest::Move);
         let vt = self.expr_ty[value.0 as usize];
         let tuple = match *self.types.get(vt) { Ty::Struct(id) => Some(id), _ => None };

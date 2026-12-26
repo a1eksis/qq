@@ -152,48 +152,120 @@ pkg temporary_owner(sc *SCtx, eid uint) uint:
 
 pkg const TEMP_VIEW = "cannot keep a view of a temporary owner (bind the owner first)"
 
-_view_tail(sc *SCtx, s, n uint, msg str) uses alloc mem io:
+_view_tail(sc *SCtx, s, n, depth uint) bool uses alloc mem io:
+ if n == 0 || safety_util.block_exits(sc.sm, s, n - 1): return false
+ ctx = sc.sm.ctx; st = ctx.stmts[ctx.ids[s + n - 1]]
+ if st.kind == SK_EXPR: return has_temp_view(sc, st.a, depth)
+ if st.kind == SK_IF: return _view_if(sc, st.a, depth)
+ if st.kind == SK_MATCH: return _view_match(sc, st.b, st.c, depth)
+ false
+
+_view_if(sc *SCtx, id, depth uint) bool uses alloc mem io:
+ ctx = sc.sm.ctx; d = ctx.ifs[id]
+ if _view_tail(sc, d.th_s, d.th_n, depth) || _view_tail(sc, d.eb_s, d.eb_n, depth): return true
+ for i..d.el_n { el = ctx.elifs[d.el_s + i]; if _view_tail(sc, el.b_s, el.b_n, depth): return true }
+ false
+
+_view_match(sc *SCtx, s, n, depth uint) bool uses alloc mem io:
+ for i..n { ar = sc.sm.ctx.arms[s + i]; if _view_tail(sc, ar.b_s, ar.b_n, depth): return true }
+ false
+
+_temp_arg_view(sc *SCtx, av, pt, depth uint) bool uses alloc mem io:
+ (view_coerce.owner_view(sc.sm, av, pt) && temporary_owner(sc, av) != NO) || has_temp_view(sc, av, depth)
+
+pkg has_temp_view(sc *SCtx, id, depth uint) bool uses alloc mem io:
+ if depth > 64 || id == NO || !safety_util.is_escape_expr_ty(sc.sm, id): return false
+ sm = sc.sm; ctx = sm.ctx; nx = depth + 1
+ start = _projection_root(ctx, id, false); view = _projection_root(ctx, id, true)
+ if view != start: return temporary_owner(sc, view) != NO || has_temp_view(sc, view, nx)
+ gi = patterns.guarded_input(sm, view)
+ if gi != NO: return has_temp_view(sc, gi, nx)
+ ex = ctx.exprs[view]; k = ex.kind
+ if k == EK_IF: return _view_if(sc, ex.a, nx)
+ if k == EK_MATCH: return _view_match(sc, ex.b, ex.c, nx)
+ if k == EK_COALESCE: return has_temp_view(sc, ex.a, nx) || has_temp_view(sc, ex.b, nx)
+ if k == EK_CATCH:
+  if has_temp_view(sc, ex.a, nx): return true
+  for i..ex.c { ca = ctx.carms[ex.b + i]; if _view_tail(sc, ca.b_s, ca.b_n, nx): return true }
+  return false
+ if k == EK_FIELD || k == EK_INDEX: return has_temp_view(sc, ex.a, nx)
+ if k == EK_STRUCT:
+  for i..ex.c { lv = ctx.lfields[ex.b + i].val; if _temp_arg_view(sc, lv, view_coerce.view_field_type(sm, view, i, lv), nx): return true }
+  return false
+ if k == EK_ARRAY:
+  et = safety_projection.literal_type(sm, view, 0)
+  for i..ex.b { if _temp_arg_view(sc, ctx.ids[ex.a + i], et, nx): return true }
+  return false
+ if k == EK_ADDROF:
+  place = ctx.exprs[view_coerce.field_root(sm, ex.a)]
+  if place.kind != EK_INDEX: return false
+  base = view_coerce.slice_source(sm, place.a)
+  return sm.vec_buf_elem(sm.einfo[base].ty) != NO && (temporary_owner(sc, base) != NO || has_temp_view(sc, base, nx))
+ if k != EK_CALL: return false
+ ce = sm.einfo[ex.a]; rk = ce.rk
+ if rk == RK_METHOD:
+  mask = sc.sum.ret_b[ce.r1] | sc.sum.ret_a[ce.r1]
+  if ce.r2 == 0 && (mask & 1) != 0:
+   rv = ctx.exprs[ex.a].a; rty = sm.einfo[rv].ty
+   if temporary_owner(sc, rv) != NO || (sc.cloop > 0 && drop_projection.computed_owner(sm, rv) && (rty == NO || !sm.is_ptr(rty))) || has_temp_view(sc, rv, nx): return true
+  for ai..ex.ival:
+   pi = safety_util.arg_to_param(sm, view, ai); av = ctx.cargs[ex.d + ai].val
+   if (pi >= 63 || (mask & (1 << (pi + 1))) != 0) && _temp_arg_view(sc, av, safety_alias.param_type(sm, ex.a, pi), nx): return true
+  return false
+ if rk == RK_FN:
+  mask = sc.sum.ret_b[ce.r1] | sc.sum.ret_a[ce.r1]
+  for ai..ex.ival:
+   pi = safety_util.arg_to_param(sm, view, ai); av = ctx.cargs[ex.d + ai].val
+   if (pi >= 63 || (mask & (1 << (pi + 1))) != 0) && _temp_arg_view(sc, av, safety_alias.param_type(sm, ex.a, pi), nx): return true
+  return false
+ if rk == RK_IFACE_CALL:
+  rv = ctx.exprs[ex.a].a; rty = sm.einfo[rv].ty
+  if temporary_owner(sc, rv) != NO || (sc.cloop > 0 && drop_projection.computed_owner(sm, rv) && (rty == NO || !sm.is_ptr(rty))) || has_temp_view(sc, rv, nx): return true
+  for ai..ex.ival { pi = safety_util.arg_to_param(sm, view, ai); if _temp_arg_view(sc, ctx.cargs[ex.d + ai].val, safety_alias.param_type(sm, ex.a, pi), nx): return true }
+  return false
+ if rk == RK_ENUM_VAL:
+  for ai..ex.ival { pi = safety_util.arg_to_param(sm, view, ai); if _temp_arg_view(sc, ctx.cargs[ex.d + ai].val, safety_alias.param_type(sm, ex.a, pi), nx): return true }
+  return false
+ if !(rk in RK_BUILTIN, RK_EXTERN, RK_CONST) && ce.ty != NO && (sm.tys[ce.ty].kind in K_FNPTR, K_CLOSURE):
+  for ai..ex.ival { if _temp_arg_view(sc, ctx.cargs[ex.d + ai].val, safety_alias.param_type(sm, ex.a, ai), nx): return true }
+ false
+
+_check_view_tail(sc *SCtx, s, n uint, msg str) uses alloc mem io:
  if n == 0 || safety_util.block_exits(sc.sm, s, n - 1): return
  ctx = sc.sm.ctx; st = ctx.stmts[ctx.ids[s + n - 1]]
  if st.kind == SK_EXPR: check_temp_view(sc, st.a, msg)
- elif st.kind == SK_IF: _view_if(sc, st.a, msg)
- elif st.kind == SK_MATCH: _view_match(sc, st.b, st.c, msg)
+ elif st.kind == SK_IF: _check_view_if(sc, st.a, msg)
+ elif st.kind == SK_MATCH: _check_view_match(sc, st.b, st.c, msg)
 
-_view_if(sc *SCtx, id uint, msg str) uses alloc mem io:
+_check_view_if(sc *SCtx, id uint, msg str) uses alloc mem io:
  ctx = sc.sm.ctx; d = ctx.ifs[id]
- _view_tail(sc, d.th_s, d.th_n, msg)
- for i..d.el_n { el = ctx.elifs[d.el_s + i]; _view_tail(sc, el.b_s, el.b_n, msg) }
- _view_tail(sc, d.eb_s, d.eb_n, msg)
+ _check_view_tail(sc, d.th_s, d.th_n, msg)
+ for i..d.el_n { el = ctx.elifs[d.el_s + i]; _check_view_tail(sc, el.b_s, el.b_n, msg) }
+ _check_view_tail(sc, d.eb_s, d.eb_n, msg)
 
-_view_match(sc *SCtx, s, n uint, msg str) uses alloc mem io:
- for i..n { ar = sc.sm.ctx.arms[s + i]; _view_tail(sc, ar.b_s, ar.b_n, msg) }
+_check_view_match(sc *SCtx, s, n uint, msg str) uses alloc mem io:
+ for i..n { ar = sc.sm.ctx.arms[s + i]; _check_view_tail(sc, ar.b_s, ar.b_n, msg) }
 
 // Only a stored view outlives the statement. Reading through it immediately is fine.
 pkg check_temp_view(sc *SCtx, id uint, msg str=TEMP_VIEW) uses alloc mem io:
- if sc.in_trust || sc.fn_has_mem || id == NO: return
- sm = sc.sm; ty = sm.unwrap_opts(sm.einfo[id].ty)
- if ty == NO || !(sm.is_ptr(ty) || sm.is_slice_like(ty)): return
- ctx = sm.ctx; start = _projection_root(ctx, id, false); view = _projection_root(ctx, id, true)
- if view != start && temporary_owner(sc, view) != NO { e = ctx.exprs[id]; emit_e122(sc, e.file, e.line, e.col, msg); return }
- ex = ctx.exprs[view]; base = NO
- if ex.kind == EK_IF { _view_if(sc, ex.a, msg); return }
- if ex.kind == EK_MATCH { _view_match(sc, ex.b, ex.c, msg); return }
- if ex.kind == EK_COALESCE { check_temp_view(sc, ex.a, msg); check_temp_view(sc, ex.b, msg); return }
- if ex.kind == EK_CATCH { check_temp_view(sc, ex.a, msg); for i..ex.c { ca = ctx.carms[ex.b + i]; _view_tail(sc, ca.b_s, ca.b_n, msg) }; return }
- if ex.kind == EK_CALL:
-  ce = sm.einfo[ex.a]
-  if ce.rk != RK_METHOD || ce.r2 != 0: return
-  if ((sc.sum.ret_b[ce.r1] | sc.sum.ret_a[ce.r1]) & 1) == 0: return
-  base = ctx.exprs[ex.a].a
- elif ex.kind == EK_ADDROF:
-  place = ctx.exprs[view_coerce.field_root(sm,ex.a)]
-  if place.kind != EK_INDEX: return
-  base = view_coerce.slice_source(sm,place.a)
-  if sm.vec_buf_elem(sm.einfo[base].ty) == NO: return
- else: return
- if temporary_owner(sc, base) != NO:
-  e = ctx.exprs[id]
-  emit_e122(sc, e.file, e.line, e.col, msg)
+ if sc.in_trust || sc.fn_has_mem || id == NO || !safety_util.is_escape_expr_ty(sc.sm, id): return
+ sm = sc.sm; ctx = sm.ctx
+ start = _projection_root(ctx, id, false); view = _projection_root(ctx, id, true)
+ if view != start && temporary_owner(sc, view) != NO:
+  e = ctx.exprs[id]; emit_e122(sc, e.file, e.line, e.col, msg)
+  return
+ gi = patterns.guarded_input(sm, view)
+ if gi != NO { check_temp_view(sc, gi, msg); return }
+ ex = ctx.exprs[view]; k = ex.kind
+ if k == EK_IF { _check_view_if(sc, ex.a, msg); return }
+ if k == EK_MATCH { _check_view_match(sc, ex.b, ex.c, msg); return }
+ if k == EK_COALESCE { check_temp_view(sc, ex.a, msg); check_temp_view(sc, ex.b, msg); return }
+ if k == EK_CATCH:
+  check_temp_view(sc, ex.a, msg)
+  for i..ex.c { ca = ctx.carms[ex.b + i]; _check_view_tail(sc, ca.b_s, ca.b_n, msg) }
+  return
+ if has_temp_view(sc, view, 0):
+  e = ctx.exprs[id]; emit_e122(sc, e.file, e.line, e.col, msg)
 
 pkg warn_projection(sc *SCtx, eid uint) uses alloc mem io:
  if !sc.warn_leaks || eid == NO || sc.dl.pend_seen.has(eid): return

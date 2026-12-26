@@ -4,29 +4,17 @@ import ast.*; import pool.*; import sigs.*
 pkg is_doc(t str) bool:
  str.starts_with(t, "///") && (t.len == 3 || t[3] != '/')
 
-strip_doc(raw str) str:
+pkg doc_body(raw str) str:
  t = str.trim_left(raw)
  if !is_doc(t): return ""
  rest = t[3..]
  if rest.len > 0 && rest[0] == ' ': rest = rest[1..]
- str.trim_right(rest)
+ rest
+
+strip_doc(raw str) str: str.trim_right(doc_body(raw))
 
 _is_doc_line(raw str) bool:
  is_doc(str.trim_left(raw))
-
-_emit_doc_range(src str, li const *LineIdx, st, en uint, sb *Buf) bool:
- while st < en && strip_doc(get_line(src, li, st)).len == 0: st++
- while en > st && strip_doc(get_line(src, li, en - 1)).len == 0: en--
- if st >= en: return false
- prev_blank = false
- for cur in st..en:
-  t = strip_doc(get_line(src, li, cur))
-  if t.len == 0:
-   if prev_blank: continue
-   prev_blank = true
-  else: prev_blank = false
-  sb.push(t); sb.push_byte('\n')
- true
 
 pkg start_line(src str, li const *LineIdx, ln uint, col uint=1) uint:
  // Only the first declaration on a line can own the preceding doc block.
@@ -39,7 +27,7 @@ pkg start_line(src str, li const *LineIdx, ln uint, col uint=1) uint:
 pkg emit_doc_above(src str, li const *LineIdx, ln, col uint, sb *Buf) bool uses alloc:
  st = start_line(src, li, ln, col)
  if st == ln: return false
- _emit_doc_range(src, li, st, ln, sb)
+ doc_fence.emit_range(src, li, st, ln, sb)
 
 _emit_mod_doc(src str, li *LineIdx, first_decl_line uint, sb *Buf) bool:
  if li.nlines == 0 || !_is_doc_line(get_line(src, li, 1)): return false
@@ -48,7 +36,7 @@ _emit_mod_doc(src str, li *LineIdx, first_decl_line uint, sb *Buf) bool:
   end++
  // If immediately attached to the first decl, leave it for that decl.
  if first_decl_line > 0 && end == first_decl_line: return false
- _emit_doc_range(src, li, 1, end, sb)
+ doc_fence.emit_range(src, li, 1, end, sb)
 
 fmt_fn_decl(sm *tys.Sema,mi uint,dl Decl,sb *Buf,only_pub bool=true) bool uses alloc mem:
  fd=sm.ctx.fndecls[dl.a]

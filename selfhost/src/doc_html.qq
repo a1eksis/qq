@@ -41,6 +41,7 @@ h3 code{font-weight:600;white-space:pre-wrap}
 p{margin:.5rem 0 0;white-space:pre-wrap}
 #empty{margin:1.8rem 0;color:var(--muted)}
 p code{background:var(--tint);padding:.1em .2em;border-radius:.2rem}
+pre{overflow:auto;padding:.75rem;background:var(--tint);border-radius:.4rem}
 section>p{margin-bottom:1.2rem}
 @media(max-width:44rem){
  header{display:block;padding:.6rem 0}
@@ -61,11 +62,10 @@ section>p{margin-bottom:1.2rem}
 ")
 
 // Delimiters close only on a matching run. Never interpret a comment as markup.
-_notes(out *Buf,text str) uses alloc:
- if text.len==0: return
+_paragraph(out *Buf,text str) uses alloc:
+ s=str.trim_right(text)
+ if s.len==0: return
  out.push("<p>")
- use clean=if str.index_of_byte(text,0)!=none: str.replace_all(text,"\0","\\0") else: Buf{}
- s=str.trim_right(if clean.len>0: clean.as_str() else: text)
  pos=0;start=0;open=0;width=0
  while pos<s.len:
   if width==0&&s[pos]=='\\'&&pos+1<s.len&&s[pos+1] in '`','\\':
@@ -84,6 +84,45 @@ _notes(out *Buf,text str) uses alloc:
    start=pos;width=0
  html.push_escaped(out,s[start..])
  out.push("</p>\n")
+
+_code_open(out *Buf,info str) uses alloc:
+ out.push("<pre><code")
+ if info.len>0:
+  end=0
+  while end<info.len&&!str.is_space(info[end]): end++
+  out.push(" class='language-")
+  html.push_escaped(out,info[..end])
+  out.push_byte('\'')
+ out.push_byte('>')
+
+_notes(out *Buf,text str) uses alloc:
+ if text.len==0: return
+ use clean=if str.index_of_byte(text,0)!=none: str.replace_all(text,"\0","\\0") else: Buf{}
+ s=if clean.len>0: clean.as_str() else: text
+ if !str.contains(s,"```")&&!str.contains(s,"~~~"):
+  _paragraph(out,s)
+  return
+ at=0; prose=0; fence=doc_fence.Fence{}
+ while at<s.len:
+  end=at+(str.index_of_byte(s[at..],'\n') ?? (s.len-at))
+  next=if end<s.len: end+1 else: end
+  line=s[at..end]
+  if fence.width>0:
+   if fence.closes(line):
+    out.push("</code></pre>\n");fence.width=0;prose=next
+    if prose<s.len&&s[prose]=='\n': prose++
+   else:
+    code,pad=fence.content(line)
+    if pad>0: out.push("   "[..pad])
+    html.push_escaped(out,code)
+    if end<s.len: out.push_byte('\n')
+  elif opened=doc_fence.opening(line):
+   _paragraph(out,s[prose..at])
+   _code_open(out,opened.info)
+   fence=opened
+  at=next
+ if fence.width>0: out.push("</code></pre>\n")
+ else: _paragraph(out,s[prose..])
 
 pkg section(out *Buf,mi uint,name str,std_mod bool,notes str) uses alloc:
  out.push(f"<section id='m{mi}'><h2><a href='#m{mi}'>")
@@ -117,8 +156,8 @@ const modules = Array.from(document.querySelectorAll('section'), section => {
   const link = section.querySelector('h2 a').cloneNode(true)
   nav.append(link)
   const name = link.textContent.toLowerCase()
-  const intro = section.querySelector(':scope > p')
-  const summary = name + (intro ? ' ' + intro.textContent.toLowerCase() : '')
+  const notes = Array.from(section.querySelectorAll(':scope > p, :scope > pre'), block => block.textContent)
+  const summary = (name + ' ' + notes.join(' ')).toLowerCase()
   const rows = Array.from(section.querySelectorAll('article'), row => {
     const symbol = row.id.slice(section.id.length + 1)
     const text = name + '.' + symbol.toLowerCase() + ' ' + row.textContent.toLowerCase()

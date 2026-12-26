@@ -21,6 +21,69 @@ def page(source: str) -> ElementTree.Element:
     return main
 
 
+def check_fences(doc, seed: Path, std: Path, tmp: Path):
+    src = tmp / "examples.qq"
+    src.write_bytes('''/// Module introduction.
+///
+/// ````text's
+/// ```
+/// ```` keep this line
+/// ````
+///
+/// Module phrase after the example.
+
+/// Before `one`.
+///
+/// ````qq test
+/// test "parse":
+///  assert(r"```<tag>&" != "")\x20\x20
+///
+///
+///  assert(2 == 2)
+/// ````
+///
+///   ~~~text
+///   ```
+///     indented
+/// \tpartial tab
+///  \tpartial tab after a space
+///   \tliteral tab
+///   ~~~~
+///
+///   After `two`.
+example() uint: 2
+
+/// ~~~text
+/// The comment ends here.
+cut_off() uint: 1
+last_example() uint: 3
+'''.replace("\n", "\r\n").encode())
+    html = doc("--html", "--no-deps", str(src))
+    main = page(html)
+    blocks = main.findall(".//article/pre/code")
+    example = 'test "parse":\n assert(r"```<tag>&" != "")' + "  \n\n\n assert(2 == 2)\n"
+    rendered = [(block.attrib, block.text) for block in blocks]
+    assert rendered == [
+        ({"class": "language-qq"}, example),
+        ({"class": "language-text"}, "```\n  indented\n  partial tab\n  partial tab after a space\n\tliteral tab\n"),
+        ({"class": "language-text"}, "The comment ends here.\n"),
+    ], rendered
+    module_block = main.find(".//section/pre/code")
+    assert module_block.attrib == {"class": "language-text's"} and module_block.text == "```\n```` keep this line\n"
+    assert [p.text for p in main.findall("./section/p")] == [
+        "Module introduction.", "Module phrase after the example.",
+    ]
+    assert [code.text for code in main.findall(".//article/p/code")] == ["one", "two"]
+    assert main.findall(".//article/p")[-1].text == "  After "
+    markdown = doc("--no-deps", str(src))
+    assert ("~~~text\n  ```\n    indented\n\tpartial tab\n \tpartial tab after a space\n  \tliteral tab\n  ~~~~"
+            in markdown)
+    assert example in markdown
+    assert "The comment ends here.\n~~~\n\n### `last_example() uint`" in markdown
+    stage0 = run(seed, std, "doc", "--html", "--no-deps", str(src))
+    assert stage0.returncode == 0 and stage0.stdout == html, stage0
+
+
 def check(qq: Path, qqc: Path, std: Path, tmp: Path):
     def doc(*args: str) -> str:
         result = run(qq, std, "doc", *args)
@@ -82,6 +145,7 @@ test "not in API": assert(inspect())
     assert [e.text for e in page(combined).findall(".//h3/a/code")] == sigs + ["other() uint"]
     failed = run(qq, std, "doc", "--html", "-o", str(target), str(tmp / "missing.qq"))
     assert failed.returncode != 0 and target.read_bytes() == saved
+    check_fences(doc, seed, std, tmp)
 
 
 if __name__ == "__main__":

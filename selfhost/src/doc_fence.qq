@@ -1,0 +1,52 @@
+/// Fenced code blocks in documentation comments.
+import sigs.*
+
+pkg struct Fence: width,indent uint, delimiter byte, info str
+
+_marker(line str) ?Fence:
+ indent=0
+ while indent<line.len&&line[indent]==' '&&indent<4: indent++
+ if indent==4||indent==line.len: return none
+ delimiter=line[indent]
+ if !(delimiter in '`','~'): return none
+ end=indent+1
+ while end<line.len&&line[end]==delimiter: end++
+ if end-indent<3: return none
+ Fence{width=end-indent =indent =delimiter info=str.trim(line[end..])}
+
+pkg opening(line str) ?Fence:
+ f=_marker(line) else return none
+ if f.delimiter=='`'&&str.index_of_byte(f.info,'`')!=none: return none
+ f
+
+pkg Fence.closes(line str) bool:
+ end=_marker(line) else return false
+ end.delimiter==delimiter&&end.width>=width&&end.info.len==0
+
+pkg Fence.content(line str) (str,uint):
+ cut=0
+ while cut<indent&&cut<line.len&&line[cut]==' ': cut++
+ // With at most three spaces to strip, a partial tab ends at column four.
+ if cut<indent&&cut<line.len&&line[cut]=='\t': return (line[cut+1..],4-indent)
+ (line[cut..],0)
+
+// Collapse blank lines in prose while keeping code lines intact.
+pkg emit_range(src str,li const *LineIdx,st,en uint,sb *Buf) bool:
+ seen=false; blank=false; fence=Fence{}
+ for ln in st..en:
+  raw=doc.doc_body(get_line(src,li,ln))
+  if fence.width>0:
+   sb.push(raw);sb.push_byte('\n')
+   if fence.closes(raw): fence.width=0
+   continue
+  line=str.trim_right(raw)
+  if line.len==0 { blank=seen;continue }
+  if blank { sb.push_byte('\n');blank=false }
+  if opened=opening(line): fence=opened
+  sb.push(line);sb.push_byte('\n')
+  seen=true
+ // The next declaration starts a new documentation block.
+ if fence.width>0:
+  for _i..fence.width: sb.push_byte(fence.delimiter)
+  sb.push_byte('\n')
+ seen

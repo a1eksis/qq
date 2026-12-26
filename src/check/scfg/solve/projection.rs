@@ -237,6 +237,48 @@ pub(super) fn carry_backing(c: &Checked, cfg: &Scfg, st: &mut State, op: ScfgOp,
     }
 }
 
+fn allocation_type(c: &Checked, eid: u32) -> Option<crate::types::TyId> {
+    let (Expr::Trust { body, .. }, _) = c.program.arena.exprs.get(eid as usize)? else { return None };
+    let [sid] = body.as_slice() else { return None };
+    let crate::ast::Stmt::Expr(cast) = *c.program.arena.get_stmt(*sid).0 else { return None };
+    let Expr::Cast { inner, .. } = *c.program.arena.get_expr(cast).0 else { return None };
+    let ty = c.ty_of(cast);
+    (matches!(c.types.get(ty), Ty::Ptr { .. }) && c.ty_of(ExprId(eid)) == ty
+        && matches!(super::super::summary::resolved_call(c, inner.0),
+            Some(ExprRes::Builtin(Builtin::Rt(crate::mir::RuntimeFn::Alloc))))).then_some(ty)
+}
+
+// An address into a fresh allocation outlives the local pointer slot. Keep the
+// ordinary loan for mutation checks and require one stable typed definition.
+pub(super) fn heap_field(c: &Checked, cfg: &Scfg, st: &State, facts: &Facts, d: Dep) -> bool {
+    let root = root_only(d.target);
+    if !d.address || d.kind != 1 || d.conditional || d.generation != 0 || d.storage.is_some()
+        || root_kind(root) != SC_ROOT_LOCAL || d.target == root || d.target & (1 << 52) != 0
+        || st.deps.iter().any(|e| overlap(e.place, d.target)) { return false; }
+    let (mut ptr, mut field, mut touched) = (None, None, false);
+    for op in &cfg.ops {
+        let dst = place_key(cfg, op.dst);
+        let key = place_key(cfg, op.place);
+        if op.kind == SC_SWAP && (root_key(cfg, op.src) == root || root_key(cfg, op.place) == root) { return false; }
+        if op.kind == SC_BORROW && key == root { return false; }
+        if dst == root {
+            if ptr.is_some() || op.block != cfg.entry || !matches!(op.kind, SC_ASSIGN | SC_COPY) { return false; }
+            ptr = allocation_type(c, op.origin_expr);
+            if ptr.is_none() { return false; }
+        } else if overlap(dst, d.target) { touched = true; }
+        if key == root || !overlap(key, d.target) || op.kind == SC_COPY { continue; }
+        if op.kind != SC_BORROW || op.span != d.origin || key != d.target { touched = true; continue; }
+        let Some((Expr::AddrOf(inner), _)) = c.program.arena.exprs.get(op.origin_expr as usize) else { return false };
+        let Expr::Field { base, .. } = *c.program.arena.get_expr(*inner).0 else { return false };
+        if cfg.places[op.place as usize].projection_len != 1 || !matches!(c.expr_res.get(&base), Some(ExprRes::Local(_)))
+            || Some(c.ty_of(base)) != ptr { return false; }
+        field = Some(c.ty_of(*inner));
+    }
+    // A fresh uninitialized slot has no payload loan until it is used.
+    field.is_some_and(|ty| !facts.escape(ty) || (!touched && matches!(*c.types.get(ty), Ty::Struct(s)
+        if super::super::is_uninit_struct(&c.types, &c.program.modules, s))))
+}
+
 pub(super) fn drop_value(cfg: &Scfg, st: &mut State, op: ScfgOp, emit_it: bool, out: &mut Vec<Diag>) {
     if op.place == SC_NO { return; }
     let k = if op.subkind == 2 { place_key(cfg, op.place) } else { root_key(cfg, op.place) };

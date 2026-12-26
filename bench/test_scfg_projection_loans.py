@@ -104,6 +104,33 @@ f(p,q *R) uint:
 
 
 def prefix_cases():
+    # A pointer slot is local even when the record it addresses is allocated.
+    job = """struct Job: result uint
+struct Ticket: box *byte, result *uint
+ticket(flag bool) Ticket uses alloc:
+ j=trust { alloc(Job.size) as *Job }
+ j.result=7
+"""
+    ticket = " Ticket{box=trust { j as *byte } result=&j.result}\n"
+    yield "heap_field", job + ticket, []
+    yield "heap_slot", job.replace("result *uint", "result **Job") + ticket.replace("&j.result", "&j"), [
+        ("E122", (3, 1), (6, 41), (3, 1))]
+    yield "heap_rebound", job + " tmp Job\n if flag: j=&tmp\n" + ticket, [
+        ("E122", (3, 1), (7, 13), (3, 1))]
+    yield "heap_mutated", job + " field=&j.result\n j.result=8\n" + ticket.replace("&j.result", "field"), [
+        ("E130", (8, 41), (6, 8), (7, 2)), ("E130", (3, 1), (6, 8), (7, 2)), ("E122", (3, 1), (6, 8), (3, 1))]
+
+    # The result slot can hold a pointer. Only the untouched slot has no payload.
+    slot = """import std/mem
+struct Job: result mem.Uninit<*uint>
+struct Ticket: box *byte, result *mem.Uninit<*uint>
+ticket() Ticket uses alloc:
+ j=trust { alloc(Job.size) as *Job }
+"""
+    yield "heap_uninit", slot + ticket, []
+    yield "heap_written", slot + " x=7\n j.result.write(&x)\n" + ticket, [
+        ("E122", (4, 1), (8, 41), (4, 1))]
+
     header = """struct R: n uint
 R.close(): _=n
 struct Pair: left,right R

@@ -470,7 +470,7 @@ fn transfer(c: &Checked, cfg: &Scfg, st: &mut State, sum: &Summary, op: ScfgOp, 
                     check_descendant_read(cfg, st, sk, op.span, emit_it, out);
                     if emit_it && st.trust == 0 {
                         for d in st.source_deps(sk) {
-                            if d.escapes(sk) || assign::frame_array(c, cfg, d) {
+                            if (d.escapes(sk) && !projection::heap_field(c, cfg, st, facts, *d)) || assign::frame_array(c, cfg, d) {
                                 emit(out, diag(DIAG_ESCAPE, cfg, d.target, op.span, d.origin, op.span));
                                 break;
                             }

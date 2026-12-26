@@ -37,9 +37,10 @@ impl Checker<'_> {
         // Implicit receivers or callee effects can supply a conflict without a source operand.
         if groups.last().is_some_and(|g| g.call_global) { return None; }
         let Expr::Call { callee, args, .. } = arena.get_expr(id).0 else { return None };
+        let res = self.expr_res.get(&id);
         let recv = match groups.len().checked_sub(args.len())? {
             0 => None,
-            1 => Some(match self.expr_res.get(&id) {
+            1 => Some(match res {
                 Some(ExprRes::MethodCall { recv, .. } | ExprRes::IfaceCall { recv, .. }) => *recv,
                 None | Some(ExprRes::Local(_)) if self.is_ty(*callee, |ty| matches!(ty, Ty::Closure { .. })) => *callee,
                 _ => return None,
@@ -48,9 +49,19 @@ impl Checker<'_> {
         };
         let mut operands = recv.into_iter().chain(args.iter().map(|a| a.value)).filter(|&e| !literal(arena, e));
         let (first, second) = (operands.next()?, operands.next()?);
-        let (first, second) = if operands.next().is_none() { (first, second) } else {
+        // Operand zero is the written receiver.
+        let (first, second) = if operands.next().is_none() {
+            (first, second)
+        } else if pair == Some((1, 2)) && let [a, b] = args.as_slice()
+            && matches!(res, Some(ExprRes::MethodCall { .. }))
+            && matches!(arena.get_expr(*callee).0, Expr::Field { base, .. } if recv == Some(*base))
+            && [a, b].iter().all(|arg| matches!(arena.get_expr(arg.value).0, Expr::Slice { .. }))
+            && groups.iter().all(|g| g.mutations.is_empty() && g.arenas.is_empty())
+        {
+            (a.value, b.value)
+        } else {
             // Only ordinary calls with a unique repeated local address get extra sites.
-            if recv.is_some() || !matches!(self.expr_res.get(&id), Some(ExprRes::Fn(_))) { return None; }
+            if recv.is_some() || !matches!(res, Some(ExprRes::Fn(_))) { return None; }
             self.unique_direct_args(arena, args, sc, pair?)?
         };
         let first = arena.get_expr(first).1;

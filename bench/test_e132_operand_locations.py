@@ -17,6 +17,9 @@ SET3 = "set(a,b,c *uint):\n *a=1\n *b=2\n *c=3\nf():\n x=1\n y=2\n"
 SET3_DEFAULT = "set(a,b,c *uint,n uint=1+2):\n *a=n\n *b=n\n *c=n\nf():\n x=1\n y=2\n"
 FSTRING = ('import std/str\ntouch(b *str.Buf) uint uses alloc:\n b.push("q")\n b.len\n'
            'f() uses alloc:\n b=str.buf_from("x")\n')
+SLICE_METHOD = ('struct Counter: n uint\n'
+                'Counter.mix(dst []uint,src const []uint,k uint=1) { n++; dst[0]+=src[0]+n+k }\n')
+SLICE_CALL = SLICE_METHOD + 'run(a []uint,m uint):\n c=Counter{}\n'
 ARENA_MIXED = (
     'import std/mem\nconsume(s str,p *mem.Arena,a,b *uint) uses alloc:\n _=s.len\n p.reset()\n'
     ' *a=1\n *b=2\nf() uses alloc:\n use pool=mem.arena_new(32)\n s=pool.dup("view") ?? ""\n x=1\n'
@@ -55,6 +58,16 @@ CASES = (
          "set3(a *uint,n uint,b *uint):\n *a=n\n *b=n\nf():\n x=1\n set3(&x,4,&x)\n",
          "x", (6, 12), (6, 7)),
     Case("explicit_receiver", RECEIVER + " b.push(\n  b.as_str())\n", "b", (5, 3), (4, 2)),
+    Case("method_slice_source_first", SLICE_CALL + " c.mix(src=a[..m],dst=a[..m])\n", "a", (5, 23), (5, 12)),
+    Case("method_slice_destination_first", SLICE_CALL + " c.mix(dst=a[..m],src=a[..m])\n", "a", (5, 23), (5, 12)),
+    Case("method_disjoint_slices", SLICE_CALL + " c.mix(src=a[m..],dst=a[..m])\n"),
+    Case("method_slice_receiver_conflict",
+         "struct Holder: data bytes\nHolder.mix(x,y bytes): data[0]+=x[0]+y[0]\n"
+         "run(a,b bytes,m uint):\n h=Holder{a}\n h.mix(a[..m],b[..m])\n", "a", (5, 2)),
+    Case("method_slice_implicit_receiver",
+         SLICE_METHOD + "Counter.run(a []uint,m uint): mix(src=a[..m],dst=a[..m])\n", "a", (3, 31)),
+    Case("method_slice_mutating_bound", "step(p *uint) uint { *p+=1; *p }\n" + SLICE_CALL
+         + " c.mix(src=a[..step(&m)],dst=a[..m])\n", "a", (6, 2)),
     Case("omitted_computed_default", DEFAULT + " set(&x,&x)\n", "x", (6, 9), (6, 6)),
     Case("explicit_computed_operand", DEFAULT + " set(&x,&x,1+2)\n", "x", (6, 2)),
     Case("ambiguous_pair",

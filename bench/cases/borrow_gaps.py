@@ -84,6 +84,145 @@ f3() uses alloc { h = HB{s="ok"}; set_b(&h, mk_b().as_str()); _ = h.s.len }
 f4() uses alloc { a = [1]; h = HS{s=a[..]}; h.s = mk_v()[..]; _ = h.s[0] }
 """, min_count=4, selfhost_strict=True),
 
+    Case("retaining_call_origin_reordered", "temporal", "check", "err:E122", """remember(x []str,y bytes): x[0]=y as str
+run(dst []str):
+ local byte[4]
+ remember(
+  y=local[..]
+  x=dst[..])
+""",
+         must_contain=(":4:2: error[E122]: cannot store reference to local stack variable "
+                       "into dereferenced parameter (dangling pointer)",
+                       ":5:5: note: reference to local data comes from here"),
+         selfhost_strict=True),
+
+    Case("retaining_call_origin_positional", "temporal", "check", "err:E122", """keep(dst **uint,x *uint): *dst=x
+f(dst **uint):
+ n=1
+ keep(
+  dst,
+  &n)
+""",
+         must_contain=(":4:2: error[E122]: cannot store reference to local stack variable "
+                       "into dereferenced parameter (dangling pointer)",
+                       ":6:3: note: reference to local data comes from here"),
+         selfhost_strict=True),
+
+    Case("retaining_call_origin_repeated_source", "temporal", "check", "err:E122", """remember(dst1,dst2 []str,x bytes) { dst1[0]=x as str; dst2[0]=x as str }
+run(first,second []str):
+ a byte[4]
+ remember(
+  dst1=first[..]
+  dst2=second[..]
+  x=a[..])
+""",
+         must_contain=(":7:5: note: reference to local data comes from here",),
+         selfhost_strict=True),
+
+    Case("retaining_call_origin_local_destination", "temporal", "check", "err:E122", """remember(dst1,dst2 []str,x,y bytes) { dst1[0]=x as str; dst2[0]=y as str }
+run(out []str):
+ a byte[4]
+ b byte[4]
+ local str[1]
+ remember(
+  dst1=out[..]
+  dst2=local[..]
+  x=a[..]
+  y=b[..])
+""",
+         must_contain=(":9:5: note: reference to local data comes from here",),
+         selfhost_strict=True),
+
+    Case("retaining_call_origin_method_argument", "temporal", "check", "err:E122", """struct Record: p ?*uint
+Record.remember(p *uint): self.p=p
+run(dst *Record):
+ local=1
+ dst.remember(
+  &local)
+""",
+         must_contain=(":6:3: note: reference to local data comes from here",),
+         selfhost_strict=True),
+
+    Case("retaining_call_origin_method_receiver", "temporal", "check", "err:E122", """struct Record: n uint
+Record.remember(dst **uint): *dst=&n
+run(dst **uint):
+ local=Record{n=1}
+ (local
+  ).remember(dst)
+""",
+         must_contain=(":5:3: note: reference to local data comes from here",),
+         selfhost_strict=True),
+
+    Case("retaining_call_origin_ambiguous", "temporal", "check", "err:E122", """remember(dst1,dst2 []str,x,y bytes) { dst1[0]=x as str; dst2[0]=y as str }
+run(first,second []str):
+ a byte[4]
+ b byte[4]
+ remember(
+  dst1=first[..]
+  dst2=second[..]
+  x=a[..]
+  y=b[..])
+""",
+         must_not_contain_re=r"reference to local data comes from here|(?s:error\[E122\].*error\[E122\])",
+         selfhost_strict=True),
+
+    Case("retaining_call_origin_ambiguous_method", "temporal", "check", "err:E122", """struct Record: p ?*uint
+Record.remember(dst **uint, x *uint, y *uint) { self.p=x; *dst=y }
+run(h *Record,dst **uint):
+ n=1
+ m=2
+ h.remember(
+  dst=dst
+  x=&n
+  y=&m)
+""",
+         must_not_contain_re=r"reference to local data comes from here|(?s:error\[E122\].*error\[E122\])",
+         selfhost_strict=True),
+
+    Case("retaining_call_origin_ambiguous_loop", "temporal", "check", "err:E122", """remember(dst1,dst2 []str,x,y bytes) { dst1[0]=x as str; dst2[0]=y as str }
+run(first,second []str, backing bytes):
+ a byte[4]
+ b byte[4]
+ b_view = backing
+ for i..2:
+  remember(
+   dst1=first[..]
+   dst2=second[..]
+   x=a[..]
+   y=b_view)
+  b_view=b[..]
+""",
+         must_not_contain_re=r"reference to local data comes from here|(?s:error\[E122\].*error\[E122\])",
+         allow_extra=("E132",), selfhost_strict=True),
+
+    Case("retaining_call_origin_ambiguous_defer", "temporal", "check", "err:E122", """keep(a,b **uint,x,y *uint) { *a=x; *b=y }
+run(first,second **uint, backing *uint, fast bool):
+ n=1
+ m=2
+ y_view=backing
+ defer:
+  keep(
+   a=first
+   b=second
+   x=&n
+   y=y_view)
+ if fast: return
+ y_view=&m
+""",
+         must_not_contain_re=r"reference to local data comes from here|(?s:error\[E122\].*error\[E122\])",
+         selfhost_strict=True),
+
+    Case("retaining_call_origin_known_global", "temporal", "check", "err:E122", """mut Saved ?*uint
+keep(dst **uint,x *uint) uses state { *dst=x; Saved=x }
+f(dst **uint) uses state:
+ n=1
+ keep(
+  dst=dst
+  x=&n)
+""",
+         must_contain=("call may store a local reference in a global", ":7:5: note: argument 2 borrows local data"),
+         selfhost_strict=True),
+
     # Gap 6: Identity-cast receiver mutates in place without copying and invalidates borrows.
     Case("identity_cast_recv_mut_ok", "temporal", "run", "pass", """import std/vec
 struct Box: v vec.Vec<uint>

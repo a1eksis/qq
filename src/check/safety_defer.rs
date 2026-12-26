@@ -22,7 +22,7 @@ pub(super) enum Cleanup {
 
 pub(super) fn new_sctx(esc_ret: bool, fn_has_mem: bool, skip_send: bool) -> SCtx {
     SCtx {
-        splits: Default::default(),
+        splits: Default::default(), retaining_call: Default::default(),
         auto: Default::default(), decl_vids: FxMap::default(), vid_name: Vec::new(), glob_names: Vec::new(), vid_ty: Vec::new(), scopes: vec![FxMap::default()],
         self_vid: None, cap_vids: Vec::new(), params: FxMap::default(), with_roots: FxMap::default(),
         cur_global: None, esc_ret, in_trust: false, fn_has_mem, skip_send,

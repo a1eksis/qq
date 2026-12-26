@@ -426,6 +426,7 @@ _safety_call(sc *SCtx, id uint, st *State, keep_result bool) bool uses alloc mem
   if sm.einfo[id].rk == RK_PUSH_FSTR:
    pf2 = sm.einfo[id].r2; pf3 = sm.einfo[id].r3
    safety_glob.invalidate_globals(sc, st, sc.sum.globals.fn_mut_mask(pf2) | (if pf3 != NO: sc.sum.globals.fn_mut_mask(pf3) else: 0), NO, key, fi, ln, col)
+  retaining ?safety_retaining.Mark=none; if need_own && (any_esc || recv_is_local): retaining=safety_retaining.begin(sc, fi, ln, col)
   if eival > 0:
    update ?safety_projection.Rebind=none
    if outputs && rk==RK_FN && eival==2:
@@ -449,7 +450,7 @@ _safety_call(sc *SCtx, id uint, st *State, keep_result bool) bool uses alloc mem
       if ae: safety_names.global_escape(sc,id,av,ai,"call")
       elif sm.globals.len > 0 { use gow = safety_borrow.expr_owners(sc, av, st); safety_glob.check_global_view_escape(sc, &gow, fi, ln, col) }
      if can_st && sc.sum.stores_into(fid, 0, pi + 1):
-      if ae: safety_index.taint_escape_arg(sc, st, rv, fi, ln, col)
+      if ae: safety_retaining.taint(sc, st, rv, av, fi, ln, col)
       safety_borrow.check_temp_view(sc, av)
       is_c = safety_flags.is_cell_method(sm, fid, "set") || safety_flags.is_cell_method(sm, fid, "replace"); safety_intra.record_store(sc, rv, av, !is_c && sc.sum.stores_only_arena(fid, 0, pi + 1), !is_c, st)
       if need_own: safety_pointee.retain_recv(sc,st,id,rv,rvid,av,om+ai,sc.sum.stores_only_arena(fid,0,pi+1))
@@ -457,6 +458,7 @@ _safety_call(sc *SCtx, id uint, st *State, keep_result bool) bool uses alloc mem
    if outputs: safety_projection.taint_mut_args(sc, id, fid, rv, recv_is_local, am, &aes, om, st)
    if binding=update: safety_projection.apply_rebind(sc,st,binding)
   safety_glob.apply_out_globals(sc, id, fid, rv, ed, eival, st); safety_self_store.apply_call(sc, id, fid, rv, ed, eival, fi, ln, col, st); safety_intra.apply_call(sc, id, fid, rv, ed, eival, fi, ln, col, st)
+  if mark=retaining: safety_retaining.finish(sc, mark, id, fid, rv)
  elif rk == RK_IFACE_CALL:
   ret = safety_arena.safety_iface_call(sc, safety_arena.ICallMeta{id=id a=ce_a b=r1 c=r2 am=am key=key fi=fi ln=ln col=col any_esc=any_esc resc=resc}, &aes, om, st)
  elif rk == RK_EXTERN:

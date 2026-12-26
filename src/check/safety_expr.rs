@@ -1,4 +1,5 @@
 use super::{collect::Checker, fx::*};
+use super::safety::projection::retaining_args::RetainingCall;
 use super::safety_state::*;
 use super::safety_sum::*;
 use super::safety_util::*;
@@ -400,6 +401,7 @@ impl Checker<'_> {
         self.invalidate_globals(sc, st, sum.globals.fn_mut_mask(func), None, key, span);
         if args.len() > 1 && recv.is_none() { self.apply_setter(arena, id, func, sum, sc, st); }
         let before = self.diags.items.len();
+        let retaining = (!arg_owns.is_empty()).then(|| std::mem::replace(&mut sc.retaining_call, RetainingCall::new(span)));
         if recv.is_none() && arg_owns.len() > 1 { self.taint_mut_ptr_args(arena, id, func, None, args, ord, arg_escs, arg_owns, span, sum, sc, st); }
         let ptr_reports = before..self.diags.items.len();
         if let Some(r) = rebind {
@@ -437,7 +439,7 @@ impl Checker<'_> {
                 }
             }
             if let Some((rv_e, rvid, can_st, _, _)) = recv && can_st && sum.stores_into(func, 0, pi + 1) {
-                if ae { self.taint_escape_arg(arena, rv_e, span, sum, sc, st); }
+                if ae { self.taint_retaining_arg(arena, rv_e, args[ai].value, span, sum, sc, st); }
                 self.check_temporary_view(arena, args[ai].value, sum, sc);
                 let is_cell = self.is_cell_method(func, "set") || self.is_cell_method(func, "replace");
                 let ao = !is_cell && sum.fn_stores_arena[func.0 as usize].first().is_some_and(|r| r & (1u64 << (pi + 1).min(63)) != 0);
@@ -457,6 +459,7 @@ impl Checker<'_> {
         self.apply_out_globals(arena, func, recv.map(|r| r.0), args, ord, sum, sc, st);
         self.apply_call_self_stores(arena, func, recv.map(|r| r.0), args, ord, span, sum, sc, st);
         self.apply_call_intra(arena, id, func, recv.map(|r| r.0), args, ord, span, sum, sc, st);
+        if let Some(prev) = retaining { self.finish_retaining_call(arena, (id, func, before), sum, sc, prev); }
         ret_esc
     }
     #[allow(clippy::too_many_arguments)]

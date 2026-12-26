@@ -1,0 +1,56 @@
+import ast.*; import safety_state.*
+
+struct Call:
+ loc SourceLoc
+ current, source uint
+ ambiguous bool
+
+struct Mark: prior Call, first uint, quiet bool
+
+begin(sc *SCtx, fi, ln, col uint) Mark uses mem:
+ ctx = sc.sm.ctx
+ mark = Mark{prior=sc.retaining_call first=ctx.diags.len quiet=ctx.quiet}
+ sc.retaining_call = Call{loc=SourceLoc{fi ln col} current=NO source=NO}
+ ctx.quiet = true
+ mark
+
+// A second source can reach the same error even when the call site is deduplicated.
+record(call *Call, fi, ln, col uint) uint:
+ loc = call.loc
+ if loc.line!=0 && loc.file==fi && loc.line==ln && loc.col==col:
+  if call.current==NO || (call.source!=NO && call.source!=call.current): call.ambiguous = true
+  else: call.source = call.current
+ (fi << 36) ^ (ln << 12) ^ col
+
+taint(sc *SCtx, st *State, dest, src, fi, ln, col uint) uses alloc mem io:
+ sc.retaining_call.current = src
+ safety_index.taint_escape_arg(sc, st, dest, fi, ln, col)
+ sc.retaining_call.current = NO
+
+// Loop and defer analysis can revisit a call with different argument origins.
+_other_source(sc *SCtx, id, fid, rv, src uint) bool:
+ c = sc.sm.ctx.exprs[id]; n = c.ival + (if rv!=NO: 1 else: 0)
+ self_slots = if fid<sc.sum.self_stores.fn_slots.len: sc.sum.self_stores.fn_slots[fid] else: 0
+ for i..n:
+  actual = if i==c.ival: rv else: sc.sm.ctx.cargs[c.d+i].val
+  if actual==src: continue
+  slot = if i==c.ival: 0 else: safety_util.arg_to_param(sc.sm,id,i)+1
+  if sc.sum.stores_to_global(fid,slot) || (slot<64 && (self_slots&(1<<slot))!=0): return true
+  for j..n:
+   if i==j: continue
+   dst = if j==c.ival: 0 else: safety_util.arg_to_param(sc.sm,id,j)+1
+   if sc.sum.stores_into(fid,dst,slot): return true
+ false
+
+finish(sc *SCtx, mark Mark, id, fid, rv uint) uses alloc mem io:
+ ctx = sc.sm.ctx
+ call = sc.retaining_call; sc.retaining_call = mark.prior; ctx.quiet = mark.quiet
+ loc = call.loc
+ for i in mark.first..ctx.diags.len:
+  d = &ctx.diags[i]
+  matching_source = !call.ambiguous && call.source!=NO && d.code=="E122" && d.file==loc.file && d.line==loc.line && d.col==loc.col && d.origin.line==0
+  if matching_source && ((sc.cloop==0 && sc.defer_base==0) || !_other_source(sc,id,fid,rv,call.source)):
+   src = ctx.exprs[call.source]
+   d.origin = SourceLoc{src.file src.line src.col}
+   d.origin_reason = "reference to local data comes from here"
+  if !ctx.quiet: print_diag(ctx, *d)

@@ -1,0 +1,75 @@
+import x64_asm.*
+import x64_opt2: raw_rw
+
+INDEX_TRAP byte = 1
+_WINDOW = 12
+_FLAGS = (1 as uint) << 16
+
+pkg add_conditional_trap(a *Asm, p, code, cc uint, release bool) uses alloc:
+ if release && code == 5 && cc == CC_AE && a.in_fn && a.ins.len > 0:
+  i = a.ins.len - 1
+  if a.ins[i].kind == XI_JTRAP && (a.ins[i].off as uint) + 2 == p: a.ins[i].r2 = INDEX_TRAP
+ a.add_fix(FX_TRAP, p, code)
+
+_compare(x const *XInsn) bool: x.kind == XI_ALU_RR && (x.sz as uint) == ALU_CMP
+_trap(x const *XInsn) bool: x.kind == XI_JTRAP && (x.r1 as uint) == CC_AE && x.r2 == INDEX_TRAP
+
+_move(x const *XInsn) bool:
+ (x.kind in XI_MOV_RR,XI_MOV32,XI_MOVZX8,XI_LOAD,XI_LOAD_S,XI_LEA,XI_LEA_IDX,XI_LEA_RIP) || (x.kind == XI_MOV_RI && x.sz != 1)
+
+_full_flags(x const *XInsn) bool:
+ (x.kind in XI_ALU_RR,XI_ALU_RI) && (x.sz as uint) in ALU_ADD,ALU_SUB,ALU_CMP
+
+// Recognize one indexed byte load. Keep opaque raw instructions and stores
+// out of the gap between the two comparisons.
+_byte_load(cp const *byte, x const *XInsn, operands uint) bool uses mem:
+ off = x.off as uint; n = x.len as uint
+ if n != 4 && n != 5: return false
+ b = cp[off]; rex = if b >= 0x40 && b <= 0x4f: 1 else: 0
+ if n != rex + 4 || cp[off+rex] != 0x0f || cp[off+rex+1] != 0xb6 || (cp[off+rex+2] & 0xc7) != 4: return false
+ rd, wr, _ = raw_rw(cp, off, n)
+ (rd & _FLAGS) == 0 && wr != 0 && (wr & operands) == 0
+
+_flags_overwritten(cp const *byte, ip const *XInsn, tgt const *byte, m, start uint) bool uses mem:
+ limit = if m-start < _WINDOW: m else: start+_WINDOW
+ for i in start..limit:
+  if tgt[i] != 0: return false
+  x = &ip[i]; k = x.kind
+  if _full_flags(x): return true
+  if k == XI_DEAD || _move(x) || k == XI_STORE || k == XI_STORE_I: continue
+  if k != XI_RAW: return false
+  rd, wr, _ = raw_rw(cp, x.off as uint, x.len as uint)
+  if ((rd | wr) & _FLAGS) != 0: return false
+ false
+
+_repeat(cp const *byte, ip const *XInsn, tgt const *byte, m, first uint) uint uses mem:
+ a = &ip[first]; operands = (1 << (a.r1 as uint)) | (1 << (a.r2 as uint))
+ limit = if m-first < _WINDOW: m else: first+_WINDOW
+ skip = m+1
+ for i in first+2..limit:
+  if tgt[i] != 0: break
+  x = &ip[i]; k = x.kind
+  if k == XI_DEAD: continue
+  if _compare(x) && i+1 < m && _trap(&ip[i+1]):
+   if tgt[i+1] == 0 && a.r1 == x.r1 && a.r2 == x.r2 && (skip <= first || skip > i+1) && _flags_overwritten(cp, ip, tgt, m, i+2): return i
+   break
+  if k == XI_JCC32 || k == XI_JCC8:
+   to = x.aux as uint
+   if skip != m+1 || !((x.r1 as uint) in CC_E,CC_NE) || to > m || tgt[to] == 0: break
+   skip = to
+  elif k == XI_RAW:
+   if !_byte_load(cp, x, operands): break
+  elif !(_move(x) || _full_flags(x) || k == XI_TEST) || (xinsn_writes(x) & operands) != 0: break
+ m
+
+// A successful first trap comparison proves the same unsigned relation on
+// the uninterrupted fallthrough. A branch may leave that path entirely.
+pkg remove_repeats(cp const *byte, ip *XInsn, m uint, tgt const *byte) bool uses mem:
+ changed = false
+ for i..m:
+  if !_compare(&ip[i]) || i+1 >= m || tgt[i+1] != 0 || !_trap(&ip[i+1]): continue
+  j = _repeat(cp, ip, tgt, m, i)
+  if j == m: continue
+  for k in j..j+2 { ip[k].kind = XI_DEAD; ip[k].len = 0; ip[k].mod = 1 }
+  changed = true
+ changed

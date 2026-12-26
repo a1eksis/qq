@@ -1,0 +1,42 @@
+import x64_asm.*
+import x64_bounds: INDEX_TRAP
+import x64_opt2: peep_ext
+
+_cmp() XInsn: XInsn{kind=XI_ALU_RR r1=RBX as byte r2=R13 as byte sz=ALU_CMP as byte len=3}
+_trap() XInsn: XInsn{kind=XI_JTRAP r1=CC_AE as byte r2=INDEX_TRAP len=6}
+
+// This shape contains an indexed byte load, an exit and a redundant guard.
+// The store and following load keep flags live until the addition.
+_probe(which uint) uses mem:
+ ins XInsn[10] = [
+  _cmp(),_trap(),XInsn{kind=XI_RAW len=5},XInsn{kind=XI_TEST r1=R12 as byte r2=R12 as byte},
+  XInsn{kind=XI_JCC32 r1=CC_E as byte aux=10},_cmp(),_trap(),XInsn{kind=XI_RAW off=5 len=5},
+  XInsn{kind=XI_LOAD r1=RAX as byte r2=RBP as byte},XInsn{kind=XI_ALU_RR sz=ALU_ADD as byte}
+ ]
+ code byte[10] = [0x45,0x0f,0xb6,0x24,0x1e,0x41,0xc6,0x04,0x1e,0x00]
+ targets byte[11]
+ live uint[11]
+ targets[10] = 1
+ match which:
+  0: {}
+  1: { ins[4].aux = 0; targets[0] = 1 }
+  2: ins[5].r1 = RCX as byte
+  3: ins[2] = XInsn{kind=XI_MOV_RR r1=RBX as byte r2=RCX as byte}
+  4: code[3] = 0x2c
+  5: { ins[4].aux = 5; targets[5] = 1 }
+  6: { ins[3] = XInsn{kind=XI_DEAD}; targets[3] = 1 }
+  7: ins[8] = XInsn{kind=XI_SETCC r2=CC_B as byte}
+  8: code[1] = 0xff
+  9: ins[6].r2 = 0
+  10: ins[2] = XInsn{kind=XI_CALL}
+  11: targets[6] = 1
+  12: targets[8] = 1
+  _: assert(false)
+ expected = which <= 1
+ trust { assert(peep_ext(code.ptr, ins.ptr, ins.len, targets.ptr as uint, live.ptr) == expected) }
+ assert(ins[0].kind == XI_ALU_RR && ins[1].kind == XI_JTRAP)
+ assert(ins[5].kind == (if expected: XI_DEAD else: XI_ALU_RR))
+ assert(ins[6].kind == (if expected: XI_DEAD else: XI_JTRAP))
+
+test "Duplicate x86-64 bounds comparisons require unchanged operands and dead flags":
+ for which..13: _probe(which)

@@ -37,15 +37,19 @@ _enter(g *CGen,label str,file,line uint):
  else: w_cstr(g,"<unknown>")
  wb(g,','); wu(g,line); w(g,"};qq_top=&qq_here;\n")
 
-// Keep each reported frame on a single line even for unusual paths and test names.
+// Match Stage 0's control characters. C1 occupies the UTF-8 range C2 80 through C2 9F.
 _label(g *CGen,label str):
- for b in label:
-  if b<32||b==127:
-   use clean=str.buf_with_cap(label.len)
-   for c in label: clean.push_byte(if c<32||c==127: '?' else: c)
-   w_cstr(g,clean.as_str())
-   return
- w_cstr(g,label)
+ use clean=str.buf_new()
+ start=0; i=0
+ while i<label.len:
+  b=label[i]
+  n=if b<32||b==127: 1 elif b==0xc2&&i+1<label.len&&0x80<=label[i+1]<=0x9f: 2 else: 0
+  if n==0 { i++; continue }
+  if start==0: clean.reserve(label.len)
+  clean.push(label[start..i]); clean.push_byte('?')
+  i+=n; start=i
+ if start==0 { w_cstr(g,label); return }
+ clean.push(label[start..]); w_cstr(g,clean.as_str())
 
 pkg leave(g *CGen) uses alloc mem:
  if g.need_trap: w(g,"qq_top=qq_here.prev;\n")

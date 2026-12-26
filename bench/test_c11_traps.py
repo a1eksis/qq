@@ -2,6 +2,7 @@
 """Check symbolized C11 traps, including optimized code and worker thread boundaries."""
 
 import argparse
+import os
 from pathlib import Path
 import shutil
 import subprocess
@@ -115,6 +116,16 @@ def multi(exe):
            "  in at (multi.qq:15)\n  in inner (multi.qq:3)\n" + inner)
 
 
+def labels(qq, root):
+    if os.name != "posix":
+        return
+    name = "fr\u00e9me\t\u0080\u0085\u009f\u00a0\u0405\x7f"
+    safe = "fr\u00e9me????\u00a0\u0405?.qq"
+    source = "inner() int:\n assert(false)\n 0\nmain() int: inner()\n"
+    exe = build(qq, root, name, source, "--release", "-g")
+    expect(exe, 1, f"qq trap 0x01 (assert)\n  in inner ({safe}:2)\n  in main ({safe}:4)\n")
+
+
 def suite(qq, root):
     expect(build(qq, root, "multi", MULTI), 1, "qq trap 0x5\n")
     c = build(qq, root, "multi", MULTI, "--debug", target="c11")
@@ -124,6 +135,7 @@ def suite(qq, root):
     assert r.returncode == 0, r.stderr
     multi(exe)
     multi(build(qq, root, "multi", MULTI, "--release", "-g"))
+    labels(qq, root)
 
     exe = build(qq, root, "slice", SLICE, "--release", "-g")
     for n, (line, reason) in enumerate((

@@ -66,9 +66,7 @@ impl Checker<'_> {
 
     pub(super) fn step_const(&mut self, arena: &Arena, mi: usize, d: &Decl, report: bool) -> bool {
         let Decl::Const { name, ty, value, span, .. } = d else { return false };
-        if let Some(te) = ty && matches!(te, TypeExpr::Array { .. }) {
-            return self.step_const_array(arena, mi, name, te, *value, *span, report);
-        }
+        if let Some(te @ TypeExpr::Array { .. }) = ty { return self.step_const_array(arena, mi, name, te, *value, *span, report); }
         let prev_d = self.diags.items.len();
         let target = ty.as_ref().map(|t| self.resolve_type_impl(arena, mi, t, *span, None, report));
         if let Some((cv, inf_ty, exact, uf)) = self.eval_const_as(arena, mi, *value, report, target, None) {
@@ -95,7 +93,9 @@ impl Checker<'_> {
             }
             return changed;
         } else if report && self.diags.items.len() == prev_d {
-            self.diags.error("E124", *span, format!("cannot evaluate constant '{name}' at compile time"));
+            let msg = if matches!(arena.get_expr(*value).0, Expr::ArrayLit(_)) { format!("const array '{name}' requires explicit type T[N] or T[_]") }
+                else { format!("cannot evaluate constant '{name}' at compile time") };
+            self.diags.error("E124", *span, msg);
         }
         false
     }
@@ -114,14 +114,6 @@ impl Checker<'_> {
         if !report && self.const_array_map[mi].contains_key(name) { return false; }
         let TypeExpr::Array { inner, len } = te else { return false };
         let inner_ty = self.resolve_type_impl(arena, mi, inner, span, None, report);
-        let (ve, vspan) = arena.get_expr(value);
-        let Expr::ArrayLit(elems) = ve else {
-            if report { self.diags.error("E124", vspan, format!("const array '{name}' initializer must be an array literal")); }
-            return false;
-        };
-        let n = if matches!(len, ArrayLen::Const(cn) if cn == "_") { elems.len() as u64 }
-            else if let Some(n) = self.resolve_array_len(arena, mi, len, span, None, report) { n }
-            else { return false };
         if inner_ty == self.types.error { return false; }
         let kind = match *self.types.get(inner_ty) {
             Ty::Bool => (0u8, 1u8),
@@ -134,6 +126,14 @@ impl Checker<'_> {
                 return false;
             }
         };
+        let (ve, vspan) = arena.get_expr(value);
+        let Expr::ArrayLit(elems) = ve else {
+            if report { self.diags.error("E124", vspan, format!("const array '{name}' initializer must be an array literal")); }
+            return false;
+        };
+        let n = if matches!(len, ArrayLen::Const(cn) if cn == "_") { elems.len() as u64 }
+            else if let Some(n) = self.resolve_array_len(arena, mi, len, span, None, report) { n }
+            else { return false };
         if elems.len() as u64 != n {
             if report { self.diags.error("E116", span, format!("const array '{name}' length mismatch: expected {n}, got {}", elems.len())); }
             return false;

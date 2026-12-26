@@ -73,6 +73,20 @@ main():
     *_bounds(),
     *_initializers(),
     *_array_lengths(),
+    _check("array_declaration_hints", """items = [1, 2, 3]
+scalar uint = [4]
+prefilled uint[3] = 4
+source() uint: 8
+value = source()
+wrong str[3] = 4
+unknown Missing[3] = 4""", "err:E124", min_count=4, allow_extra=("E102", "E116"),
+           must_contain=(":1:1: error[E124]: const array 'items' requires explicit type T[N] or T[_]",
+                         ":2:1: error[E124]: const array 'scalar' requires explicit type T[N] or T[_]",
+                         ":3:21: error[E124]: const array 'prefilled' initializer must be an array literal",
+                         ":5:1: error[E124]: cannot evaluate constant 'value' at compile time",
+                         ":6:1: error[E116]: const array element type must be a scalar, got 'str'",
+                         ":7:1: error[E102]: unknown type 'Missing'"),
+           must_not_contain_re=r":[67]:\d+: error\[E124\]"),
     _check("typed", "const K uint=1\nf() byte: K", "err:E116"),
     _check("local", "const K=1\nf() byte:\n x=K\n return x", "err:E116"),
     _check("runtime_expr", "const K=1\nf(x uint) byte: x+K", "err:E116"),

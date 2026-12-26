@@ -106,6 +106,7 @@ struct Sema:
  main_fn, mono_depth, gfn_bloom, cur_inst_file, cur_inst_line, cur_inst_col uint; mono_limit_hit, library_mode bool; poly_mname1 str
  fn_mdepth, fn_inst, st_mdepth, en_mdepth, mono_rep, lam_map, seen_e114, std_recv_mem, closure_arena, closure_borrow map.U64Map; closure_intra Vec<ClosureIntra>; inst_locs Vec<SourceLoc>; tup_map map.StrMap; drops drop_plan.Drops
  fhash_tab Vec<half>; legacy_safety_runs uint; has_lowercase_type bool
+ callback_sites Vec<uint>
 
 sema_new(ctx *Ctx) Sema uses alloc mem:
  sm = Sema{=
@@ -257,9 +258,20 @@ pkg Sema.index_fields(sid uint):
  structs[sid].fbase=off as word
  structs[sid].fmask=mask as half
 
+// Rechecking can replace a callback. Keep possible sites and read their current resolution.
+Sema._callback_site(id uint) uses alloc:
+ i=id>>6
+ callback_sites.grow_zeros(i+1)
+ callback_sites[i]|=1<<(id&63)
+
+pkg Sema.set_callback(id,rk,fid uint) uses alloc:
+ _callback_site(id)
+ einfo[id].rk=rk; einfo[id].r1=fid
+
 pkg Sema.add_typed_expr(ex Expr, info ExprInfo) uint uses alloc:
  id=ctx.exprs.len
  ctx.exprs.push(ex)
+ if info.rk in RK_FNVAL,RK_CLOSURE: _callback_site(einfo.len)
  einfo.push(info)
  id
 

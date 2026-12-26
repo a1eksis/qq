@@ -50,23 +50,22 @@ compute_iface_summaries(sm *Sema,sum *safety_sum.SafetySum) uses alloc mem:
 
 struct FnPtrCache: fp_tys, taken, clos Vec<uint>, in_fp Vec<byte>
 
-init_fnptr_cache(sm *Sema) FnPtrCache uses alloc mem:
+init_fnptr_cache(sm *Sema) FnPtrCache uses alloc:
  fp_tys = vec.new<uint>(); taken = vec.new<uint>(); clos = vec.new<uint>(); in_fp = vec.new<byte>()
  for ti..sm.tys.len { tk = sm.tys[ti].kind; if tk == K_FNPTR || tk == K_CLOSURE: fp_tys.push(ti) }
  if fp_tys.len == 0: return FnPtrCache{fp_tys=fp_tys taken=taken clos=clos in_fp=in_fp}
  nf = sm.fns.len
  in_fp.reset_zeros(nf)
- en = sm.einfo.len
- trust:
-  ep = sm.einfo.ptr; mp = in_fp.ptr
-  for ei..en:
-   rk = ep[ei].rk
-   if rk == RK_FNVAL:
-    r1 = ep[ei].r1
-    if r1 < nf && (mp[r1] & 1) == 0 { mp[r1] = mp[r1] | 1; taken.push(r1) }
-   elif rk == RK_CLOSURE:
-    r1 = ep[ei].r1
-    if r1 < nf && (mp[r1] & 2) == 0 { mp[r1] = mp[r1] | 2; clos.push(r1) }
+ // Visit in expression order. A rolled-back edit can leave bits beyond the current table.
+ for i..sm.callback_sites.len:
+  bits=sm.callback_sites[i]
+  while bits!=0:
+   id=(i<<6)+ctz(bits); bits&=bits-1
+   if id>=sm.einfo.len: break
+   e=&sm.einfo[id]; fid=e.r1
+   if fid>=nf: continue
+   if e.rk==RK_FNVAL && (in_fp[fid]&1)==0 { in_fp[fid]|=1; taken.push(fid) }
+   elif e.rk==RK_CLOSURE && (in_fp[fid]&2)==0 { in_fp[fid]|=2; clos.push(fid) }
  FnPtrCache{fp_tys=fp_tys taken=taken clos=clos in_fp=in_fp}
 
 /// Closed-world union of `stores_global_mask` across all address-taken functions & closures matching each `FnPtr`/`Closure`.

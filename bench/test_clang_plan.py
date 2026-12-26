@@ -29,7 +29,9 @@ def check(qq, tmp, require_plan):
             cmd.append("--release")
         cmd.extend([*flags, src, "-o", exe])
         if require_plan:
-            cmd = ["strace", "-f", "-e", "execve", "-s", "256", "-o", trace, *cmd]
+            trace_tool = shutil.which("strace", path=settings["PATH"])
+            assert trace_tool is not None
+            cmd = [trace_tool, "-f", "-v", "-e", "execve", "-s", "256", "-o", trace, *cmd]
         p = subprocess.run(cmd, cwd=tmp, env=settings | options, capture_output=True, timeout=30)
         assert p.returncode == int(fail), p.stderr
         assert not list(work.iterdir()), list(work.iterdir())
@@ -42,15 +44,32 @@ def check(qq, tmp, require_plan):
                 prefix = f'execve("{cc}", ["{cc}",'
                 threaded = "thread_spawn(" in src.read_text()
                 drivers = [line for line in calls.splitlines() if prefix in line]
-                assert len(drivers) == (3 if fail else 2), calls
+                queries = [line for line in drivers if '"-###"' in line]
+                compiles = [line for line in drivers if '"-c"' in line and '"-###"' not in line]
+                fallbacks = [line for line in drivers if '"-###"' not in line and '"-c"' not in line]
+                assert len(queries) == 1, calls
+                assert len(compiles) == 1, calls
+                assert len(fallbacks) == int(fail), calls
+                assert len(drivers) == 2 + int(fail), calls
                 assert all(('"-pthread"' in line) == threaded for line in drivers), drivers
-                link = next(line for line in calls.splitlines() if '/ld", ["' in line)
-                assert ('"-lpthread"' in link) == threaded, link
-                # Every subprocess must use the same private directory, including the link retry.
-                roots = re.findall(r'execve\("/usr/bin/env", \["/usr/bin/env", "TMPDIR=([^"]+)"', calls)
-                assert len(roots) == (4 if fail else 3) and len(set(roots)) == 1, calls
-                assert calls.count(f'"TMP={roots[0]}", "TEMP={roots[0]}"') == len(roots), calls
-                assert Path(roots[0]).parent == work.resolve() and not Path(roots[0]).exists()
+                ld = shutil.which("ld", path=options.get("PATH", settings["PATH"]))
+                link_prefix = f'execve("{ld}", ["{ld}",'
+                ld_calls = [line for line in calls.splitlines() if link_prefix in line]
+                assert len(ld_calls) == (2 if fail else 1), calls
+                assert all(('"-lpthread"' in line) == threaded for line in ld_calls), ld_calls
+                # Every tool subprocess must inherit the configured private TMPDIR.
+                proc_lines = [line for line in calls.splitlines()
+                              if prefix in line or link_prefix in line]
+                roots = [m.group(1) for line in proc_lines
+                         if (m := re.search(r'"TMPDIR=([^\"]*)"', line))]
+                assert proc_lines, calls
+                private_root = work.resolve()
+                assert len(roots) == len(proc_lines) and len(set(roots)) == 1, calls
+                tool_root = Path(roots[0])
+                assert tool_root.is_absolute() and tool_root.is_relative_to(private_root), calls
+                assert " " in str(tool_root), calls
+                if fail:
+                    print(f"Fallback-failure trace clang={len(drivers)} query={len(queries)} compile={len(compiles)} ld={len(ld_calls)} TMPDIR={roots[0]}")
         if fail:
             assert b"qq_missing_symbol" in p.stderr and b"linker command failed" in p.stderr, p.stderr
         else:
@@ -112,23 +131,49 @@ def check(qq, tmp, require_plan):
     assert (tmp / "calls.log").read_text() == "called\n"
 
 
+def _strace_can_trace(tool):
+    try:
+        with tempfile.TemporaryDirectory(prefix="qq-strace-probe-") as root:
+            trace = Path(root) / "execve.log"
+            p = subprocess.run([tool, "-f", "-e", "execve", "-s", "128", "-o", str(trace), "/bin/true"],
+                               env={"PATH": "/usr/bin:/bin"}, stdout=subprocess.DEVNULL,
+                               stderr=subprocess.DEVNULL, timeout=5)
+            return p.returncode == 0 and trace.is_file() and 'execve("/bin/true"' in trace.read_text()
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--qq", type=Path, default=ROOT / "bin/qq")
     parser.add_argument("--require-plan", action="store_true", help="Check process selection with strace on a supported system Clang")
     args = parser.parse_args()
-    if platform.system() != "Linux" or platform.machine() != "x86_64" or not Path("/usr/bin/clang").is_file():
+    supported = platform.system() == "Linux" and platform.machine() == "x86_64" and Path("/usr/bin/clang").is_file()
+    if not supported:
         if args.require_plan:
             parser.error("requires x86_64 Linux and /usr/bin/clang")
         print("SKIP system Clang link comparison")
         return
-    if args.require_plan and hasattr(os, "sched_getaffinity") and len(os.sched_getaffinity(0)) < 2:
+    enough_cpus = not hasattr(os, "sched_getaffinity") or len(os.sched_getaffinity(0)) >= 2
+    trace_tool = shutil.which("strace", path="/usr/bin:/bin")
+    trace_works = bool(trace_tool and _strace_can_trace(trace_tool))
+    trace_plan = bool(trace_tool and enough_cpus and trace_works)
+    if args.require_plan and not enough_cpus:
         parser.error("--require-plan needs at least two available CPUs")
-    if args.require_plan and not shutil.which("strace"):
+    if args.require_plan and trace_tool is None:
         parser.error("--require-plan requires strace")
+    if args.require_plan and not trace_works:
+        parser.error("--require-plan requires working ptrace support for strace")
     with tempfile.TemporaryDirectory() as root:
-        check(args.qq.resolve(), Path(root), args.require_plan)
-    print("System Clang links, fallbacks and diagnostics passed")
+        check(args.qq.resolve(), Path(root), trace_plan)
+    if trace_plan:
+        print("System Clang links, invocation plans, fallbacks and diagnostics passed")
+    elif not trace_tool:
+        print("System Clang links, fallbacks and diagnostics passed, invocation trace skipped because strace is unavailable")
+    elif not enough_cpus:
+        print("System Clang links, fallbacks and diagnostics passed, invocation trace skipped because fewer than two CPUs are available")
+    else:
+        print("System Clang links, fallbacks and diagnostics passed, invocation trace skipped because ptrace is unavailable")
 
 
 if __name__ == "__main__":

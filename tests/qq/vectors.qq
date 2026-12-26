@@ -289,3 +289,35 @@ test "Vec.get, pop and at preserve temporary return slots across later temps":
  assert(_use_opt_p(*pa0, wp.at(0), _bump_tmp(1)) == 11225572)
  assert(_use_opt_p(*pa1, *pa2, _bump_tmp(2)) == 7777797)
  assert(_use_opt_p(*pa2, *pa3, _bump_tmp(3)) == 77880900)
+
+struct _Borrowed: text str, count uint
+_Borrowed.close() uses mem: (count as *uint)[0]+=text.len
+
+test "Vec replacement and iterator cleanup preserve borrowed strings":
+ b=str.buf_from("a heap-backed string owned by its buffer")
+ view=b.as_str()
+ n=0; p=(&n) as uint
+ v=vec.new<_Borrowed>()
+ v.push(_Borrowed{"old" p})
+ v.push(_Borrowed{"tail" p})
+ v.set(0,_Borrowed{view p})
+ assert(n==3)
+ it=v.into_iter()
+ x=it.next() else trap()
+ it.close()
+ assert(n==7&&x.text==view)
+ x.close()
+ assert(n==7+view.len)
+
+enum _Row: Items(vec.Vec<_Probe>)
+test "Vec retires nested enum payloads once per live row":
+ n uint=0
+ v=vec.new<_Row>()
+ for i..3:
+  row=vec.new<_Probe>()
+  row.push(_Probe{&n as uint 1<<i})
+  v.push(_Row.Items(row))
+ v.truncate(1)
+ assert(n==6)
+ v.close()
+ assert(n==7)

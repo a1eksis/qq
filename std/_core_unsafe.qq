@@ -24,6 +24,7 @@ pkg reverse<T>(s []T):
 // A cleared guard cannot unlock twice. Only the owner of the allocation
 // may release its storage, after retiring every initialized element.
 pkg empty<T>() *T: trust { 0 as *T }
+pkg clear<T>(slot **T): *slot=empty<T>()
 pkg dispose<T>(s **T) uses alloc:
  trust { p=load(s); store(s,0 as *T); if p as uint!=0: free(p as *byte) }
 
@@ -49,3 +50,24 @@ pkg seal(p const *cell.SyncCell<uint>) uses sync:
  while true:
   cur=word_load(p)
   if (cur&CLOSED)!=0||word_cas(p,cur,cur|CLOSED)==cur: return
+
+// Raw storage never owns its elements. The owner checks the element
+// count, initializes slots and retires all live values before release.
+pkg storage<T>(n uint) *T uses alloc:
+ assert(T.size!=0&&n<=~0/T.size)
+ trust { if n==0: 0 as *T else: alloc(n*T.size) as *T }
+
+_drop_at<T>(p *T,i uint):
+ z uint=0
+ drop_val(trust { (if T.size==0: &z as *T else: p)+i*T.size })
+
+pkg drop_range<T>(p *T,start,n uint):
+ for i in start..n: _drop_at(p,i)
+
+// The caller clears its descriptor first and passes a local snapshot.
+// Destructors run with their declared effects before the allocation is freed.
+pkg retire<T>(s **T,start,n uint) uses alloc:
+ assert(start<=n)
+ if T.has_close: drop_range(*s,start,n)
+ if T.size!=0: dispose(s)
+ else: assert((*s as uint)==0)

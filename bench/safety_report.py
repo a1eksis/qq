@@ -216,9 +216,10 @@ test "private": trust {_=unused()}
     d = report('import std/vec\nmain() uses alloc:\n use v=vec.new<uint>()\n v.push(1)\n x=v.pop()??0\n assert(v.len==0&&x==1)\n')
     assert d["ok"] and d["root_unsafe_blocks"] == 0 and d["reachable_extern_count"] == 0, d
     v_fns = {r["fn"] for r in d["reachable_trust_sites"]}
-    assert {"vec.Vec._write_slot", "vec.Vec._take_slot", "vec.Vec._grow", "vec.Vec.close", "vec.oom"} <= v_fns, v_fns
-    assert not ({"vec.new", "vec.Vec.push", "vec.Vec.pop", "vec.Vec.set", "vec.Vec.retain", "vec.Vec.sort_by", "vec.Vec.swap_remove", "vec.Vec.reverse"} & v_fns), v_fns
-    assert all(r["is_std"] and r["file"] == "std/vec.qq" for r in d["reachable_trust_sites"]), d["reachable_trust_sites"]
+    assert v_fns == {"vec.oom", "vec.Vec._grow", "vec.Vec._write_slot", "vec.Vec._take_slot",
+                     "_core_unsafe.empty", "_core_unsafe.dispose"}, v_fns
+    assert all(r["is_std"] and r["file"] == "std/" + r["fn"].split(".")[0] + ".qq"
+               for r in d["reachable_trust_sites"]), d["reachable_trust_sites"]
     # A safe caller can sort through a callback without inheriting `mem` effects.
     d = report('import std/vec\nsort(v *vec.Vec<uint>):\n'
                ' v.sort_by(|a,b| if *a<*b: -1 elif *a>*b: 1 else: 0)\n'
@@ -234,7 +235,8 @@ test "private": trust {_=unused()}
         ("std/vec.qq", "vec.oom", 1),
         ("std/vec.qq", "vec.Vec._grow", 1),
         ("std/vec.qq", "vec.Vec._write_slot", 1),
-        ("std/vec.qq", "vec.Vec.close", 2),
+        ("std/_core_unsafe.qq", "_core_unsafe.empty", 1),
+        ("std/_core_unsafe.qq", "_core_unsafe.dispose", 1),
         ("std/_core_unsafe.qq", "_core_unsafe.swap_at", 1),
         ("std/_core_unsafe.qq", "_core_unsafe.rotate_right", 1),
         ("std/_core_unsafe.qq", "_core_unsafe.reverse", 1),
@@ -271,8 +273,9 @@ main() uses alloc:
 """
     owning = {r["fn"] for r in report(vector)["reachable_trust_sites"]}
     plain = {r["fn"] for r in report(vector.replace("Drop.close(): n=0", ""))["reachable_trust_sites"]}
-    assert "vec.Vec.close" in owning and "vec.Vec._elem_ptr" not in owning, owning
-    assert owning - plain == {"vec._drop_raw"}, (owning, plain)
+    assert {"_core_unsafe.empty", "_core_unsafe.dispose"} <= owning, owning
+    assert not ({"vec.Vec.close", "vec.Vec._elem_ptr"} & owning), owning
+    assert owning - plain == {"_core_unsafe._drop_at"}, (owning, plain)
     # Only the table lookup and the initialized key read need trust for scalar keys.
     d = report("import std/map\nhas(m *map.Map<uint,uint>) bool: m.has(7)\n")
     assert d["root_unsafe_blocks"] == d["root_uses_mem"] == 0, d

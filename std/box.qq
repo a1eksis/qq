@@ -1,16 +1,18 @@
 /// Unique heap owner `Box<T>` for recursive structs, enums, and large values.
 
+import std/_core_unsafe as raw
+
 /// Unique heap-allocated owner for a single `T`. Drops `T` and frees storage on scope exit or `close()`.
 struct Box<T>: _p *T
 
-Box<T>._init(v T): trust { store(_p, v) }
+Box<T>._init(v T) uses mem: store(_p,v)
 
 /// Allocate `v` on the heap and return a `Box<T>` owning it.
 new<T>(v T) Box<T> uses alloc:
- sz = if T.size == 0: 1 else: T.size
- b = Box<T>{_p=trust { alloc(sz) as *T }}
- b._init(v)
- b
+ trust:
+  b=Box<T>{_p=alloc(if T.size==0: 1 else: T.size) as *T}
+  b._init(v)
+  b
 
 /// Borrow a read-only pointer to the boxed value. Keep the box live while using the pointer.
 Box<T>.as_ref() const *T:
@@ -32,27 +34,24 @@ Box<T>.get() T:
 Box<T>.set(v T):
  assert((_p as uint) != 0)
  if T.has_close { _ = replace(v) }
- else: trust { *_p = v }
+ else: *_p=v
 
 /// Replace the boxed value in place and return ownership of the previous value.
 Box<T>.replace(v T) T:
  assert((_p as uint) != 0)
- trust { old = load(_p); store(_p, v); old }
+ trust { old=load(_p); *_p=v; old }
 
 /// Move the inner value out of the box, freeing its heap storage and leaving the box empty.
 Box<T>.take() T uses alloc:
  assert((_p as uint) != 0)
- out = trust { load(_p) }
- trust { free(_p as *byte); _p = 0 as *T }
- out
+ trust { out=load(_p); free(_p as *byte); _p=0 as *T; out }
 
 /// Drop the inner value (if owning) and free the heap allocation. Safe to call after `take()` or `close()`.
 Box<T>.close() uses alloc:
- if (_p as uint) == 0: return
- p = _p; addr = p as uint
- trust { _p = 0 as *T }
- if T.has_close: drop_val(p)
- trust { free(addr as *byte) }
+ if _p as uint==0: return
+ p=_p; raw.clear(&_p)
+ if T.has_close { q=p; drop_val(q) }
+ trust { free(p as *byte) }
 
 struct _BProbe: p, tag uint
 _BProbe.close() uses mem { if p != 0 { q = p as *uint; *q += tag } }

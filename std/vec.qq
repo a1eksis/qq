@@ -29,7 +29,7 @@ with_cap<T>(cap uint) Vec<T> uses alloc:
  if cap==0: return new<T>()
  if T.size==0: return Vec<T>{=cap}
  if cap>(_IMAX/T.size): oom()
- Vec<T>{ptr=trust { alloc(cap*T.size) as *T } =cap}
+ Vec<T>{ptr=slot.storage<T>(cap) =cap}
 
 /// Creates n zero elements for integers, floats or bool.
 zeros<T>(n uint) Vec<T> uses alloc:
@@ -117,15 +117,16 @@ Vec<T>.ref_mut(i uint) *T:
  &self[i]
 /// Copy non-owning element `i`, asserting `i<len`. Use `at(i)` to borrow an owner.
 Vec<T>.get(i uint) T { assert(i<len); self[i] }
-_drop_raw<T>(p *T,i uint) { z uint=0; drop_val(trust { (if T.size==0: &z as *T else: p)+i*T.size }) }
 Vec<T>._elem_ptr(i uint,z *uint) *T: trust { (if T.size==0: z as *T else: ptr)+i*T.size }
 
 /// Replace element `i` with `val`, swapping it in before dropping the old owner. Requires `i<len`.
 Vec<T>.set(i uint,val T):
  assert(i<len)
  if T.has_close:
-  if T.size==0 { _write_slot(i,val); z uint=0; drop_val(trust { &z as *T }) }
-  else { _old=_take_slot(i); _write_slot(i,val) }
+  if T.size==0 { _write_slot(i,val); slot.drop_range(ptr,i,i+1) }
+  else:
+   _old=_take_slot(i)
+   trust { *(ptr+i*T.size)=val }
  else: _write_slot(i,val)
 
 /// Take ownership of element `i` and fill its slot with the last element. Requires `i<len`.
@@ -144,9 +145,7 @@ Vec<T>.is_empty() bool: len==0
 Vec<T>.truncate(n uint):
  if n>=len: return
  old_len=len; len=n
- if T.has_close:
-  p=ptr
-  for i in n..old_len: _drop_raw<T>(p,i)
+ if T.has_close: slot.drop_range(ptr,n,old_len)
 /// Drop all elements and retain capacity for reuse.
 Vec<T>.clear(): truncate(0)
 /// Borrow all elements as a mutable slice. Finish using it before mutating the vector.
@@ -185,10 +184,8 @@ Vec<T>.extend_from_within(start,end uint) uses alloc:
  len=l+n
 /// Drop remaining elements, free storage and reset length and capacity to zero.
 Vec<T>.close() uses alloc:
- p=ptr; n=len
- trust { ptr=0 as *T }; len=0; cap=0
- if T.has_close: for i..n: _drop_raw<T>(p,i)
- trust { if (p as uint)!=0&&T.size>0: free(p as *byte) }
+ p=ptr; n=len; slot.clear(&ptr); len=0; cap=0
+ slot.retire(&p,0,n)
 /// Borrow elements in order and return the first index matching `pred`, or `none`.
 Vec<T>.find_by(pred Fn(const *T) bool) ?uint:
  z uint=0
@@ -215,8 +212,7 @@ Vec<T>.retain(pred Fn(const *T) bool):
  for r in w+1..n:
   pr=_elem_ptr(r,&z)
   if pred(pr as const *T) { slot.swap_at(self[..],w,r); w++ }
- len=w; p=ptr
- for i in w..n: _drop_raw<T>(p,i)
+ len=w; slot.drop_range(ptr,w,n)
 
 /// In-place O(n log n) branchless block-introsort (zero allocation).
 Vec<T>.sort_by(cmp Fn(const *T,const *T) int):
@@ -263,15 +259,15 @@ struct VecIntoIter<T>: ptr *T, idx,len uint
 
 /// Moves the vector's storage out in O(1) without copying, leaving `self` empty.
 Vec<T>.take() Vec<T>:
- out=Vec<T>{=ptr len cap}
- trust { ptr=0 as *T }; len=0; cap=0
- out
+ p=ptr; n=len; c=cap
+ slot.clear(&ptr); len=0; cap=0
+ Vec<T>{ptr=p len=n cap=c}
 
 /// Moves elements out in order, leaving the vector empty. The iterator drops any unconsumed elements on close.
 Vec<T>.into_iter() VecIntoIter<T>:
- it=VecIntoIter<T>{ptr=ptr idx=0 len=len}
- trust { ptr=0 as *T }; len=0; cap=0
- it
+ p=ptr; n=len
+ slot.clear(&ptr); len=0; cap=0
+ VecIntoIter<T>{ptr=p len=n}
 
 /// Moves out the next element, or returns `none` when exhausted.
 VecIntoIter<T>.next() ?T:
@@ -282,11 +278,8 @@ VecIntoIter<T>.next() ?T:
 
 /// Drops remaining unconsumed elements and frees storage.
 VecIntoIter<T>.close() uses alloc:
- p=ptr; i0=idx; n=len
- trust { ptr=0 as *T }; idx=0; len=0
- if T.has_close:
-  for i in i0..n: _drop_raw<T>(p,i)
- trust { if (p as uint)!=0&&T.size>0: free(p as *byte) }
+ p=ptr; first=idx; n=len; slot.clear(&ptr); idx=0; len=0
+ slot.retire(&p,first,n)
 
 test "vec.from copies slices and arrays":
  a=from([1,2,3])

@@ -1,5 +1,7 @@
 /// Bump `Arena`, `Uninit<T>` manual-lifecycle storage, and byte `cmp`.
 
+import std/_core_unsafe as raw
+
 const _UMAX=0xffff_ffff_ffff_ffff
 /// Round `x` up to the power-of-two alignment `a`. Unsigned overflow wraps.
 align(x,a): align_up(x,a)
@@ -60,7 +62,7 @@ cmp(a const *byte,b const *byte,n) int uses mem:
 struct Arena: base *byte, cap,used uint
 
 /// Create an empty arena with a fixed capacity of `cap` bytes. Zero capacity allocates nothing.
-arena_new(cap) Arena uses alloc: Arena{=cap base=trust { if cap>0: alloc(cap) else: 0 as *byte }}
+arena_new(cap) Arena uses alloc: Arena{=cap base=raw.storage<byte>(cap)}
 
 /// Reserve `size` bytes at power-of-two alignment `align`. Return null on invalid alignment or insufficient space.
 /// The returned pointer is valid only while this arena remains open and before `reset` or `close`. The caller must keep that lifetime proof and declare `uses mem`.
@@ -83,7 +85,7 @@ Arena.dup(s str) ?str uses alloc:
 /// Invalidate all arena allocations and reuse the storage from the beginning.
 Arena.reset(): used=0
 /// Free the arena storage and invalidate all pointers and views into it.
-Arena.close() uses alloc { if (base as uint)!=0 { trust { free(base); base=0 as *byte }; cap=0; used=0 } }
+Arena.close() uses alloc { if (base as uint)!=0 { raw.dispose(&base); cap=0; used=0 } }
 
 /// Uninitialized or manually managed storage for `T` with identical size and alignment.
 /// Does not run `T.close()` on scope exit. Inherits `Send`/`Sync` and move-only rules from `T`.

@@ -881,16 +881,21 @@ discard<T>(x *T): drop_val(x)
         "w102_chan_drop_effect", "cap", "check", "err:E105",
         """import std/sync
 import std/vec
+import std/box
 struct Hook: n uint
 Hook.close() uses mem: _=n
 bad(q *sync.Chan<Hook>) uses alloc sync: q.close()
 clear(v *vec.Vec<Hook>): v.clear()
 auto() uses alloc: v=vec.new<Hook>()
 guarded(v *vec.Vec<Hook>): trust { v.clear() }
+assign(v *vec.Vec<Hook>,h Hook): v.set(0,h)
+drain(it *vec.VecIntoIter<Hook>) uses alloc: it.close()
+boxed(p *box.Box<Hook>) uses alloc: p.close()
 """,
         must_contain=("function 'bad'", "function 'clear'", "function 'auto'",
-                      ":6:26: note: calling 'vec.Vec.clear' requires mem",
-                      ":7:20: note: implicit cleanup calling 'vec.Vec.close' requires mem"),
+                      "function 'assign'", "function 'drain'", "function 'boxed'",
+                      ":7:26: note: calling 'vec.Vec.clear' requires mem",
+                      ":8:20: note: implicit cleanup calling 'vec.Vec.close' requires mem"),
         must_not_contain_re="function 'guarded'", selfhost_strict=True,
     ),
     Case(

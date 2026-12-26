@@ -457,7 +457,9 @@ impl Checker<'_> {
     pub(super) fn unify_arm(&mut self, arena: &Arena, ctx: &FnCtx, (res, res_ca, res_div): (TyId, u8, bool), et: TyId, body: &[StmtId], req_c: bool, strict_void: bool, span: Span) -> (TyId, u8, bool) {
         let e_fl = self.block_arr_flags(arena, body);
         let e_div = et == self.types.void && self.stmts_diverge(arena, body);
-        if res == self.types.error || (res == self.types.void && res_div) { return (et, res_ca | e_fl, e_div); }
+        // Once inference settles, an exiting arm cannot recover an invalid value.
+        let keep_error = ctx.report && e_div;
+        if (res == self.types.error && !keep_error) || (res == self.types.void && res_div) { return (et, res_ca | e_fl, e_div); }
         if et == self.types.error || e_div { return (res, res_ca | e_fl, false); }
         if res == self.types.void || et == self.types.void {
             let other = if res == self.types.void { et } else { res };

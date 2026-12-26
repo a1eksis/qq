@@ -1,0 +1,64 @@
+/// Bypass empty forward jumps by composing their parallel assignments.
+/// Keep back edges so an empty cycle always retains a destination.
+import mir_ir.*; import std/vec
+
+pkg struct Paths:
+ via Vec<Edge>
+ slots, rank Vec<uint>
+ collapsed bool
+
+Paths.close() uses alloc { via.close(); slots.close(); rank.close() }
+
+_empty(m const *Mir,i uint,live const []bool) bool:
+ b=m.blocks[i]
+ if i==0 || b.term.kind!=JUMP || b.term.yes.target<=i: return false
+ for id in b.first+b.params..b.end:
+  if live[id]: return false
+ true
+
+// via[i] selects the incoming arguments needed at the final destination.
+// Never expand an incoming edge. This also bounds the total slot table by
+// the number of original parameters, including in fan-out graphs.
+pkg paths(m const *Mir,live const []bool) Paths uses alloc:
+ if live.len==0: return Paths{}
+ n=m.blocks.len
+ p=Paths{via=vec.filled<Edge>(n,Edge{}) rank=vec.zeros<uint>(n)}
+ i=n
+ while i>0:
+  i--; b=m.blocks[i]; first=p.slots.len
+  target=i
+  if _empty(m,i,live):
+   e=b.term.yes; next=p.via[e.target]
+   if next.count<=b.params:
+    target=next.target
+    for j..next.count:
+     pos=p.slots[next.first+j]
+     p.slots.push(m.args[e.first+pos]-b.first)
+  if target==i:
+   for j..b.params: if live[b.first+j]: p.slots.push(j)
+  p.via[i]=Edge{=target first count=p.slots.len-first}
+ next=0
+ for id,v in p.via:
+  if v.target==id { p.rank[id]=next; next++ }
+ p
+
+pkg Paths.skips(i uint) bool: via.len!=0 && via[i].target!=i
+
+pkg Paths.edge(src const *Mir,dst *Mir,e Edge,ids const []uint) Edge uses alloc:
+ first=dst.args.len
+ if via.len==0:
+  for j..e.count: dst.args.push(ids[src.args[e.first+j]])
+  return Edge{target=e.target =first count=e.count}
+ v=via[e.target]
+ for j..v.count:
+  pos=slots[v.first+j]
+  dst.args.push(ids[src.args[e.first+pos]])
+ Edge{target=rank[v.target] =first count=v.count}
+
+pkg Paths.finish(dst *Mir,t Exit) Exit uses alloc:
+ if t.kind!=BRANCH || t.yes.target!=t.no.target || t.yes.count!=t.no.count: return t
+ for j..t.yes.count:
+  if dst.args[t.yes.first+j]!=dst.args[t.no.first+j]: return t
+ dst.args.truncate(t.no.first)
+ collapsed=true
+ Exit{kind=JUMP yes=t.yes}

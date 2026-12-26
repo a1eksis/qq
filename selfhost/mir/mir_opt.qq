@@ -1,6 +1,6 @@
 /// Local value numbering, sparse liveness through edge arguments and
 /// check elimination. Both inputs and outputs pass the same verifier.
-import mir_constants; import ast.*; import mir_ir.*; import mir_replay.*; import std/vec; import std/map
+import mir_forward; import mir_constants; import ast.*; import mir_ir.*; import mir_replay.*; import std/vec; import std/map
 
 _same(a,b Inst) bool: a.op==b.op && a.ty==b.ty && a.x==b.x && a.y==b.y
 
@@ -62,19 +62,14 @@ _live(m const *Mir) Vec<bool> uses alloc:
    if n>1: _mark(&work,&live,v.y)
  live
 
-_edge(src const *Mir,dst *Mir,e Edge,ids const []uint,live const []bool) Edge uses alloc:
- base=src.blocks[e.target].first; first=dst.args.len
- for i..e.count:
-  if live.len==0 || live[base+i]: dst.args.push(ids[src.args[e.first+i]])
- Edge{target=e.target =first count=dst.args.len-first}
-
-_rewrite(src const *Mir,live const []bool) Mir uses alloc:
+_rewrite(src const *Mir,live const []bool,paths *mir_forward.Paths) Mir uses alloc:
  dst=Mir{result=src.result}
  use ids=vec.zeros<uint>(src.code.len)
  use table=map.u64_new_fast()
  use flow=if live.len==0: mir_constants.solve(src) else: mir_constants.Flow{}
  for j..(if flow.order.len==0: src.blocks.len else: flow.order.len):
   i=if flow.order.len==0: j else: flow.order[j]
+  if paths.skips(i): continue
   b=src.blocks[i]; block=dst.start()
   for id in b.first..b.first+b.params:
    if live.len==0 || live[id]: ids[id]=dst.param(src.code[id].ty)
@@ -92,12 +87,13 @@ _rewrite(src const *Mir,live const []bool) Mir uses alloc:
    ids[id]=if live.len==0: _number(&dst,&table,v) else: dst.add(v)
   t=flow.exit(i,b.term)
   if t.kind!=JUMP: t.value=ids[t.value]
-  if t.kind!=RET: t.yes=_edge(src,&dst,t.yes,ids[..],live)
-  if t.kind==BRANCH: t.no=_edge(src,&dst,t.no,ids[..],live)
+  if t.kind!=RET: t.yes=paths.edge(src,&dst,t.yes,ids[..])
+  if t.kind==BRANCH: t.no=paths.edge(src,&dst,t.no,ids[..])
   if flow.order.len!=0:
    if t.kind!=RET: t.yes.target=flow.rank[t.yes.target]-1
    if t.kind==BRANCH: t.no.target=flow.rank[t.no.target]-1
-  dst.blocks[block].term=t
+  term=paths.finish(&dst,t)
+  dst.blocks[block].term=term
  dst
 
 struct Link: id, next uint
@@ -158,12 +154,23 @@ _prove(m *Mir) bool uses alloc:
    r=derive(v,rs[..]); rs.push(r)
  true
 
+_compact(m const *Mir) Mir uses alloc:
+ use needed=_live(m)
+ use paths=mir_forward.paths(m,needed[..])
+ out=_rewrite(m,needed[..],&paths)
+ if !paths.collapsed: return out
+ // A redundant comparison may disappear. Its operands still have their
+ // own effect and trap obligations, even when both arms agree.
+ use live=_live(&out)
+ use again=mir_forward.paths(&out,live[..])
+ _rewrite(&out,live[..],&again)
+
 optimize(m const *Mir) ?Mir uses alloc:
  input=verify(m) else return none
  use empty=vec.new<bool>()
- use folded=_rewrite(input.body,empty[..])
- use needed=_live(&folded)
- out=_rewrite(&folded,needed[..])
+ use paths=mir_forward.Paths{}
+ use folded=_rewrite(input.body,empty[..],&paths)
+ out=_compact(&folded)
  if !_prove(&out): return none
  if checked=verify(&out): return out
  none

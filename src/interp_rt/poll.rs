@@ -6,7 +6,10 @@ use crate::interp::Vm;
 mod host {
     use super::Vm;
     use crate::interp_rt::GuestSock;
+    #[cfg(not(target_os = "linux"))]
+    use std::collections::HashMap;
     use std::io::{self, ErrorKind};
+    use std::ops::Range;
     #[cfg(unix)]
     use std::os::fd::AsRawFd;
     #[cfg(windows)]
@@ -20,14 +23,21 @@ mod host {
     #[cfg(windows)]
     type Socket = usize;
 
+    #[cfg(unix)]
     const SKIP_SOCKET: Socket = !0;
 
-    #[cfg_attr(windows, derive(Clone, Copy))]
     #[repr(C)]
     struct PollFd {
         fd: Socket,
         events: i16,
         revents: i16,
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    enum Watch {
+        Ignored,
+        Missing,
+        Group { index: usize, requested: u64 },
     }
 
     struct Events {
@@ -70,7 +80,7 @@ mod host {
     }
 
     #[cfg(windows)]
-    fn wsapoll(fds: &mut [PollFd], timeout: i32) -> io::Result<i32> {
+    fn raw_poll(fds: &mut [PollFd], timeout: i32) -> io::Result<i32> {
         const WSAEINTR: i32 = 10004;
         #[link(name = "ws2_32")]
         unsafe extern "system" {
@@ -91,18 +101,6 @@ mod host {
         else { Err(io::Error::from_raw_os_error(code)) }
     }
 
-    #[cfg(windows)]
-    fn raw_poll(fds: &mut [PollFd], timeout: i32) -> io::Result<i32> {
-        // Winsock requires valid sockets. Unix poll accepts ignored slots.
-        if fds.iter().all(|p| p.fd != SKIP_SOCKET) { return wsapoll(fds, timeout); }
-        let mut active: Vec<_> = fds.iter().copied().filter(|p| p.fd != SKIP_SOCKET).collect();
-        let rc = wsapoll(&mut active, timeout)?;
-        for (p, ready) in fds.iter_mut().filter(|p| p.fd != SKIP_SOCKET).zip(active) {
-            p.revents = ready.revents;
-        }
-        Ok(rc)
-    }
-
     fn poll(fds: &mut [PollFd], timeout: i32) -> io::Result<i32> {
         let start = Instant::now();
         let mut ms = timeout;
@@ -118,8 +116,19 @@ mod host {
         }
     }
 
-    fn decode(revents: i16) -> u64 {
-        u64::from(revents & EVENTS.readable != 0) | (u64::from(revents & EVENTS.write != 0) << 1)
+    fn encode_events(requested: u64) -> i16 {
+        (if requested & 1 != 0 { EVENTS.read } else { 0 })
+            | (if requested & 2 != 0 { EVENTS.write } else { 0 })
+    }
+
+    fn guest_timeout(to: u64, missing: bool) -> i32 {
+        let ti = to as i64;
+        if missing { 0 } else if !(0..=10_000).contains(&ti) { 10_000 } else { ti as i32 }
+    }
+
+    fn decode(revents: i16, requested: u64) -> u64 {
+        u64::from(requested & 1 != 0 && revents & EVENTS.readable != 0)
+            | (u64::from(requested & 2 != 0 && revents & EVENTS.write != 0) << 1)
             | (u64::from(revents & EVENTS.error != 0) << 2) | (u64::from(revents & EVENTS.hangup != 0) << 3)
     }
 
@@ -130,35 +139,78 @@ mod host {
             let (fr, er, rr) = (self.slice_range(fp, bytes)?, self.slice_range(ep, bytes)?, self.slice_range(rp, bytes)?);
             self.check_write(rr.start, rr.len())?;
             self.charge(1 + n)?;
-            let mut fds = Vec::with_capacity(n as usize);
-            let mut bad = Vec::with_capacity(n as usize);
+            Some(self.poll_guest_fds(fr.start, er.start, rr, to))
+        }
+
+        #[cfg(target_os = "linux")]
+        #[inline]
+        fn poll_guest_fds(&mut self, fp: usize, ep: usize, rr: Range<usize>, to: u64) -> u64 {
+            // Linux poll filters and counts each slot, including duplicate descriptors.
+            let n = rr.len() / 8;
+            let mut fds = Vec::with_capacity(n);
+            let mut bad = Vec::with_capacity(n);
             let mut missing = 0;
-            for i in (0..bytes as usize).step_by(8) {
-                let gfd = self.read_u64_at(fr.start + i) as i64;
-                let ev = self.read_u64_at(er.start + i);
+            for i in (0..rr.len()).step_by(8) {
+                let gfd = self.read_u64_at(fp + i) as i64;
+                let ev = self.read_u64_at(ep + i);
                 let fd = if gfd < 0 { SKIP_SOCKET } else { self.socks.get(&gfd).map_or(SKIP_SOCKET, socket_fd) };
                 let is_bad = gfd >= 0 && fd == SKIP_SOCKET;
                 if is_bad { missing += 1; }
                 bad.push(is_bad);
-                let events = (if ev & 1 != 0 { EVENTS.read } else { 0 })
-                    | (if ev & 2 != 0 { EVENTS.write } else { 0 });
-                fds.push(PollFd { fd, events, revents: 0 });
+                fds.push(PollFd { fd, events: encode_events(ev), revents: 0 });
             }
-            let ti = to as i64;
-            let timeout = if missing != 0 { 0 } else if !(0..=10_000).contains(&ti) { 10_000 } else { ti as i32 };
-            let Ok(rc) = poll(&mut fds, timeout) else { return Some(u64::MAX); };
-            // Count guest watches for Winsock because duplicate sockets can inflate its count.
-            #[cfg(windows)]
+            let Ok(rc) = poll(&mut fds, guest_timeout(to, missing != 0)) else { return u64::MAX; };
+            for ((entry, is_bad), out) in fds.into_iter().zip(bad).zip(self.mem[rr].as_chunks_mut::<8>().0) {
+                let ready = if is_bad { 4 } else if rc == 0 { 0 } else { decode(entry.revents, 3) };
+                *out = ready.to_le_bytes();
+            }
+            rc as u64 + missing
+        }
+
+        #[cfg(not(target_os = "linux"))]
+        fn poll_guest_fds(&mut self, fp: usize, ep: usize, rr: Range<usize>, to: u64) -> u64 {
+            let n = rr.len() / 8;
+            let mut fds: Vec<PollFd> = Vec::with_capacity(n);
+            let mut groups: HashMap<Socket, usize> = HashMap::with_capacity(n);
+            let mut watches = Vec::with_capacity(n);
+            let mut missing = false;
+            for i in (0..rr.len()).step_by(8) {
+                let gfd = self.read_u64_at(fp + i) as i64;
+                if gfd < 0 {
+                    watches.push(Watch::Ignored);
+                    continue;
+                }
+                let Some(sock) = self.socks.get(&gfd) else {
+                    missing = true;
+                    watches.push(Watch::Missing);
+                    continue;
+                };
+                let fd = socket_fd(sock);
+                let ev = self.read_u64_at(ep + i);
+                let events = encode_events(ev);
+                let index = *groups.entry(fd).or_insert_with(|| {
+                    let index = fds.len();
+                    fds.push(PollFd { fd, events: 0, revents: 0 });
+                    index
+                });
+                fds[index].events |= events;
+                watches.push(Watch::Group { index, requested: ev });
+            }
+            // Preserve the kernel's nfds limit while registering each descriptor only once.
+            #[cfg(unix)]
+            fds.resize_with(n, || PollFd { fd: SKIP_SOCKET, events: 0, revents: 0 });
+            let Ok(rc) = poll(&mut fds, guest_timeout(to, missing)) else { return u64::MAX; };
             let mut ready_count = 0;
-            for ((entry, is_bad), out) in fds.into_iter().zip(bad).zip(self.mem[rr].as_chunks_mut::<8>().0.iter_mut()) {
-                let ready: u64 = if is_bad { 4 } else if rc == 0 { 0 } else { decode(entry.revents) };
-                #[cfg(windows)]
+            for (watch, out) in watches.into_iter().zip(self.mem[rr].as_chunks_mut::<8>().0) {
+                let ready: u64 = match watch {
+                    Watch::Missing => 4,
+                    Watch::Group { index, requested } if rc != 0 => decode(fds[index].revents, requested),
+                    _ => 0,
+                };
                 if ready != 0 { ready_count += 1; }
                 *out = ready.to_le_bytes();
             }
-            #[cfg(unix)]
-            let ready_count = rc as u64 + missing;
-            Some(ready_count)
+            ready_count
         }
     }
 }

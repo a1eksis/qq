@@ -36,7 +36,3 @@ pub(super) fn emit_runtime_helpers(s: &mut String, u: &Used, library: bool) {
 pub(super) fn emit_accept_helper(s: &mut String) {
     s.push_str(include_str!("signal_accept.c"));
 }
-
-pub(super) fn emit_poll_helper(s: &mut String) {
-    s.push_str(include_str!("signal_poll.c"));
-}

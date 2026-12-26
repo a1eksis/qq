@@ -89,16 +89,17 @@ def check_active_rollback(temp: str, cc: str) -> None:
 
 def check_poll_wakers(temp: str, cc: str) -> None:
     helper_source = Path(temp) / "signal_poll_wakers.c"
+    poll = (ROOT / "selfhost/src/cgen_poll.qq").read_text().partition('r"')[2].rsplit('")', 1)[0]
     helper_source.write_text(
         "#define _GNU_SOURCE\n#define _POSIX_C_SOURCE 200809L\n#define QQ_SIGNAL_WAKE 1\n#define QQ_SIGNAL_TAKE_USED 1\n"
         "#include <errno.h>\n#include <poll.h>\n#include <pthread.h>\n"
         "#include <sched.h>\n#include <stdint.h>\n#include <stdatomic.h>\n"
         "#include <stdlib.h>\n#include <string.h>\n#include <time.h>\n"
         + (ROOT / "src/backend/c11/signal_runtime.c").read_text()
-        + (ROOT / "src/backend/c11/poll.c").read_text()
         + "static int qq_wait_ms(struct pollfd *p,nfds_t n,int ms,uint64_t end) "
           "{ (void)end; return poll(p,n,ms); }\n"
-        + (ROOT / "src/backend/c11/signal_poll.c").read_text()
+        + "#define QQ_POLL_SIGNAL 1\n"
+        + poll
         + POLL_WAKE_MAIN
     )
     binary = Path(temp) / "signal_poll_wakers"

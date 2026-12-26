@@ -323,15 +323,17 @@ fn emit_sync_net_helpers(s: &mut String, u: &Used, library: bool) {
         (u.has(TcpConnect), super::embedded_runtime(include_str!("../../../selfhost/src/cgen_tcp_connect.qq"))),
         (u.has(TcpConnect), "static uint64_t qq_tcp_conn(uint64_t hp, uint64_t hl, uint64_t port, uint64_t first, uint64_t ms) { if (!hl || port > 65535ULL || ms > 2147483647ULL) return UINT64_MAX; return (uint64_t)(int64_t)qq_tcp_dial(qq_cstr(hp,hl),(uint16_t)port,first!=0,(int)ms); }\n"),
         (u.has(FdSetNonblock), "#ifdef __APPLE__\n#include <sys/ioctl.h>\n#endif\nstatic uint64_t qq_set_nb(uint64_t fd, uint64_t nb) { if (fd > INT32_MAX) return UINT64_MAX;\n#ifdef __APPLE__\n int on = nb != 0; if (ioctl((int)fd, FIONBIO, &on) == 0) return 0;\n#endif\n int fl = fcntl((int)fd, F_GETFL, 0); if (fl < 0) return UINT64_MAX; return fcntl((int)fd, F_SETFL, nb ? (fl | O_NONBLOCK) : (fl & ~O_NONBLOCK)) < 0 ? UINT64_MAX : 0ULL; }\n"),
-        // A library can unload while its host still owns live threads.
-        (u.has(PollFds), if library { "static int qq_poll_fd(uint64_t fd) { return (fd >> 63) ? -1 : (fd > INT32_MAX ? INT32_MAX : (int)fd); }\nstatic struct pollfd *qq_poll_reserve(size_t n, void **tmp) { return *tmp = malloc(n * sizeof(struct pollfd)); }\n" } else { include_str!("poll.c") }),
-        (u.has(PollFds) && !signal_waits, "static uint64_t qq_poll(uint64_t fp, uint64_t ep, uint64_t rp, uint64_t n, uint64_t to) { if (n > 268435456ULL || n > ~(size_t)0 / sizeof(struct pollfd)) return UINT64_MAX; void *tmp = NULL; struct pollfd small[32], *pf = n <= 32 ? small : qq_poll_reserve((size_t)n, &tmp); if (!pf) return UINT64_MAX; for (uint64_t i = 0; i < n; i++) { uint64_t fd, ev; memcpy(&fd, (const uint8_t*)(uintptr_t)fp + i * 8, 8); memcpy(&ev, (const uint8_t*)(uintptr_t)ep + i * 8, 8); pf[i].fd = qq_poll_fd(fd); pf[i].events = (short)((ev & 1 ? POLLIN : 0) | (ev & 2 ? POLLOUT : 0)); pf[i].revents = 0; } int64_t ti = (int64_t)to; int t = ti < 0 ? -1 : ti > 2147483647LL ? 2147483647 : (int)ti; int rc = qq_wait_ms(pf, (nfds_t)n, t, 0); if (rc >= 0) { for (uint64_t i = 0; i < n; i++) { short rv = rc ? pf[i].revents : 0; uint64_t out = (rv & POLLIN ? 1ULL : 0) | (rv & POLLOUT ? 2ULL : 0) | (rv & (POLLERR | POLLNVAL) ? 4ULL : 0) | (rv & POLLHUP ? 8ULL : 0); memcpy((uint8_t*)(uintptr_t)rp + i * 8, &out, 8); } } if (tmp) free(tmp); return (uint64_t)(int64_t)rc; }\n"),
     ];
     for (cond, code) in table {
         if cond { s.push_str(code); }
     }
     if signal_waits && u.has(TcpAccept) { super::signal::emit_accept_helper(s); }
-    if signal_waits && u.has(PollFds) { super::signal::emit_poll_helper(s); }
+    if u.has(PollFds) {
+        // An unloaded library cannot retain a thread-local destructor.
+        if library { s.push_str("#define QQ_POLL_LIBRARY 1\n"); }
+        if signal_waits { s.push_str("#define QQ_POLL_SIGNAL 1\n"); }
+        s.push_str(super::embedded_runtime(include_str!("../../../selfhost/src/cgen_poll.qq")));
+    }
 }
 
 fn emit_crc32_helper(s: &mut String, u: &Used) {

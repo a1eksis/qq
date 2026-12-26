@@ -1,0 +1,66 @@
+import std/net
+
+_match_poll_slots(fds []int,masks []uint,results []uint) bool uses net mem:
+ expected uint[256]
+ n=fds.len
+ if n>expected.len||n!=masks.len||n!=results.len: return false
+ ready_count uint=0
+ for i..n:
+  fd=fds[i]
+  mask=masks[i]
+  actual uint[1]=[190]
+  single=poll_fds(&fd,&mask,actual.ptr,1,0)
+  if single<0||single>1||(single==0)!=(actual[0]==0): return false
+  expected[i]=actual[0]
+  if actual[0]!=0: ready_count+=1
+  results[i]=190
+ if poll_fds(fds.ptr,masks.ptr,results.ptr,n,0)!=ready_count as int: return false
+ for i..n:
+  if results[i]!=expected[i]: return false
+ true
+
+_check_duplicate_masks() int uses io mem net:
+ use listener=net.listen("127.0.0.1",0)?
+ writer=net.connect("127.0.0.1",listener.port()?)?
+ use reader=listener.accept()?
+ fds int[256]
+ ev uint[256]
+ out uint[256]
+ for i..fds.len:
+  fds[i]=-1
+  ev[i]=net.POLL_IN|net.POLL_OUT
+ fds[0]=reader.fd;ev[0]=net.POLL_IN
+ fds[2]=reader.fd;ev[2]=net.POLL_OUT
+ fds[3]=reader.fd;ev[3]=0
+ fds[4]=writer.fd;ev[4]=net.POLL_OUT
+ fds[5]=reader.fd;ev[5]=net.POLL_IN|net.POLL_OUT
+ fds[6]=reader.fd;ev[6]=net.POLL_IN
+ fds[32]=reader.fd;ev[32]=net.POLL_OUT
+ fds[64]=reader.fd;ev[64]=net.POLL_IN
+ fds[255]=reader.fd;ev[255]=net.POLL_IN|net.POLL_OUT
+ if !_match_poll_slots(fds[..7],ev[..7],out[..7]): return 31
+ if out[0]!=0||out[1]!=0||out[2]!=net.POLL_OUT||out[3]!=0||out[4]!=net.POLL_OUT||out[5]!=net.POLL_OUT||out[6]!=0: return 32
+ if writer.write_str("p")?!=1: return 33
+ if poll_fds(fds.ptr,ev.ptr,out.ptr,1,1000)!=1||out[0]!=net.POLL_IN: return 34
+ for n in [7,32,33,65,256]:
+  if !_match_poll_slots(fds[..n],ev[..n],out[..n]): return 35
+  if out[0]!=net.POLL_IN||out[1]!=0||out[2]!=net.POLL_OUT||out[3]!=0||out[4]!=net.POLL_OUT||out[5]!=(net.POLL_IN|net.POLL_OUT)||out[6]!=net.POLL_IN: return 36
+  if n>32&&out[32]!=net.POLL_OUT: return 37
+  if n>64&&out[64]!=net.POLL_IN: return 38
+  if n==256&&out[255]!=(net.POLL_IN|net.POLL_OUT): return 39
+ data byte[1]
+ if reader.read_into(data[..])?!=1||data[0]!='p': return 40
+ if !_match_poll_slots(fds[..65],ev[..65],out[..65])||out[0]!=0||out[3]!=0||out[5]!=net.POLL_OUT||out[64]!=0: return 41
+ fds[4]=-1
+ writer.close()
+ if poll_fds(fds.ptr,ev.ptr,out.ptr,1,1000)!=1||(out[0]&(net.POLL_IN|net.POLL_HUP))==0: return 42
+ closing int[4]=[reader.fd,-1,reader.fd,reader.fd]
+ closing_masks uint[4]=[net.POLL_IN,net.POLL_IN,net.POLL_IN,net.POLL_IN]
+ closing_out uint[4]
+ if !_match_poll_slots(closing[..],closing_masks[..],closing_out[..]): return 43
+ if closing_out[0]==0||closing_out[0]!=closing_out[2]||closing_out[2]!=closing_out[3]: return 45
+ if reader.read_into(data[..])?!=0: return 44
+ 0
+
+test "poll duplicate slots use their own masks":
+ assert(_check_duplicate_masks()?==0)

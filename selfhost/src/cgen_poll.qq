@@ -1,63 +1,186 @@
-/// Reuse modest poll arrays per thread. Larger one-off waits release their storage immediately.
-_storage(g *cgen.CGen, library bool) uses alloc mem:
- // A loaded library must not leave keys behind in its host after unloading.
- if library { cgen.w(g, "static struct pollfd *qq_poll_reserve(size_t n, void **tmp) { return *tmp = malloc(n * sizeof(struct pollfd)); }\n"); return }
- cgen.w(g, r"#ifdef QQ_SECONDARY
-extern struct pollfd *qq_poll_reserve(size_t, void **);
+/// Share the POSIX poll runtime with the C11 bootstrap compiler.
+import cgen.*
+
+pkg emit(g *CGen,library,signal bool) uses alloc mem:
+ if library: w(g,"#define QQ_POLL_LIBRARY 1\n")
+ if signal: w(g,"#define QQ_POLL_SIGNAL 1\n")
+ _body(g)
+
+_body(g *CGen) uses alloc mem:
+ w(g,r"enum { QQ_POLL_INLINE = 32 };
+
+/* Linux poll already returns readiness separately for each descriptor slot. */
+#ifndef __linux__
+#define QQ_POLL_GROUPED 1
+#endif
+
+struct qq_poll_buf {
+    size_t cap;
+    _Alignas(uint32_t) struct pollfd fds[];
+};
+
+#ifdef QQ_POLL_GROUPED
+static size_t qq_poll_buckets(size_t n) {
+    size_t buckets = 1;
+    while (buckets < 2 * n) buckets *= 2;
+    return buckets;
+}
+#endif
+
+#if defined(QQ_SECONDARY) && !defined(QQ_POLL_LIBRARY)
+extern struct qq_poll_buf *qq_poll_reserve(size_t, struct qq_poll_buf **);
 #else
+static struct qq_poll_buf *qq_poll_new(size_t cap) {
+    size_t stride = sizeof(struct pollfd);
+#ifdef QQ_POLL_GROUPED
+    stride += sizeof(uint32_t);
+#endif
+    if (cap > (SIZE_MAX - sizeof(struct qq_poll_buf)) / stride) return NULL;
+    size_t bytes = sizeof(struct qq_poll_buf) + cap * stride;
+#ifdef QQ_POLL_GROUPED
+    size_t buckets = qq_poll_buckets(cap);
+    if (buckets > (SIZE_MAX - bytes) / sizeof(uint32_t)) return NULL;
+    bytes += buckets * sizeof(uint32_t);
+#endif
+    struct qq_poll_buf *buf = malloc(bytes);
+    if (buf) buf->cap = cap;
+    return buf;
+}
+
+#ifndef QQ_POLL_LIBRARY
 #ifndef QQ_SHARED
 #define QQ_SHARED static
 #endif
-struct qq_poll_buf { size_t cap; struct pollfd fds[]; };
 static pthread_key_t qq_poll_key;
 static int qq_poll_ready;
 static void qq_poll_init(void) {
     qq_poll_ready = pthread_key_create(&qq_poll_key, free) == 0;
 }
-QQ_SHARED struct pollfd *qq_poll_reserve(size_t n, void **temporary) {
+QQ_SHARED
+#else
+static
+#endif
+struct qq_poll_buf *qq_poll_reserve(size_t n, struct qq_poll_buf **temporary) {
+#ifndef QQ_POLL_LIBRARY
     static pthread_once_t once = PTHREAD_ONCE_INIT;
-    // Allow a listener and a wake descriptor alongside up to 4096 peers.
+    /* Allow a listener and a wake descriptor alongside up to 4096 peers. */
     if (n <= 4096 + 2 && !pthread_once(&once, qq_poll_init) && qq_poll_ready) {
         struct qq_poll_buf *old = pthread_getspecific(qq_poll_key);
-        if (old && old->cap >= n) return old->fds;
-        size_t cap = 32;
+        if (old && old->cap >= n) return old;
+        size_t cap = QQ_POLL_INLINE;
         while (cap + 2 < n) cap *= 2;
-        cap += 2;
-        struct qq_poll_buf *buf = malloc(sizeof(*buf) + cap * sizeof(struct pollfd));
+        struct qq_poll_buf *buf = qq_poll_new(cap + 2);
         if (buf) {
-            buf->cap = cap;
             if (pthread_setspecific(qq_poll_key, buf)) *temporary = buf;
             else free(old);
-            return buf->fds;
+            return buf;
         }
     }
-    return *temporary = malloc(n * sizeof(struct pollfd));
+#endif
+    return *temporary = qq_poll_new(n);
 }
 #endif
-")
 
-pkg emit(g *cgen.CGen, library, signal bool) uses alloc mem:
- _storage(g, library)
- cgen.w(g, "static int qq_poll_fd(uint64_t fd){return(fd>>63)?-1:(fd>INT32_MAX?INT32_MAX:(int)fd); }\n")
- if signal:
-  cgen.w(g, r"static int64_t qq_poll(uint64_t fp,uint64_t ep,uint64_t rp,uint64_t n,uint64_t to){
- if(n>268435456ULL||n>~(size_t)0/sizeof(struct pollfd)-1)return -1;
- int sf=qq_signal_wait_fd();uint64_t z=n+(sf>=0);if(z>~(size_t)0/sizeof(struct pollfd))return -1;
- void *tmp=NULL;struct pollfd small[32],*pf=z<=32?small:qq_poll_reserve((size_t)z,&tmp);if(!pf)return -1;
- for(uint64_t i=0;i<n;i++){uint64_t fd,ev;memcpy(&fd,(const uint8_t*)(uintptr_t)fp+i*8,8);memcpy(&ev,(const uint8_t*)(uintptr_t)ep+i*8,8);pf[i].fd=qq_poll_fd(fd);pf[i].events=(short)((ev&1?POLLIN:0)|(ev&2?POLLOUT:0));pf[i].revents=0;}
- if(sf>=0){pf[n].fd=sf;pf[n].events=POLLIN;pf[n].revents=0;}
- int64_t ts=(int64_t)to;int t=ts<0?-1:(ts>2147483647?2147483647:(int)ts);int rc=qq_wait_ms(pf,(nfds_t)z,t,0);int sw=sf>=0&&pf[n].revents!=0;
- if(rc>=0){for(uint64_t i=0;i<n;i++){short rv=rc?pf[i].revents:0;uint64_t out=((rv&POLLIN?1ULL:0)|(rv&POLLOUT?2ULL:0)|(rv&(POLLERR|POLLNVAL)?4ULL:0)|(rv&POLLHUP?8ULL:0));memcpy((uint8_t*)(uintptr_t)rp+i*8,&out,8);}}
- if(tmp){free(tmp);}
- if(rc>=0){rc-=sw;}return(int64_t)rc;
+#ifdef QQ_POLL_GROUPED
+static uint32_t qq_poll_group(struct pollfd *pf, uint32_t *table, size_t mask,
+                              uint32_t *used, int fd, short events) {
+    uint64_t mixed = (uint64_t)(uint32_t)fd * 11400714819323198485ULL;
+    size_t h = (size_t)(mixed >> 32) & mask;
+    for (;; h = (h + 1) & mask) {
+        uint32_t group = table[h];
+        if (!group) {
+            pf[*used] = (struct pollfd){.fd = fd, .events = events};
+            return table[h] = ++*used;
+        }
+        if (pf[group - 1].fd == fd) {
+            pf[group - 1].events |= events;
+            return group;
+        }
+    }
 }
-")
- else: cgen.w(g, r"static int64_t qq_poll(uint64_t fp,uint64_t ep,uint64_t rp,uint64_t n,uint64_t to){
- if(n>268435456ULL||n>~(size_t)0/sizeof(struct pollfd))return -1;
- void *tmp=NULL;struct pollfd small[32],*pf=n<=32?small:qq_poll_reserve((size_t)n,&tmp);if(!pf)return -1;
- for(uint64_t i=0;i<n;i++){uint64_t fd,ev;memcpy(&fd,(const uint8_t*)(uintptr_t)fp+i*8,8);memcpy(&ev,(const uint8_t*)(uintptr_t)ep+i*8,8);pf[i].fd=qq_poll_fd(fd);pf[i].events=(short)((ev&1?POLLIN:0)|(ev&2?POLLOUT:0));pf[i].revents=0;}
- int64_t ts=(int64_t)to;int t=ts<0?-1:(ts>2147483647?2147483647:(int)ts);int rc=qq_wait_ms(pf,(nfds_t)n,t,0);
- if(rc>=0){for(uint64_t i=0;i<n;i++){short rv=rc?pf[i].revents:0;uint64_t out=((rv&POLLIN?1ULL:0)|(rv&POLLOUT?2ULL:0)|(rv&(POLLERR|POLLNVAL)?4ULL:0)|(rv&POLLHUP?8ULL:0));memcpy((uint8_t*)(uintptr_t)rp+i*8,&out,8);}}
- if(tmp)free(tmp);return(int64_t)rc;
+#endif
+
+static inline uint64_t qq_poll_revents(short rv, uint32_t requested) {
+    return ((requested & 1 && rv & POLLIN) ? 1ULL : 0)
+        | ((requested & 2 && rv & POLLOUT) ? 2ULL : 0)
+        | (rv & (POLLERR | POLLNVAL) ? 4ULL : 0)
+        | (rv & POLLHUP ? 8ULL : 0);
 }
+
+static int64_t qq_poll(uint64_t fp, uint64_t ep, uint64_t rp, uint64_t n, uint64_t to) {
+    if (n > 268435456ULL) return -1;
+#ifdef QQ_POLL_SIGNAL
+    int signal_fd = qq_signal_wait_fd();
+#else
+    int signal_fd = -1;
+#endif
+    size_t slots = (size_t)n + (signal_fd >= 0);
+    struct qq_poll_buf *tmp = NULL;
+    struct pollfd small[QQ_POLL_INLINE], *pf = small;
+#ifdef QQ_POLL_GROUPED
+    size_t buckets = qq_poll_buckets(slots);
+    uint32_t small_map[QQ_POLL_INLINE], small_table[2 * QQ_POLL_INLINE];
+    uint32_t *map = small_map, *table = small_table;
+#endif
+    if (slots > QQ_POLL_INLINE) {
+        struct qq_poll_buf *buf = qq_poll_reserve(slots, &tmp);
+        if (!buf) return -1;
+        pf = buf->fds;
+#ifdef QQ_POLL_GROUPED
+        map = (uint32_t *)(pf + buf->cap);
+        table = map + buf->cap;
+#endif
+    }
+#ifdef QQ_POLL_GROUPED
+    memset(table, 0, buckets * sizeof(*table));
+    uint32_t used = 0;
+#endif
+    for (size_t i = 0; i < n; i++) {
+        uint64_t fd, ev;
+        memcpy(&fd, (const uint8_t *)(uintptr_t)fp + i * 8, 8);
+        memcpy(&ev, (const uint8_t *)(uintptr_t)ep + i * 8, 8);
+        int host_fd = fd >> 63 ? -1 : fd > INT32_MAX ? INT32_MAX : (int)fd;
+        short events = (short)((ev & 1 ? POLLIN : 0) | (ev & 2 ? POLLOUT : 0));
+#ifdef QQ_POLL_GROUPED
+        if (host_fd < 0) { map[i] = 0; continue; }
+        uint32_t group = qq_poll_group(pf, table, buckets - 1, &used, host_fd, events);
+        map[i] = group | ((uint32_t)(ev & 3) << 29);
+#else
+        pf[i] = (struct pollfd){.fd = host_fd, .events = events};
+#endif
+    }
+#ifdef QQ_POLL_GROUPED
+    if (signal_fd >= 0) qq_poll_group(pf, table, buckets - 1, &used, signal_fd, POLLIN);
+    /* Keep the original nfds for the kernel's descriptor-count check. */
+    for (size_t i = used; i < slots; i++) pf[i] = (struct pollfd){.fd = -1};
+#else
+    if (signal_fd >= 0) pf[n] = (struct pollfd){.fd = signal_fd, .events = POLLIN};
+#endif
+    int64_t ti = (int64_t)to;
+    int t = ti < 0 ? -1 : ti > INT32_MAX ? INT32_MAX : (int)ti;
+    int rc = qq_wait_ms(pf, (nfds_t)slots, t, 0);
+    if (rc < 0) { if (tmp) free(tmp); return rc; }
+#ifdef QQ_POLL_GROUPED
+    int64_t ready = 0;
+#else
+    int64_t ready = rc - (rc && signal_fd >= 0 && pf[n].revents != 0);
+#endif
+    for (size_t i = 0; i < n; i++) {
+#ifdef QQ_POLL_GROUPED
+        uint32_t slot = map[i];
+        uint64_t out = 0;
+        if (rc && slot) {
+            uint32_t group = slot & 0x1fffffffU, requested = slot >> 29;
+            out = qq_poll_revents(pf[group - 1].revents, requested);
+        }
+        if (out) ready++;
+#else
+        uint64_t out = rc ? qq_poll_revents(pf[i].revents, 3) : 0;
+#endif
+        memcpy((uint8_t *)(uintptr_t)rp + i * 8, &out, 8);
+    }
+    if (tmp) free(tmp);
+    return ready;
+}
+#undef QQ_POLL_GROUPED
 ")

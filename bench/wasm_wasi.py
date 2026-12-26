@@ -176,6 +176,17 @@ assert.deepEqual(simulate({limit: 7, stop: 8}).bytes, [
     assert result.returncode == 0, result.stderr.decode()
 
 
+
+def check_seek_bounds(qq, root, release):
+    node = shutil.which("node")
+    if not node:
+        return
+    source = "seek_probe(fd uint, delta int, origin int) int uses io: seek_fd(fd,delta,origin)\nmain() {}\n"
+    wasm, _ = build(qq, root, "seek_probe", source, release, exports=("seek_probe",))
+    script = ROOT / "bench/wasm_wasi_seek.cjs"
+    result = run([node, str(script), str(wasm)])
+    assert result.returncode == 0, (result.stdout, result.stderr)
+
 def check(qq, wasmtime, root, release, node):
     plain, command = build(qq, root, "empty", "main() {}\n", release)
     assert imports(plain.read_bytes()) == {"proc_exit"}
@@ -197,6 +208,7 @@ main() uses io:
     assert imports(hello.read_bytes()) == {"fd_write", "proc_exit"}
     execute(wasmtime, hello, stdout="hello 雪\n\n0\n18446744073709551615\n-9223372036854775808\n9223372036854775807\n".encode(), stderr=b"stderr\n")
     check_line_write(qq, wasmtime, root, release, node)
+    check_seek_bounds(qq, root, release)
 
     args, _ = build(qq, root, "args", '''
 import std/os
@@ -273,6 +285,19 @@ main() int uses io:
  if n != 1: return 9
  after = rw.seek(0, fs.SEEK_CUR) !_ { return 10 }
  if after != pos: return 11
+ for origin in [fs.SEEK_CUR,fs.SEEK_END]:
+  for offset in [0x7fff_ffff_ffff_ffff,-9223372036854775808]:
+   pos = rw.seek(2, fs.SEEK_SET) !_ { return 36 }
+   rejected = false
+   _ = rw.seek(offset, origin) !io { rejected = true; 0 }
+   if !rejected: return 37
+   after = rw.seek(0, fs.SEEK_CUR) !_ { return 38 }
+   if after != pos: return 39
+   n = rw.read_into(buf[..1]) !_ { return 40 }
+   if n != 1 || buf[0] != 'X': return 41
+ pos = rw.seek(1, fs.SEEK_CUR) !_ { return 42 }
+ after = rw.seek(-2, fs.SEEK_END) !_ { return 43 }
+ if pos != 4 || after != 4: return 44
  meta = rw.stat() !_ { return 12 }
  path_meta = fs.stat("sample.bin") !_ { return 13 }
  if meta.size != 6 || path_meta.size != 6: return 14
@@ -401,10 +426,11 @@ def main():
             profile.mkdir()
             if args.line_writes:
                 check_line_write(args.qq.resolve(), None, profile, release, node)
+                check_seek_bounds(args.qq.resolve(), profile, release)
             else:
                 check(args.qq.resolve(), args.wasmtime, profile, release, node)
     if args.line_writes:
-        print("WASI dev and release line writes passed")
+        print("WASI dev and release Node line writes and seek ranges passed")
 
 
 if __name__ == "__main__":

@@ -105,14 +105,23 @@ def check(compiler: Path, root: Path) -> None:
     assert limit["phase"] == "run" and "16 MiB" in limit["err"]
 
     (root / "probe.qq").write_text(PROBE)
+    default = subprocess.run(
+        [compiler, "build", "--release", "--receipt", "-", "-o", "default-build", "probe.qq"],
+        capture_output=True, cwd=root, env=settings, timeout=30, check=True,
+    )
+    expected = json.loads(default.stdout)["target"]
     built = result("probe.qq", "--", "--help", "", name=compiler.name)
     verify(built, 1, 9)
-    assert built["target"] == "native" and built["release"] is True
+    assert built["target"] == expected and built["release"] is True, built
     artifacts = (root / "paths").read_text().splitlines()
     assert len(artifacts) == 10 and len(set(artifacts)) == 1
     assert not Path(artifacts[0]).exists()
     assert Path(artifacts[0]).parent.parent.resolve() == tmp.resolve()
     assert result("probe.qq", status=1)["phase"] == "build"
+    (root / "explicit.qq").write_text("main(): _=1\n")
+    explicit = result("--warmup", "0", "--runs", "1", "-t", "native", "explicit.qq")
+    verify(explicit, 0, 1)
+    assert explicit["target"] == "native" and explicit["release"] is True, explicit
     assert not list(tmp.iterdir())
 
 

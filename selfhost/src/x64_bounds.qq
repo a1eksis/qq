@@ -62,12 +62,59 @@ _repeat(cp const *byte, ip const *XInsn, tgt const *byte, m, first uint) uint us
   elif !(_move(x) || _full_flags(x) || k == XI_TEST) || (xinsn_writes(x) & operands) != 0: break
  m
 
+_checked_read(x const *XInsn) bool:
+ x.kind == XI_RAW && x.r1 == XIR_CHECKED_READ
+
+_same_bytes(cp const *byte, a, b const *XInsn) bool uses mem:
+ if a.len != b.len: return false
+ for k..(a.len as uint):
+  if cp[(a.off as uint)+k] != cp[(b.off as uint)+k]: return false
+ true
+
+// An indexed read can feed later uses on the same fallthrough. Check the
+// complete address and result registers and stop at possible memory writes.
+_reuse_read(cp const *byte, ip *XInsn, tgt const *byte, m, first uint) bool uses mem:
+ start = first+2
+ if start >= m || tgt[start] != 0 || !_checked_read(&ip[start]): return false
+ a = &ip[first]; seed = &ip[start]
+ adr, val, _ = raw_rw(cp, seed.off as uint, seed.len as uint)
+ live = adr | (1 << (a.r1 as uint)) | (1 << (a.r2 as uint))
+ if adr == 0 || val == 0 || ((adr | val) & _FLAGS) != 0 || (live & val) != 0: return false
+ live |= val
+ prev = if first > 0 && tgt[first] == 0 && ip[first-1].kind == XI_LEA && ip[first-1].r1 == a.r1 && ip[first-1].r2 != a.r1: first-1 else: m
+ if prev < m:
+  inp = xinsn_reads(&ip[prev])
+  if (inp & val) != 0: prev = m else: live |= inp
+ limit = if m-start < _WINDOW: m else: start+_WINDOW
+ exit_at = m; i = start+1; again = m
+ while i < limit && i < exit_at:
+  if tgt[i] != 0: break
+  x = &ip[i]; k = x.kind
+  if _compare(x) && i+1 < m && _trap(&ip[i+1]):
+   if tgt[i+1] != 0: break
+   j = i+2
+   if j < exit_at && j < m && tgt[j] == 0 && a.r1 == x.r1 && a.r2 == x.r2 && _checked_read(&ip[j]) && _same_bytes(cp, seed, &ip[j]):
+    if !_flags_overwritten(cp, ip, tgt, m, j+1): return false
+    for n in i..(j+1) { ip[n].kind = XI_DEAD; ip[n].len = 0; ip[n].mod = 1 }
+    if again+1 == i { ip[again].kind = XI_DEAD; ip[again].len = 0; ip[again].mod = 1 }
+    return true
+   i += 2; continue
+  if k == XI_JCC32 || k == XI_JCC8:
+   to = x.aux as uint
+   if to <= i || to > m || tgt[to] == 0: break
+   if to < exit_at: exit_at = to
+  elif prev < m && k == XI_LEA && x.r1 == ip[prev].r1 && x.r2 == ip[prev].r2 && x.aux == ip[prev].aux: again = i
+  elif k != XI_DEAD && (!(_move(x) || _full_flags(x) || k == XI_TEST) || (xinsn_writes(x) & live) != 0): break
+  i++
+ false
+
 // A successful first trap comparison proves the same unsigned relation on
 // the uninterrupted fallthrough. A branch may leave that path entirely.
 pkg remove_repeats(cp const *byte, ip *XInsn, m uint, tgt const *byte) bool uses mem:
  changed = false
  for i..m:
   if !_compare(&ip[i]) || i+1 >= m || tgt[i+1] != 0 || !_trap(&ip[i+1]): continue
+  if _reuse_read(cp, ip, tgt, m, i) { changed = true; continue }
   j = _repeat(cp, ip, tgt, m, i)
   if j == m: continue
   for k in j..j+2 { ip[k].kind = XI_DEAD; ip[k].len = 0; ip[k].mod = 1 }

@@ -93,8 +93,8 @@ impl Checker<'_> {
                 return self.types.error;
             }
             if ty == self.types.error { return self.types.error; }
-            if !self.numeric_element(ty, false) {
-                if ctx.report { self.diags.error("E116", p.span, "owned closure parameters must be numeric or bool"); }
+            if self.contains_void(ty) {
+                if ctx.report { self.diags.error("E116", p.span, "owned closure parameters must have a value type"); }
                 return self.types.error;
             }
         }
@@ -160,11 +160,6 @@ impl Checker<'_> {
     pub(super) fn materialize_owned(&mut self, arena: &mut Arena) {
         for (id, sid) in std::mem::take(&mut self.owned.literals) {
             let span = arena.get_expr(id).1;
-            let fid = self.types.owned_invoke(sid).expect("owned closure method");
-            let f = &self.fns[fid.0 as usize];
-            if !matches!(self.types.get(f.ret), Ty::Void | Ty::Int { .. } | Ty::Float { .. } | Ty::Bool | Ty::Error) {
-                self.diags.error("E116", span, "owned closure must return a scalar or void");
-            }
             let record = &self.types.structs[sid.0 as usize];
             let mut fields = Vec::with_capacity(record.fields.len());
             for cap in &record.fields {

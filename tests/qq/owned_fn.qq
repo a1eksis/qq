@@ -211,3 +211,41 @@ test "a failed move call unwinds its locals and keeps its captures":
  }
  assert((_retry(f) !stop: 0)==12)
  assert(trace==223)
+
+struct _Row: index, start, len uint
+enum _Read: Found(_Row), End
+
+test "move closures pass tagged records and return a view of the argument":
+ offset=1
+ next=move |r _Read, i *uint, text str| {
+  match r {
+   .Found(row) {
+    *i=row.index
+    text[row.start+offset..row.start+row.len]
+   }
+   .End: ""
+  }
+ }
+ i=0
+ assert(next(_Read.Found(_Row{3,1,4}),&i,"abcdef")=="cde" && i==3)
+ assert(next(_Read.End,&i,"other")=="" && i==3)
+
+test "a fallible move closure transfers an owner on success and drops it on failure":
+ trace=0
+ take=move |m _Mark, ok bool| {
+  if !ok: fail skip
+  m
+ }
+ _=take(_Mark{3},false) !skip: _Mark{4}
+ assert(trace==34)
+ m=take(_Mark{5},true) !skip: _Mark{1}
+ assert(m.digit==5 && trace==34)
+ m.close()
+ assert(trace==345)
+
+test "an owned callback borrows a vector for a scoped callback":
+ v=_numbers()
+ offset=2
+ f=move |s const *vec.Vec<uint>, map Fn(uint) uint| { offset+map(s[0]) }
+ assert(f(&v,|n| n/2)==23)
+ assert(f(&v,|n| n*2)==86)

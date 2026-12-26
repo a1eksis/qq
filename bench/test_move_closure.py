@@ -10,7 +10,6 @@ import subprocess
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
-SCALAR = "owned closure parameters must be numeric or bool"
 CASES = (
     ("fallible_literal", "E116", "fallible move", """main() uint uses alloc:
  f OwnedFn()=move || { fail bad }
@@ -26,32 +25,30 @@ main() uint uses alloc:
  f OwnedFn()=opt(move || { 8 }) else return 1
  0
 """),
-    ("callback_pointer", "E116", SCALAR, '''import std/par
-import std/str
-import std/vec
-struct State {items vec.Vec<str.Buf>, count uint}
-test "move pointer closure":
- lk=par.shared_lock(State{items=vec.new<str.Buf>() count=0})
- item=str.buf_from("hello")
- lk.mutate(move |st *State| {
-  st.count+=1
-  st.items.push(item)
- })
-'''),
-    ("pointer", "E116", SCALAR, '''test "move pointer parameter block":
- v uint=0
- g=|p *uint| { *p=*p+1 }
- g(&v)
- f=move |p *uint| { *p=*p+1 }
- f(&v)
-'''),
-    ("qualified", "E116", SCALAR, '''import std/str
-test "qualified type": f=move |s const *str.Buf| { s.len }
-'''),
+    ("scoped_callback", "E116", "expected 'Fn(*uint)', got 'owned closure'", """test "scoped and owned callbacks":
+ f Fn(*uint)=move |x *uint| { *x+=1 }
+"""),
+    ("void", "E116", "must have a value type", 'test "void": f=move |p void| { 1 }\n'),
+    ("return_capture", "E122", "returned value refers to local", """bad() *uint:
+ n=0
+ f=move || { &n }
+ f()
+"""),
+    ("return_argument", "E122", "returned value refers to local", """bad() *uint:
+ n=0
+ f=move |p *uint| { p }
+ f(&n)
+"""),
+    ("moved_argument", "E123", "moved owning value 'b'", """import std/str
+bad() uses alloc:
+ b=str.buf_from("hello")
+ f=move |s str.Buf| { s }
+ _=f(b)
+ _=b.len
+"""),
     ("malformed", "E010", "expected a type", 'test "missing type": f=move |p *| { p }\n'),
     ("missing_pointee", "E010", "expected a type", 'test "missing type": f=move |p const ***, q uint| { p }\n'),
     ("missing_element", "E010", "expected a type", 'test "missing type": f=move |p ?[]| { p }\n'),
-    ("function", "E116", SCALAR, 'test "function type": f=move |p Fn(uint) -> uint uses io| { 1 }\n'),
     ("depth", "E020", "nesting depth", 'test "depth": f=move |p ' + "*" * 520 + 'uint| { 1 }\n'),
     ("spelling", "E108", "try 'mode'", 'test "spelling":\n mode=false\n _=move || true\n'),
     ("expression", "E010", "move |x uint| { x+1 }", '''test "typed expression":
@@ -110,7 +107,7 @@ def main() -> None:
                     raise SystemExit(f"{exe.name} {name} unexpectedly returned {result.returncode}\n{result.stdout}{result.stderr}")
                 errors = json.loads(result.stdout)["errors"]
                 codes = [e["code"] for e in errors]
-                if (codes != [code] and not (name == "callback_pointer" and codes == [code, "E122"])) or hint not in errors[0]["msg"]:
+                if codes != [code] or hint not in errors[0]["msg"]:
                     raise SystemExit(f"{exe.name} {name} unexpected diagnostics {errors}")
                 results.append([(e["code"], e["line"], e["col"], e["msg"]) for e in errors])
             if results[0] != results[1]:

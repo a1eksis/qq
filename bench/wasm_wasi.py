@@ -102,7 +102,7 @@ def execute(wasmtime, wasm, arguments=(), environment=(), input=b"", status=0,
     return result.stdout
 
 
-def check_line_write(qq, wasmtime, root, release):
+def check_line_write(qq, wasmtime, root, release, node):
     short = "s" * 60 + "雪"
     long = "l" * 61 + "雪"
     wasm, _ = build(qq, root, "lines", f'''
@@ -115,8 +115,8 @@ main() uses io:
 ''', release)
     stdout = f"{short}\n{long}\n\n".encode()
     stderr = "stderr α\n\n".encode()
-    execute(wasmtime, wasm, stdout=stdout, stderr=stderr)
-    node = shutil.which("node")
+    if wasmtime is not None:
+        execute(wasmtime, wasm, stdout=stdout, stderr=stderr)
     if not node:
         return
     source = r'''
@@ -176,7 +176,7 @@ assert.deepEqual(simulate({limit: 7, stop: 8}).bytes, [
     assert result.returncode == 0, result.stderr.decode()
 
 
-def check(qq, wasmtime, root, release):
+def check(qq, wasmtime, root, release, node):
     plain, command = build(qq, root, "empty", "main() {}\n", release)
     assert imports(plain.read_bytes()) == {"proc_exit"}
     execute(wasmtime, plain, stdout=b"")
@@ -196,7 +196,7 @@ main() uses io:
 ''', release)
     assert imports(hello.read_bytes()) == {"fd_write", "proc_exit"}
     execute(wasmtime, hello, stdout="hello 雪\n\n0\n18446744073709551615\n-9223372036854775808\n9223372036854775807\n".encode(), stderr=b"stderr\n")
-    check_line_write(qq, wasmtime, root, release)
+    check_line_write(qq, wasmtime, root, release, node)
 
     args, _ = build(qq, root, "args", '''
 import std/os
@@ -384,8 +384,13 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--qq", type=Path, default=ROOT / "bin/qq")
     parser.add_argument("--wasmtime", default=shutil.which("wasmtime"))
+    parser.add_argument("--line-writes", action="store_true",
+                        help="check short and partial WASI writes with Node")
     args = parser.parse_args()
-    if not args.wasmtime:
+    node = shutil.which("node")
+    if args.line_writes and not node:
+        parser.error("node is required for --line-writes")
+    if not args.line_writes and not args.wasmtime:
         parser.error("wasmtime is required")
     local = ROOT / ".local"
     local.mkdir(exist_ok=True)
@@ -394,7 +399,12 @@ def main():
         for release in (False, True):
             profile = root / ("release" if release else "dev")
             profile.mkdir()
-            check(args.qq.resolve(), args.wasmtime, profile, release)
+            if args.line_writes:
+                check_line_write(args.qq.resolve(), None, profile, release, node)
+            else:
+                check(args.qq.resolve(), args.wasmtime, profile, release, node)
+    if args.line_writes:
+        print("WASI dev and release line writes passed")
 
 
 if __name__ == "__main__":

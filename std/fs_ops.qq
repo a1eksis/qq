@@ -46,19 +46,29 @@ pkg push_join(b *str.Buf,dir,nm str) uses alloc:
  b.push(nm)
 
 pkg mkdir_all_d(path str,depth uint)!io uses io:
- p=trim_slash(path)
- if !ok_path(p)||depth>128: fail io
+ if !ok_path(path)||depth>128: fail io
  if fs_at.supported():
+  p=trim_slash(path)
   _at_path_ok(p,depth) else io
   fs_at.close(fs_at.open_dir(p,true)?)
   return
+ _mkdir_all_fallback(path,depth,fs_at.windows())?
+
+_mkdir_all_fallback(path str,depth uint,win bool)!io uses io:
+ if depth>128: fail io
+ root=win&&paths.win_root(path)
+ p=if root: path else: _trim_sep(path,win)
  k=sys_path_kind(p)
  if k==fs.PK_DIR: return
- if k==fs.PK_FILE||k==fs.PK_OTHER: fail io
- par=str.path_dir(p)
+ if root||k==fs.PK_FILE||k==fs.PK_OTHER: fail io
+ par=if win: paths.sibling_prefix(p,true) else: str.path_dir(p)
+ parent_root=win&&paths.win_root(par)
+ if win&&!parent_root: par=_trim_sep(par,true)
  if par.len>0&&par!=p&&par!=".":
   pk=sys_path_kind(par)
-  if pk==fs.PK_MISSING: mkdir_all_d(par,depth+1)?
+  if pk==fs.PK_MISSING:
+   // Win32 can fail to stat a share root even when creating its child works.
+   if !parent_root: _mkdir_all_fallback(par,depth+1,win)?
   elif pk!=fs.PK_DIR&&!(pk==fs.PK_LINK&&file_exists(par)): fail io
  if mkdir(p)==0&&sys_path_kind(p)==fs.PK_DIR: return
  if sys_path_kind(p)==fs.PK_DIR: return

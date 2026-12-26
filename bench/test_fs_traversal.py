@@ -304,6 +304,59 @@ int __wrap_fsync(int fd) {
         assert (out / "data").read_bytes() == (b"before" if step == 1 else b"after")
 
 
+WINDOWS_REMOVE = r'''import std/fs
+import std/os
+import std/str
+
+main() int uses io alloc:
+ cwd=os.cwd() !io: return 1
+ if cwd.len<3||cwd.as_str()[1]!=':': return 2
+ prefix=str.buf_from("\\\\?\\")
+ for c in cwd.as_str(): prefix.push_byte(if c=='/': '\\' else: c)
+ root=f"{prefix.as_str()}\\erase"
+ child=f"{root}\\sub"
+ leaf=f"{child}\\leaf"
+ if !fs.is_dir(root)||!fs.is_dir(child): return 3
+ data=fs.read_all(leaf) !_: return 4
+ if data.as_str()!="keep until removal": return 5
+ volume=f"{prefix.as_str()[..6]}\\"
+ refused=false
+ fs.remove_all(volume) !io { refused=true }
+ if !refused||!fs.is_dir(root): return 10
+ fs.remove_all(root) !io: return 6
+ if fs.exists(root)||fs.exists(child)||fs.exists(leaf): return 7
+ keep=fs.read_all("keep.txt") !_: return 8
+ if keep.as_str()!="sibling": return 9
+ 0
+'''
+
+
+
+def windows_remove_extended(qq, tmp, settings):
+    wine = Path("/usr/lib/wine/wine64")
+    if platform.system() != "Linux" or not wine.is_file():
+        return
+    source = tmp / "remove_extended.qq"
+    source.write_text(WINDOWS_REMOVE)
+    exe = tmp / "remove_extended.exe"
+    run([qq, "build", "--release", "-t", "x86_64-windows", "--verify-output", "-o", exe, source], tmp, settings)
+    prefix = tmp / "wineprefix"
+    work = prefix / "drive_c/qq-remove"
+    (work / "erase/sub").mkdir(parents=True)
+    (work / "erase/sub/leaf").write_bytes(b"keep until removal")
+    (work / "keep.txt").write_bytes(b"sibling")
+    private = dict(settings, WINEPREFIX=str(prefix), WINEARCH="win64", WINEDEBUG="-all", DISPLAY="")
+    try:
+        run([wine, exe], work, private)
+        assert not (work / "erase").exists()
+        assert (work / "keep.txt").read_bytes() == b"sibling"
+    finally:
+        server = wine.with_name("wineserver64")
+        if server.is_file():
+            run([server, "-k"], work, private, expect=None)
+    print("PASS extended Windows recursive removal under Wine64")
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--qq", type=Path, default=ROOT / "bin/qq")
@@ -362,6 +415,7 @@ def main():
             if args.qqc:
                 unknown_types(args.qqc.resolve(), tmp / "seed-unknown", settings)
         windows_aliases(qq, tmp, settings)
+        windows_remove_extended(qq, tmp, settings)
         if platform.system() == "Darwin":
             # Verify signed macOS root aliases (/tmp, /var -> /private/*) still pin every nested component.
             mac_src = tmp / "mac_alias.qq"

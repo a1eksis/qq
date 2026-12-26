@@ -74,16 +74,20 @@ _mkdir_all_fallback(path str,depth uint,win bool)!io uses io:
  if sys_path_kind(p)==fs.PK_DIR: return
  fail io
 
-_remove_all_d(path str,depth uint)!io uses io alloc:
+_remove_all_d(path str,depth uint,sep byte)!io uses io alloc:
  if depth>128: fail io
  k=sys_path_kind(path)
  if k==fs.PK_MISSING: return
  if k!=fs.PK_DIR { remove_file(path)==0 else io; return }
- d=fs.list_dir(path)?
+ child=str.buf_with_cap(if path.len>65536: 256 else: path.len+1)
+ child.push(path); child.push_byte(sep)
+ base=child.len
+ // Extended paths require backslashes. The explicit separator also preserves a multibyte name's final byte.
+ d=fs.list_dir(if sep=='\\': child.as_str() else: path)?
  for nm, _ in d.iter():
-  cb=str.buf_with_cap(if path.len>65536||nm.len>65536: 256 else: path.len+1+nm.len)
-  push_join(&cb,path,nm)
-  _remove_all_d(cb.as_str(),depth+1)?
+  child.push(nm)
+  _remove_all_d(child.as_str(),depth+1,sep)?
+  child.truncate(base)
  sys_rmdir(path)==0 else io
 
 _at_path_ok(path str,depth uint) bool:
@@ -130,7 +134,8 @@ pkg remove_all_impl(path str)!io uses io alloc:
   defer fs_at.close(fd)
   _remove_all_at(fd,name,0)?
   return
- _remove_all_d(p,0)?
+ sep=if win&&(str.starts_with(p,"\\\\?\\")||str.starts_with(p,"\\\\.\\")): '\\' else: '/'
+ _remove_all_d(p,0,sep)?
 
 pkg remove_dir_impl(path str)!io uses io:
  ok_path(path) else io

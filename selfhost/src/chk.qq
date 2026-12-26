@@ -447,6 +447,10 @@ _check_ret(fc *FnCtx, sid, eid uint):
  if fc.report && f.ret_inf && vt == T_VOID && fc.empty_return == NO && !expr_exits(fc.sm, eid, false): fc.empty_return = sid
  if f.ret_inf && vt != T_ERR: merge_inf_ret_e(fc, vt, eid, ex.file, ex.line, ex.col)
 
+pkg branch_inferred_hint(fc *FnCtx, required bool, ty uint) bool:
+ // During reporting, an error hint suppresses follow-on diagnostics.
+ required && ty != T_VOID && (ty != T_ERR || (fc.report && !fc.in_fp))
+
 check_if(fc *FnCtx, id uint, tail_exp uint, is_expr bool) uint uses alloc mem io:
  d = fc.sm.ctx.ifs[id]; ct = check_cond(fc, d.cond, d.bind, tail_exp)
  sv = is_expr || (tail_exp != NO && tail_exp != T_VOID); rc = sv || fc.in_inf_ret_tail
@@ -462,7 +466,7 @@ check_if(fc *FnCtx, id uint, tail_exp uint, is_expr bool) uint uses alloc mem io
   hint = if tail_exp == NO && rc && leading_exits && d.eb_n != 0: patterns.if_enum_hint(fc, d, i) else: NO
   fc.push_scope()
   if el.has_bind { bt = fc.sm.unwrap_opt(ect); vid = fc.define(el.bind, bt); fc.sm.elif_var[eid] = vid; fc.sm.elif_ty[eid] = bt }
-  eexp = if tail_exp != NO: tail_exp elif rc && res.ty != T_VOID: res.ty else: hint
+  eexp = if tail_exp != NO: tail_exp elif branch_inferred_hint(fc, rc, res.ty): res.ty else: hint
   et = check_block(fc, el.b_s, el.b_n, eexp); fc.pop_scope()
   cex = fc.sm.ctx.exprs[el.cond]; res = safety_chk.unify_arm(fc, res, et, el.b_s, el.b_n, rc, sv, cex.file, cex.line, cex.col)
   leading_exits = leading_exits && res.div
@@ -470,7 +474,7 @@ check_if(fc *FnCtx, id uint, tail_exp uint, is_expr bool) uint uses alloc mem io
   if fc.report && is_expr && has_nonnull_default0(fc.sm, res.ty) { cex0 = fc.sm.ctx.exprs[d.cond]; err_code(fc.sm.ctx, "E116", cex0.file, cex0.line, cex0.col, "missing 'else' branch producing non-null type") }
   return T_VOID
  fc.push_scope()
- eexp = if tail_exp != NO: tail_exp elif rc && res.ty != T_VOID: res.ty else: NO
+ eexp = if tail_exp != NO: tail_exp elif branch_inferred_hint(fc, rc, res.ty): res.ty else: NO
  ebt = check_block(fc, d.eb_s, d.eb_n, eexp); fc.pop_scope()
  cex0 = fc.sm.ctx.exprs[d.cond]; safety_chk.unify_arm(fc, res, ebt, d.eb_s, d.eb_n, rc, sv, cex0.file, cex0.line, cex0.col).ty
 

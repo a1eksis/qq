@@ -101,6 +101,11 @@ impl Checker<'_> {
         Some(self.types.intern(Ty::Enum(eid)))
     }
 
+    fn branch_inferred_hint(&self, ctx: &FnCtx, required: bool, ty: TyId) -> Option<TyId> {
+        // During reporting, an error hint suppresses follow-on diagnostics.
+        (required && ty != self.types.void && (ty != self.types.error || ctx.report)).then_some(ty)
+    }
+
     pub(super) fn check_if(&mut self, arena: &Arena, ctx: &mut FnCtx, p: &IfParts<'_>, tail_exp: Option<TyId>, stmt_id: Option<StmtId>) -> TyId {
         let ct = self.check_cond(arena, ctx, p.cond, p.cond_bind.as_deref(), tail_exp);
         let req_c = stmt_id.is_none() || tail_exp.is_some_and(|t| t != self.types.void) || ctx.in_inf_ret_tail;
@@ -157,7 +162,7 @@ impl Checker<'_> {
         let mut leading_exits = res_div;
         for (i, (eb, ec, ebody)) in p.elifs.iter().enumerate() {
             let ect = self.check_cond(arena, ctx, *ec, eb.as_deref(), None);
-            let exp = tail_exp.or_else(|| (req_c && res != self.types.void).then_some(res));
+            let exp = tail_exp.or_else(|| self.branch_inferred_hint(ctx, req_c, res));
             let exp = if exp.is_none() && req_c && leading_exits && !p.else_body.is_empty() {
                 let peers = p.elifs[i + 1..].iter().filter_map(|(bind, _, body)| bind.is_none().then_some(body.as_slice()));
                 self.enum_branch_hint(arena, ctx, ebody, peers.chain(std::iter::once(p.else_body)))
@@ -176,7 +181,7 @@ impl Checker<'_> {
             self.types.void
         } else {
             ctx.push_scope();
-            let exp = tail_exp.or_else(|| (req_c && res != self.types.void).then_some(res));
+            let exp = tail_exp.or_else(|| self.branch_inferred_hint(ctx, req_c, res));
             let et = self.check_block(arena, ctx, p.else_body, exp);
             ctx.pop_scope();
             self.unify_arm(arena, ctx, (res, res_ca, res_div), et, p.else_body, req_c, strict_void, arena.get_expr(p.cond).1).0
@@ -220,7 +225,7 @@ impl Checker<'_> {
             ctx.push_scope();
             self.check_pattern(ctx, st, &arm.pat, arm.span, true);
             let exp = if let Some(s) = seed { self.arm_exp_block(arena, ctx, &arm.body, pat_binds(&arm.pat), s) }
-                else { tail_exp.or_else(|| (req_c && res != self.types.void).then_some(res)).or(hint) };
+                else { tail_exp.or_else(|| self.branch_inferred_hint(ctx, req_c, res)).or(hint) };
             let at = self.check_block(arena, ctx, &arm.body, exp);
             ctx.pop_scope();
             (res, res_ca, res_div) = self.unify_arm(arena, ctx, (res, res_ca, res_div), at, &arm.body, req_c, strict_void, arm.span);

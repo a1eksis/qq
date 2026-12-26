@@ -95,7 +95,7 @@ pub(super) fn incoming_parameter(c: &Checked, cfg: &Scfg, st: &State, base: Expr
 
 // A literal's field address is also carried on its root for whole-value reads.
 // Narrow only unambiguous copies with a matching loan on a disjoint field.
-fn siblings(st: &State, key: u64) -> bool {
+pub(super) fn siblings(st: &State, key: u64) -> bool {
     let root = root_only(key);
     if key == root || key & (1 << 52) != 0 || !local_temp(root) { return false; }
     let mut found = false;

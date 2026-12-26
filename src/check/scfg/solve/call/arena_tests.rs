@@ -40,6 +40,37 @@ fn findings_in(source: &str, extra: &str, module_name: &str) -> Vec<Diag> {
 }
 
 #[test]
+fn projected_owner_return_drops_only_proven_sibling_loans() {
+    let mut cfg = Scfg::new(0);
+    let record = cfg.add_place(ScfgPlace { root_kind: SC_ROOT_LOCAL, root: 0, ..ScfgPlace::default() });
+    let owner = cfg.project(record, ScfgProjection { kind: SC_PROJ_FIELD, value: 0, origin_expr: SC_NO });
+    let sibling = cfg.project(record, ScfgProjection { kind: SC_PROJ_FIELD, value: 1, origin_expr: SC_NO });
+    let returned = cfg.add_place(ScfgPlace { root_kind: SC_ROOT_TEMP, root: 0, ..ScfgPlace::default() });
+    let local = cfg.add_place(ScfgPlace { root_kind: SC_ROOT_LOCAL, root: 1, ..ScfgPlace::default() });
+    let (root, sibling, returned, local) = (root_key(&cfg, record), place_key(&cfg, sibling),
+        place_key(&cfg, returned), place_key(&cfg, local));
+    let sibling_loan = Dep { target: local, kind: 1, address: true, ..Dep::default() };
+
+    let mut st = State::default();
+    let _ = add_dep(&mut st, Dep { place: root, ..sibling_loan });
+    let _ = add_dep(&mut st, Dep { place: sibling, ..sibling_loan });
+    copy_backing(&cfg, &mut st, returned, owner, 0);
+    assert!(!st.deps.iter().any(|d| d.place == returned && d.target == local));
+
+    let mut uncertain = State::default();
+    let _ = add_dep(&mut uncertain, Dep { place: root, conditional: true, ..sibling_loan });
+    let _ = add_dep(&mut uncertain, Dep { place: sibling, conditional: true, ..sibling_loan });
+    copy_backing(&cfg, &mut uncertain, returned, owner, 0);
+    assert!(uncertain.deps.iter().any(|d| d.place == returned && d.target == local));
+
+    let mut saturated = State { saturated: true, ..State::default() };
+    let _ = add_dep(&mut saturated, Dep { place: root, ..sibling_loan });
+    let _ = add_dep(&mut saturated, Dep { place: sibling, ..sibling_loan });
+    copy_backing(&cfg, &mut saturated, returned, owner, 0);
+    assert!(saturated.deps.iter().any(|d| d.place == returned && d.target == local));
+}
+
+#[test]
 fn scalar_arena_reset_invalidates_allocations_and_preserves_descriptor_addresses() {
     let declarations = "import std/mem\nstruct Row: text str\npack(s str) Row: Row{s}\n";
     for reset in ["a.reset()", "a.rewind(0)", "p.reset()", "p.rewind(0)"] {

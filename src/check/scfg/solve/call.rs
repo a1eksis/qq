@@ -173,8 +173,9 @@ fn preserve_pointer_return(c: &Checked, eid: u32) -> bool {
 
 fn copy_backing(cfg: &Scfg, st: &mut State, dst: u64, src: u32, kind: u8) {
     let (key, root) = (place_key(cfg, src), root_key(cfg, src));
+    let sibling_fields = !st.saturated && key != root && super::copy::siblings(st, key);
     let deps: Vec<_> = st.deps.iter().copied().filter(|d|
-        d.place == key || d.place == root || (key == root && root_only(d.place) == root)).collect();
+        d.place == key || (d.place == root && !sibling_fields) || (key == root && root_only(d.place) == root)).collect();
     for mut d in deps {
         // Whole-record returns relocate carried backing fields with their descriptor.
         if d.carried {

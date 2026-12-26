@@ -40,6 +40,18 @@ check(b *str.Buf) byte uses alloc:
  moved.push("x")
  view[0]
 '''
+OWNED_RETURN = '''import std/vec
+struct Walk: out vec.Vec<byte>, counts *uint
+get() vec.Vec<byte> uses alloc:
+ n uint=0
+ w=Walk{out=vec.zeros<byte>(1),counts=&n}
+ *w.counts=1
+ w.out[0]=1
+ w.out.take()
+main() uses alloc:
+ v=get()
+ assert(v[0]==1)
+'''
 
 
 def check(binary, path, sdk):
@@ -67,6 +79,8 @@ def main():
         stale.write_text(STALE)
         pointer = Path(tmp) / "pointer.qq"
         pointer.write_text(POINTER)
+        owned = Path(tmp) / "owned-return.qq"
+        owned.write_text(OWNED_RETURN)
         for compiler in (args.stage0.resolve(), args.selfhost.resolve()):
             marker, errors = check(compiler, source, sdk)
             assert not errors, (compiler, source, errors)
@@ -80,6 +94,8 @@ def main():
             local = Counter((row["code"], row["line"], row["col"]) for row in errors
                             if Path(row["file"]).name == pointer.name)
             assert local == {("E130", len(POINTER.splitlines()), 2): 1}, (compiler, errors)
+            _, errors = check(compiler, owned, sdk)
+            assert not any(Path(row["file"]).name == owned.name for row in errors), (compiler, errors)
             print(f"{compiler.name} checked {marker['fns_checked']} bodies and passed all caller checks")
 
 

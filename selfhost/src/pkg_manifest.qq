@@ -76,13 +76,13 @@ discover_root(sp *Pool, start str, err *str) str uses io alloc mem:
   cw = os.cwd() !_:
    *err = "cwd_fail"
    return ""
-  norm_path(sp, sp.dup(cw.as_str()))
- else: norm_path(sp, start)
+  sp.dup(cw.as_str())
+ else: source_path.logical(sp,start,source_path.volume(start)>0)
  for _..64:
   cand = pkg_cache.join_raw(sp, dir, "qq.toml")
   if fs.path_kind(cand) != fs.PK_MISSING: return dir
   if dir in "/", ".": break
-  nd = str.path_dir(dir)
+  nd = source_path.parent(dir,source_path.volume(dir)>0)
   if nd == dir: break
   dir = nd
  *err = "no_qq_toml"
@@ -348,7 +348,7 @@ read_deps(sp *Pool, dir str, out *Vec<Dep>, err *str, raw ?*str=none, max_bytes 
  parse_deps_str(sp,text,out,err,policy,meta,dev_deps)
 
 // Resolve imports and permissions against the exact manifest discovered for this load.
-pkg parse_deps_str(sp *Pool,text str,out *Vec<Dep>,err *str,policy ?*pkg_policy.Policy,meta ?*PkgMeta=none,dev_deps ?*Vec<Dep>=none) bool uses alloc mem:
+pkg parse_deps_str(sp *Pool,text str,out *Vec<Dep>,err *str,policy ?*pkg_policy.Policy,meta ?*PkgMeta=none,dev_deps ?*Vec<Dep>=none) bool uses io alloc mem:
  doc = toml.parse(text) !_ { *err = _manifest_error(sp, text); return false }
  m = PkgMeta{}; scope = ""; dev_count=if dd=dev_deps: dd.len else: 0
  lines = str.lines(text); n = 0; line = ""
@@ -380,7 +380,7 @@ pkg parse_deps_str(sp *Pool,text str,out *Vec<Dep>,err *str,policy ?*pkg_policy.
     dev_count++
     if dev_count>MAX_RESOLVE_PACKAGES { *err = "resolve_limit_packages"; return false }
    d = _parse_dep_val(sp, sp.dup(k), src, v)
-   if d.kind == 0 { *err = join2(sp, "bad_spec:", k); return false }
+   if d.kind==0 || (d.kind==SPEC_PATH && pkg_paths.drive_relative(d.val)) { *err=join2(sp,"bad_spec:",k); return false }
    if scope == "dev-deps" { if dst=dev_deps: dst.push(d) } else: out.push(d)
    continue
   pos = 0; k = _key_part(sp, key, &pos)
@@ -461,10 +461,11 @@ parse_cli_spec(sp *Pool, raw str, root str, alias str, err *str) Dep uses io all
   if !is_valid_pkg_name(nm) { *err = join2(sp, "bad_pkg:", nm); return bad }
   return Dep{name=sp.dup(nm) kind=SPEC_URL val=sp.dup(u)}
  explicit=str.starts_with(rest,"path:")
- if explicit || str.contains(rest,"/") || rest in ".","..":
+ if explicit || pkg_paths.looks_local(root,rest):
   p=if explicit: rest[5..] else: rest
   if p.len==0 { *err="empty_path"; return bad }
-  ap=if p[0]=='/': p else: pkg_cache.join_raw(sp,root,p)
+  if pkg_paths.drive_relative(p) { *err="path_drive_relative"; return bad }
+  ap=pkg_paths.join(sp,root,p)
   if !explicit && fs.path_kind(ap)!=fs.PK_DIR:
    d=_hosted(sp,p,nm,err)
    if d.kind==0 && (*err).len==0: *err=join2(sp,"missing:",p)

@@ -1,6 +1,6 @@
 /// Workspace member discovery and dependency collection.
 
-import pkg_cache; import pkg_manifest; import pkg_resolve; import pool.*; import std/fs; import std/map; import std/os; import std/str; import std/toml; import std/vec
+import pkg_cache; import pkg_manifest; import pkg_paths; import pool.*; import std/fs; import std/map; import std/os; import std/str; import std/toml; import std/vec
 
 const MAX_WORKSPACE_MEMBERS=512
 
@@ -171,11 +171,11 @@ test "workspace parser separates absent config from malformed config":
 // Preserve direct manifest spelling and resolve other paths at their declaration site.
 pkg rebase(sp *Pool,root,from,val str,err *str) str uses io alloc mem:
  if root==from: return val
- path=if val[0]=='/': val else: pkg_cache.join_raw(sp,from,val)
+ path=pkg_paths.join(sp,from,val)
  if !pkg_cache.require_real_dir(sp,path,err): return ""
  real=pkg_cache.canon(sp,path)
  if real.len==0 { *err="workspace_path_canon"; return "" }
- pkg_resolve.relative_path(sp,root,real)
+ pkg_paths.relative(sp,root,real)
 
 _append_vec(sp *Pool, root, from str, rows const *Vec<pkg_manifest.Dep>, out *Vec<pkg_manifest.Dep>, err *str) bool uses io alloc mem:
  if out.len+rows.len>pkg_manifest.MAX_RESOLVE_EDGES { *err="resolve_limit_edges"; return false }
@@ -201,7 +201,7 @@ pkg Project.read(sp *Pool,err *str) bool uses io alloc mem:
 Project._append(sp *Pool,root str,out *Vec<pkg_manifest.Dep>,err *str,policy *pkg_policy.Policy) bool uses io alloc mem:
  first=out.len
  if !_append_vec(sp,root,dir,&deps,out,err) || !_append_vec(sp,root,dir,&dev,out,err): return false
- file=if dir==root: "qq.toml" else: join2(sp,pkg_resolve.relative_path(sp,root,dir),"/qq.toml")
+ file=if dir==root: "qq.toml" else: join2(sp,pkg_paths.relative(sp,root,dir),"/qq.toml")
  policy.track(sp,out,first,file,&grants)
  true
 
@@ -237,8 +237,8 @@ pkg append_dev_graph(sp *Pool,root str,out,dev *Vec<pkg_manifest.Dep>,err *str,p
 pkg discover_workspace(sp *Pool, start str, err *str) str uses io alloc mem:
  dir=if start==".":
   cwd=os.cwd() !_ { *err="cwd_fail"; return "" }
-  norm_path(sp,sp.dup(cwd.as_str()))
- else: norm_path(sp,start)
+  sp.dup(cwd.as_str())
+ else: source_path.logical(sp,start,source_path.volume(start)>0)
  // The caller can be 63 levels below a member with a 64-component path.
  for _..128:
   path=pkg_cache.join_raw(sp,dir,"qq.toml")
@@ -250,7 +250,7 @@ pkg discover_workspace(sp *Pool, start str, err *str) str uses io alloc mem:
    if (*err).len>0: return ""
    if has_workspace(text): return dir
   if dir in "/",".": break
-  parent=str.path_dir(dir)
+  parent=source_path.parent(dir,source_path.volume(dir)>0)
   if parent==dir: break
   dir=parent
  *err="no_workspace"

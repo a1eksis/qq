@@ -73,6 +73,12 @@ pub(super) fn array(s: &str) -> Option<Vec<String>> {
 
 type Dependencies = BTreeMap<String, String>;
 
+fn drive_relative_path(path: &str) -> bool {
+    let s = path.as_bytes();
+    cfg!(windows) && s.len() >= 2 && s[0].is_ascii_alphabetic() && s[1] == b':'
+        && !matches!(s.get(2), Some(b'/' | b'\\'))
+}
+
 fn spec(value: &str) -> Option<String> {
     // Dependency edits replace a single line, including any extra inline fields.
     if value.contains('\n') { return None; }
@@ -106,6 +112,7 @@ fn spec(value: &str) -> Option<String> {
     }
     for key in ["path", "git", "url", "version"] {
         let Some(v) = parts.get(key) else { continue };
+        if key == "path" && drive_relative_path(v) { return None; }
         return Some(match key {
             "version" => format!("registry:{v}"),
             "git" => format!("git:{v}#{}", parts.get("rev").map_or("HEAD", Cow::as_ref)),
@@ -298,6 +305,9 @@ fn registry_version<'a>(source: &'a str, name: &str) -> Option<&'a str> {
 fn finish(mut row: Pin, pins: &mut BTreeMap<String, Pin>, edges: &mut usize) -> Result<(), String> {
     if !valid_name(&row.name) { return Err(format!("lock_bad_pkg:{}", row.name)); }
     if row.source.is_empty() { return Err(format!("lock_no_src:{}", row.name)); }
+    if row.source.strip_prefix("path:").is_some_and(drive_relative_path) {
+        return Err(format!("lock_bad_path:{}", row.name));
+    }
     if !row.commit.is_empty() {
         let oid = |s: &str| matches!(s.len(), 40 | 64) && s.bytes().all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'));
         if !row.source.starts_with("git:") || !oid(&row.commit) { return Err(format!("lock_bad_commit:{}", row.name)); }

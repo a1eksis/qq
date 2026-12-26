@@ -31,40 +31,14 @@ _env_reg(sp *Pool) str uses io alloc:
  t = strip_trail_slash(str.trim(v))
  if t.len > 0: sp.dup(t) else: ""
 
-_split_slash(s str, out *Vec<str>) uses alloc:
- i = 0
- while i < s.len:
-  st = i
-  while i < s.len && s[i] != '/': i++
-  if i > st: out.push(s[st..i])
-  if i < s.len: i++
-
-pkg relative_path(sp *Pool, base str, tgt str) str uses alloc:
- bn = norm_path(sp, base)
- tn = norm_path(sp, tgt)
- bs = vec.new<str>(); ts = vec.new<str>()
- _split_slash(bn, &bs)
- _split_slash(tn, &ts)
- c = 0
- while c < bs.len && c < ts.len && bs[c] == ts[c]: c++
- sb = str.buf_new()
- for _ in c..bs.len:
-  if sb.len > 0: sb.push_byte('/')
-  sb.push("..")
- for k in c..ts.len:
-  if sb.len > 0: sb.push_byte('/')
-  sb.push(ts[k])
- if sb.len == 0: sb.push_byte('.')
- sp.take(&sb)
-
-_local_path(sp *Pool,it QItem) str: if it.val.len > 0 && it.val[0] == '/': it.val else: pkg_cache.join_raw(sp, it.from_dir, it.val)
+_local_path(sp *Pool,it QItem) str: pkg_paths.join(sp,it.from_dir,it.val)
 
 _path_src(sp *Pool, root str, it QItem) str uses io alloc mem:
  if it.direct: return join2(sp, "path:", it.val)
  ap = _local_path(sp,it)
  rb = fs.real_path(root) !_: str.buf_new()
  rt = fs.real_path(ap) !_: str.buf_new()
- rel = if rb.len > 0 && rt.len > 0: relative_path(sp, rb.as_str(), rt.as_str()) else: norm_path(sp, ap)
+ rel = if rb.len > 0 && rt.len > 0: pkg_paths.relative(sp,rb.as_str(),rt.as_str()) else: source_path.logical(sp,ap,source_path.volume(root)>0)
  join2(sp, "path:", rel)
 
 _matches_src(sp *Pool, root str, it QItem, locked_src str, reg_env str) bool uses io alloc mem:
@@ -131,7 +105,8 @@ _child_path(sp *Pool,root,base,relative,source str,live bool) bool uses io alloc
  if live && fs.path_kind(expected)==fs.PK_DIR && fs.path_kind(locked)==fs.PK_DIR:
   actual=pkg_cache.canon(sp,expected)
   return actual.len>0 && actual==pkg_cache.canon(sp,locked)
- norm_path(sp,expected)==norm_path(sp,locked)
+ win=source_path.volume(root)>0
+ source_path.logical(sp,expected,win)==source_path.logical(sp,locked,win)
 
 // The first path in breadth-first name order supplies one shortest chain.
 // No checkout is opened until an import actually needs it.

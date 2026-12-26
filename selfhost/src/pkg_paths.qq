@@ -1,0 +1,58 @@
+/// Resolve filesystem paths in local dependency declarations and lock pins.
+import pool.*
+
+_windows(base str) bool uses io alloc mem:
+ source_path.has_drive(base) || (str.starts_with(base,"//") && source_path.on_windows())
+
+// A drive-relative path depends on the process's working directory for that drive.
+pkg drive_relative(p str) bool uses io alloc mem:
+ source_path.has_drive(p) && (p.len==2 || !(p[2] in '/', '\\')) && source_path.on_windows()
+
+pkg anchored(base, p str) bool uses io alloc mem:
+ path.is_abs(p) || (_windows(base) && (source_path.has_drive(p) || (p.len>0 && p[0]=='\\')))
+
+pkg looks_local(base, p str) bool uses io alloc mem:
+ p in ".",".." || str.contains(p,"/") || (_windows(base) && (source_path.has_drive(p) || str.contains(p,"\\")))
+
+// Keep dot segments until the filesystem checks the path. Only the separators
+// change on Windows. A rooted path without a prefix keeps the base drive/share.
+pkg join(sp *Pool, base, child str) str uses io alloc mem:
+ p=child
+ if _windows(base):
+  if str.contains(p,"\\") { sep=str.replace_all(p,"\\","/"); p=sp.take(&sep) }
+  if str.starts_with(p,"//") || (source_path.has_drive(p) && p.len>=3 && p[2]=='/'): return p
+  if path.is_abs(p):
+   prefix=source_path.volume(base)
+   if prefix==0: prefix=2
+   return join2(sp,base[..prefix],p)
+ elif path.is_abs(p): return p
+ pkg_cache.join_raw(sp,base,p)
+
+// These paths come from the filesystem. A different volume has no relative path.
+pkg relative(sp *Pool, base, target str) str uses alloc:
+ prefix=source_path.volume(base)
+ end=source_path.volume(target)
+ if prefix!=end || (prefix>0 && !str.eq_ignore_ascii(base[..prefix],target[..end])): return sp.dup(target)
+ bn=norm_path(sp,base[prefix..]); tn=norm_path(sp,target[end..])
+ bs=vec.new<str>(); ts=vec.new<str>()
+ _split_slash(bn,&bs); _split_slash(tn,&ts)
+ c=0
+ while c<bs.len && c<ts.len && bs[c]==ts[c]: c++
+ sb=str.buf_new()
+ for _ in c..bs.len:
+  if sb.len>0: sb.push_byte('/')
+  sb.push("..")
+ for k in c..ts.len:
+  if sb.len>0: sb.push_byte('/')
+  sb.push(ts[k])
+ if sb.len==0: sb.push_byte('.')
+ sp.take(&sb)
+
+_split_slash(s str, out *Vec<str>) uses alloc:
+ if s==".": return
+ i=0
+ while i<s.len:
+  st=i
+  while i<s.len && s[i]!='/': i++
+  if i>st: out.push(s[st..i])
+  if i<s.len: i++

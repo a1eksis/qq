@@ -111,12 +111,35 @@ _emit_catch_bind(g *XGen, ai, es uint) uses alloc mem:
   g.a.store(RAX, 0, RCX, 8); g.a.store(RAX, 8, R8, 8); jp = g.a.jmp_rel32(); g.brs.push(jp); g.a.patch_here(j_no)
  x64_opt.patch_brs(g, end_b)
 
-pkg emit_catch(g *XGen, ex Expr, ei tys.ExprInfo, dst uint) uses alloc mem:
+// A new local is invisible to the initializer and its cleanup paths.
+pkg try_emit_fresh_catch(g *XGen, eid, lid uint) bool uses alloc mem:
+ sm = g.sm; ex = sm.ctx.exprs[eid]; ei = sm.einfo[eid]; ty = ei.ty
+ if g.cur_fn == NO || ex.kind != EK_CATCH || ex.c != 1 || ei.rk != tys.RK_NONE || ei.fallible || ei.r4 != 0: return false
+ if ty != g.loc_ty[lid] || sm.tys[ty].kind != tys.K_STRUCT || sm.ty_size(ty) <= 64: return false
+ if drop_plan.has_temp(sm, eid) || ei.array_slot == bk_util.ARRAY_FRAME: return false
+ ca = sm.ctx.carms[ex.b]
+ if ca.tag_n != 0 || ca.bind.len != 0 || ca.is_payload || ca.b_n != 1: return false
+ st = sm.ctx.stmts[sm.ctx.ids[ca.b_s]]
+ if st.kind != SK_RETURN && st.kind != SK_FAIL: return false
+ ce = sm.ctx.exprs[ex.a]; ci = sm.einfo[ex.a]
+ if ce.kind != EK_CALL || ci.rk != tys.RK_NONE || !ci.fallible || ci.ty != ty || drop_plan.has_temp(sm, ex.a): return false
+ callee = sm.einfo[ce.a]
+ if (callee.rk != tys.RK_FN && callee.rk != tys.RK_METHOD) || callee.r1 >= sm.fns.len: return false
+ f = sm.fns[callee.r1]; dst = g.loc_off[lid]
+ if !f.fallible || f.ret != ty || dst == 0: return false
+ // The call writes the whole result on success. The only other path exits the function.
+ prev = g.here
+ if g.debug: g.here = SourceLoc{ex.file, ex.line, ex.col}
+ emit_catch(g, ex, ei, dst, false)
+ if g.debug: g.here = prev
+ true
+
+pkg emit_catch(g *XGen, ex Expr, ei tys.ExprInfo, dst uint, preclear bool = true) uses alloc mem:
  ii = g.sm.einfo[ex.a]; if !ii.fallible { x64_expr.emit_val(g, ex.a, dst); return }
  if x64_inl.try_inline_catch(g, ex, ei) || x64_opt3.try_fast_catch(g, ex, ei): return
  rty = ii.ty; sc = is_scalar(g.sm, rty)
  vs = if rty == tys.T_VOID: 0 elif !sc && dst != 0: dst else: alloc_tmp_ty(g, rty)
- if vs != 0: emit_zero_fp(g, vs, g.sm.ty_size(rty))
+ if preclear && vs != 0: emit_zero_fp(g, vs, g.sm.ty_size(rty))
  x64_expr.emit_val(g, ex.a, if sc: 0 else: vs); g.a.mov_rr32(RDX, RDX)
  es = alloc_tmp(g, 8, 8); st64_fp(g, RDX, es)
  if rty != tys.T_VOID && sc: st_fp_scalar(g, RAX, vs, rty)

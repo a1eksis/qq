@@ -236,6 +236,13 @@ exec {shlex.quote(clang)} "$@" -x none start.o
         # Even empty native overrides can change behavior. Do not reuse a prior success.
         assert invoke(LD_RUN_PATH="", link=True) == cold
         assert invoke(COMPILER_PATH=str(wrapper.parent), link=True) == cold
+        # A cached test driver must not hide a request for Clang's invocation trace.
+        trace = self.root / "clang-options.log"
+        for _ in range(2):
+            invoke(link=True, CC_PRINT_OPTIONS="1", CC_PRINT_OPTIONS_FILE=str(trace))
+            assert trace.stat().st_size > 0, trace
+            trace.unlink()
+        assert invoke() == cold
         assert invoke("-k", "--no-cache") == cold
         damaged = bytearray(slot.read_bytes())
         damaged[-1] ^= 1

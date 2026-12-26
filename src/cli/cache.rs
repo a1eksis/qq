@@ -187,12 +187,13 @@ fn tool(h: &mut Hasher, path: &std::ffi::OsStr, name: &str) -> Option<()> {
 
 // Check the current tools for every root. An earlier test may have changed them.
 pub(super) fn driver(source: &str, opt: &str) -> Option<Entry> {
-    // Custom headers and linker inputs are outside the source graph.
+    // Custom inputs and Clang tracing require a fresh driver invocation.
     if ["CPATH", "C_INCLUDE_PATH", "CPLUS_INCLUDE_PATH", "OBJC_INCLUDE_PATH",
         "LIBRARY_PATH", "COMPILER_PATH", "GCC_EXEC_PREFIX", "CCC_OVERRIDE_OPTIONS",
         "SDKROOT", "MACOSX_DEPLOYMENT_TARGET", "SOURCE_DATE_EPOCH", "LD_RUN_PATH",
         "LDEMULATION", "GNUTARGET", "LD_LIBRARY_PATH", "LD_PRELOAD",
-        "LD_AUDIT"]
+        "LD_AUDIT", "CC_PRINT_OPTIONS", "CC_PRINT_HEADERS", "CC_PRINT_PROC_STAT",
+        "CC_LOG_DIAGNOSTICS", "CLANG_SPAWN_CC1", "CCC_PRINT_OPTIONS"]
         .iter().any(|s| env::var_os(s).is_some())
     { return None; }
     let path = env::var_os("PATH")?;

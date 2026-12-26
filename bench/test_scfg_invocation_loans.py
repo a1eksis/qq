@@ -50,6 +50,27 @@ main() uint uses state:
     ):
         yield replace(nested, name=f"global_{name}", code=global_case + " " + body + "\n", expected=expected), sites
 
+    # A helper can write a parameter before returning a view of its new contents.
+    fresh = """struct Buffer: data uint[2]
+struct Read: value const []uint
+refill(b *Buffer) Read { b.data=[3,4]; Read{b.data[:]} }
+named(x uint,b ?*Buffer=none) Read:
+ if p=b:
+  p.data=[x,4]
+  return Read{p.data[:]}
+ Read{}
+f() uint:
+ b Buffer
+"""
+    for name, body, sites in (
+        ("direct", "v=refill(&b)\n v.value[0]", None),
+        ("named", "v=named(3,b=&b)\n v.value[0]", None),
+        ("later", "v=refill(&b)\n b.data=[5,6]\n v.value[0]", ((13, 2), (11, 4), (12, 2))),
+        ("previous", "v=refill(&b)\n w=refill(&b)\n w.value[0]+v.value[0]", ((13, 13), (11, 4), (12, 4))),
+    ):
+        yield replace(nested, name=f"fresh_{name}", code=fresh + " " + body + "\n",
+                      expected="err:E130" if sites else "pass"), sites
+
     # A field brought into scope by a parameter shares the qualified receiver's root.
     scoped = """import std/vec
 struct R: names,others vec.Vec<str>, seen uint

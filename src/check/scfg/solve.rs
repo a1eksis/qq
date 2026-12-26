@@ -144,10 +144,15 @@ impl State {
         self.inval_except(target, u64::MAX, span, arena);
     }
     fn inval_except(&mut self, target: u64, except: u64, span: ScfgSpan, arena: bool) {
+        self.inval_active(target, except, u64::MAX, span, arena);
+    }
+    fn inval_active(&mut self, target: u64, except: u64, operand: u64, span: ScfgSpan, arena: bool) {
         if target == u64::MAX { return; }
         let mut hit = false;
         for d in &mut self.deps {
             if d.place == except || d.place == root_only(except) || (!arena && d.kind == 3) { continue; }
+            // The evaluated address is the active handle for this write. Other aliases still expire.
+            if d.place == operand && d.address && d.target == target { continue; }
             if invalidated(*d, target) { d.invalidate(self.current_op); hit = true; }
         }
         if hit { let _ = add_event(&mut self.inval, root_only(target), span); }

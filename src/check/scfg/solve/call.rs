@@ -32,7 +32,7 @@ fn scalar_ptr(c: &Checked, eid: u32) -> bool {
     is_scalar_ty(c, ty) || matches!(c.types.get(ty), Ty::Ptr { inner, .. } if is_scalar_ty(c, *inner))
 }
 #[allow(clippy::too_many_arguments)]
-fn effect(c: &Checked, cfg: &Scfg, st: &mut State, facts: &Facts, pid: u32, eid: u32, span: ScfgSpan, mutates: bool, closes: bool, arena: bool) {
+fn effect(c: &Checked, cfg: &Scfg, st: &mut State, facts: &Facts, pid: u32, eid: u32, span: ScfgSpan, mutates: bool, closes: bool, arena: bool, direct_write: bool) {
     if pid == SC_NO || pid as usize >= cfg.places.len() || (!closes && scalar_ptr(c, eid)) { return; }
     let pk = place_key(cfg, pid); let rk = root_key(cfg, pid);
     let ek = if eid == SC_NO { u64::MAX } else { expr_key(c, cfg, ExprId(eid), 0) };
@@ -64,7 +64,9 @@ fn effect(c: &Checked, cfg: &Scfg, st: &mut State, facts: &Facts, pid: u32, eid:
             if frontier.contains(&tgt) { continue; }
             frontier.push(tgt);
             if closes { let _ = add_event(&mut st.closed, tgt, span); st.end_lifetime(tgt, span); }
-            else if mutates { st.inval_except(tgt, except, span, arena); }
+            else if mutates {
+                st.inval_active(tgt, except, if direct_write { pk } else { u64::MAX }, span, arena);
+            }
         }
     }
 }
@@ -339,7 +341,7 @@ pub(super) fn transfer_call(c: &Checked, cfg: &Scfg, st: &mut State, facts: &Fac
                         if cs.mut_self_fmask & (1 << i) != 0 { st.inval_except(compose_field(key, i), except, op.span, inc_ar); }
                     }
                 }
-            } else { effect(c, cfg, st, facts, op.place, recv.map_or(SC_NO, |id| id.0), op.span, cs.mut_p & 1 != 0, cs.close_p & 1 != 0, inc_ar); }
+            } else { effect(c, cfg, st, facts, op.place, recv.map_or(SC_NO, |id| id.0), op.span, cs.mut_p & 1 != 0, cs.close_p & 1 != 0, inc_ar, false); }
         }
     }
     // Indexed receivers share the containing key. Only a direct local or its exact pointer replaces the whole Vec.
@@ -351,6 +353,30 @@ pub(super) fn transfer_call(c: &Checked, cfg: &Scfg, st: &mut State, facts: &Fac
             swap_retain(&mut st.deps, |d| d.place != handle || d.kind != 3);
         }
     }
+    // The callee checks the returned value at its exit. Apply its writes before
+    // copying that value. Retained stores have no such ordering guarantee.
+    let before_result = cs.mut_p & cs.ret_b & !1 != 0 && !cs.ret_all && cs.wide == 0
+        && (cs.close_p | cs.close_borrow | cs.reset_p | cs.invoke_p) == 0
+        && callee.is_some_and(|f| sum.close_paths.get(f as usize).is_some_and(Vec::is_empty))
+        && super::super::summary::call_store_edges(c, sum, op.origin_expr).is_empty();
+    let argument_effects = |st: &mut State, out: &mut Vec<Diag>| {
+        if (cs.mut_p | cs.scalar_mut | cs.close_p) & !1 == 0 { return; }
+        for (i, arg) in args.clone().enumerate().take(op.target as usize) {
+            let pi = arg.param.unwrap_or(i);
+            let slot = sum.slot_facts(cs, pi + 1);
+            if slot.close_p && callee.is_some() && matches!(c.types.get(c.ty_of(arg.expr)), Ty::Ptr { .. } | Ty::Iface(_))
+                && captured_close::check(c, cfg, st, arg_place(i), Some(arg.expr), op.span, emit_it, out) { continue; }
+            if slot.close_p || (slot.mut_p && !arena_ty(c, c.ty_of(arg.expr))) {
+                if pi == 0 && !slot.close_p && cs.mut_p0_fmask != 0
+                    && cs.mut_p0_fmask & (1 << 63) == 0 && callee.is_some()
+                    && parameter::precise(c, cfg, st, arg_place(i), arg.expr) {
+                    parameter::mutated(cfg, st, arg_place(i), cs.mut_p0_fmask, op.span, shared && swap, expr_key(c, cfg, arg.expr, 0));
+                } else { effect(c, cfg, st, facts, arg_place(i), arg.expr.0, op.span, slot.mut_p, slot.close_p, false, before_result); }
+            }
+            if slot.mut_p || slot.scalar_mut || slot.close_p { st.kill_splits(place_key(cfg, arg_place(i))); }
+        }
+    };
+    if before_result { argument_effects(st, out); }
     if dk != u64::MAX {
         st.clear_moved_closed(dk);
         st.clear_deps(dk);
@@ -439,22 +465,7 @@ pub(super) fn transfer_call(c: &Checked, cfg: &Scfg, st: &mut State, facts: &Fac
         }
     }
     close_effects::apply(c, cfg, st, sum, op, emit_it, out);
-    if (cs.mut_p | cs.scalar_mut | cs.close_p) & !1 != 0 {
-        for (i, arg) in args.enumerate().take(op.target as usize) {
-            let pi = arg.param.unwrap_or(i);
-            let slot = sum.slot_facts(cs, pi + 1);
-            if slot.close_p && callee.is_some() && matches!(c.types.get(c.ty_of(arg.expr)), Ty::Ptr { .. } | Ty::Iface(_))
-                && captured_close::check(c, cfg, st, arg_place(i), Some(arg.expr), op.span, emit_it, out) { continue; }
-            if slot.close_p || (slot.mut_p && !arena_ty(c, c.ty_of(arg.expr))) {
-                if pi == 0 && !slot.close_p && cs.mut_p0_fmask != 0
-                    && cs.mut_p0_fmask & (1 << 63) == 0 && direct_call_id(c, op.origin_expr).is_some()
-                    && parameter::precise(c, cfg, st, arg_place(i), arg.expr) {
-                    parameter::mutated(cfg, st, arg_place(i), cs.mut_p0_fmask, op.span, shared && swap, expr_key(c, cfg, arg.expr, 0));
-                } else { effect(c, cfg, st, facts, arg_place(i), arg.expr.0, op.span, slot.mut_p, slot.close_p, false); }
-            }
-            if slot.mut_p || slot.scalar_mut || slot.close_p { st.kill_splits(place_key(cfg, arg_place(i))); }
-        }
-    }
+    if !before_result { argument_effects(st, out); }
     if op.place != SC_NO {
         let edges = call_intra_edges(c, sum, op.origin_expr);
         if !edges.is_empty() {

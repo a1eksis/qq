@@ -77,7 +77,7 @@ _has_ptr_base(sm *Sema, eid uint) bool:
   else: return false
  false
 
-_apply_slot_effect(sm *Sema, cfg const *Scfg, st *ScfgState, pid, arg_eid uint, sp ScfgSpan, do_mut, do_close, inc_ar bool) uses alloc:
+_apply_slot_effect(sm *Sema, cfg const *Scfg, st *ScfgState, pid, arg_eid uint, sp ScfgSpan, do_mut, do_close, inc_ar bool, direct_write bool=false) uses alloc:
  if pid==NO || pid>=cfg.places.len: return
  if !do_close && arg_eid!=NO && arg_eid<sm.einfo.len:
   ty=sm.einfo[arg_eid].ty
@@ -108,7 +108,7 @@ _apply_slot_effect(sm *Sema, cfg const *Scfg, st *ScfgState, pid, arg_eid uint, 
    if tgt==NO || safety_util.has_u(&frontier,tgt): continue
    frontier.push(tgt)
    if do_close { st.mark_closed(tgt, sp); st.end_lifetime(tgt, sp) }
-   elif do_mut: st.invalidate_deps_on_except(tgt, exc, sp, inc_ar)
+   elif do_mut: st.invalidate_deps_on_except(tgt, exc, sp, inc_ar, if direct_write: pk else: NO)
 
 _slot_lookup(sm *Sema, cfg const *Scfg, op ScfgOp, wanted uint, out_expr *uint) uint:
  *out_expr=NO
@@ -242,6 +242,20 @@ _check_forward(cfg const *Scfg, st const *ScfgState, slot uint, sp ScfgSpan, out
     emit_diag(out,SC_DIAG_ESCAPE as byte,cfg.fn_id,d.target,sp,d.origin,o.span)
     return
 
+_argument_effects(sm *Sema, cfg const *Scfg, st *ScfgState, sum const *ScfgSum, op ScfgOp, cs ScfgFnSum, efid uint, shared_swap, direct_write, emit bool, out *Vec<ScfgDiag>) uses alloc:
+ eid=op.origin_expr; ex=sm.ctx.exprs[eid]; arg_s=op.aux; arg_n=op.target
+ for i..arg_n:
+  if arg_s+i>=cfg.values.len || i>=ex.ival: break
+  ae0=sm.ctx.cargs[ex.d+i].val; pi=safety_util.arg_to_param(sm, eid, i); sf=slot_facts(sum, cs, pi+1)
+  if sf.close_p && efid!=NO && ae0<sm.einfo.len:
+   aty=sm.einfo[ae0].ty
+   if aty<sm.tys.len && (sm.tys[aty].kind in K_PTR,K_IFACE) && scfg_captured_close.check(sm,cfg,st,cfg.values[arg_s+i],ae0,op.span,emit,out): continue
+  if sf.close_p || (sf.mut_p && !(ae0<sm.einfo.len && is_arena_ty(sm, sm.einfo[ae0].ty))):
+   if pi==0 && !sf.close_p && cs.mut_p0_fmask!=0 && (cs.mut_p0_fmask & (1<<63))==0 && efid!=NO && param_precise(sm, cfg, st, cfg.values[arg_s+i], ae0):
+    param_mutated(cfg, st, cfg.values[arg_s+i], cs.mut_p0_fmask, op.span, shared_swap, expr_place_key(sm, cfg.fn_id, ae0))
+   else: _apply_slot_effect(sm, cfg, st, cfg.values[arg_s+i], ae0, op.span, sf.mut_p, sf.close_p, false, direct_write)
+  if sf.mut_p || sf.scalar_mut || sf.close_p: st.kill_splits_touching(place_key(cfg, cfg.values[arg_s+i]))
+
 pkg transfer_call(sm *Sema, cfg const *Scfg, st *ScfgState, sum const *ScfgSum, op ScfgOp, emit bool, out *Vec<ScfgDiag>) uses alloc:
  dk=place_key(cfg, op.dst)
  if (op.subkind in 3,4) && op.src!=NO:
@@ -364,6 +378,11 @@ pkg transfer_call(sm *Sema, cfg const *Scfg, st *ScfgState, sum const *ScfgSum, 
    while i<st.deps.len:
     if st.deps[i].place==handle && st.deps[i].kind==3: _=st.deps.swap_remove(i)
     else: i++
+ // The callee checks its returned value at exit. Keep retained stores conservative.
+ writes_arg=has_call && ((cs.mut_p | cs.scalar_mut | cs.close_p) & ~1)!=0
+ before_result=(cs.mut_p & cs.ret_b & ~1)!=0 && !cs.ret_all && cs.wide==0 && (cs.close_p | cs.close_borrow | cs.reset_p | cs.invoke_p)==0
+ before_result=before_result && efid<sum.close_paths.len && sum.close_paths[efid].len==0 && efid<sum.store_n.len && sum.store_n[efid]==0
+ if writes_arg && before_result: _argument_effects(sm,cfg,st,sum,op,cs,efid,shared && swap,before_result,emit,out)
  // 2. Return provenance propagation
  if dk!=NO:
   st.clear_moved_closed(dk); st.clear_deps_of(dk)
@@ -413,7 +432,7 @@ pkg transfer_call(sm *Sema, cfg const *Scfg, st *ScfgState, sum const *ScfgSum, 
   ptr_ret=_preserve_pointer_return(sm,eid)
   if !ptr_ret:
    for di..st.deps.len { if st.deps[di].place==dk: st.deps[di].flags&=~1 }
- // 3. Self-borrow, global escape, and argument mutations
+ // 3. Self-borrow, global escape and remaining argument effects
  if has_call:
   ex=sm.ctx.exprs[eid]
   if mut_recv && recv_e!=NO && _is_owning_expr(sm, recv_e) && !is_byte_buf_copy(sm, recv_e):
@@ -442,18 +461,7 @@ pkg transfer_call(sm *Sema, cfg const *Scfg, st *ScfgState, sum const *ScfgSum, 
     if edge.path==0 && slot_must_close(sum,efid,edge.slot): continue
     ae=NO; pid=_slot_lookup(sm,cfg,op,edge.slot,&ae)
     scfg_close_effects.apply(sm,cfg,st,sum,op,edge,pid,ae,emit,out)
-  if ((cs.mut_p | cs.scalar_mut | cs.close_p) & ~1)!=0:
-   for i..arg_n:
-    if arg_s+i>=cfg.values.len || i>=ex.ival: break
-    ae0=sm.ctx.cargs[ex.d+i].val; pi=safety_util.arg_to_param(sm, eid, i); sf=slot_facts(sum, cs, pi+1)
-    if sf.close_p && efid!=NO && ae0<sm.einfo.len:
-     aty=sm.einfo[ae0].ty
-     if aty<sm.tys.len && (sm.tys[aty].kind in K_PTR,K_IFACE) && scfg_captured_close.check(sm,cfg,st,cfg.values[arg_s+i],ae0,op.span,emit,out): continue
-    if sf.close_p || (sf.mut_p && !(ae0<sm.einfo.len && is_arena_ty(sm, sm.einfo[ae0].ty))):
-     if pi==0 && !sf.close_p && cs.mut_p0_fmask!=0 && (cs.mut_p0_fmask & (1<<63))==0 && efid!=NO && param_precise(sm, cfg, st, cfg.values[arg_s+i], ae0):
-      param_mutated(cfg, st, cfg.values[arg_s+i], cs.mut_p0_fmask, op.span, shared && swap, expr_place_key(sm, cfg.fn_id, ae0))
-     else: _apply_slot_effect(sm, cfg, st, cfg.values[arg_s+i], ae0, op.span, sf.mut_p, sf.close_p, false)
-    if sf.mut_p || sf.scalar_mut || sf.close_p: st.kill_splits_touching(place_key(cfg, cfg.values[arg_s+i]))
+  if writes_arg && !before_result: _argument_effects(sm,cfg,st,sum,op,cs,efid,shared && swap,before_result,emit,out)
  // 4. Intra-struct self-field bindings, Cell.swap, and retained store edges
  dispatch_fid=if efid!=NO: efid else: boxed_iface_target(sm,eid)
  if op.place!=NO && dispatch_fid<sum.fns.len:

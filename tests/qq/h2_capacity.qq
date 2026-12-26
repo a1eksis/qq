@@ -39,9 +39,9 @@ _stream_overflow_peer(raw uint):
  h2.write_frame_deadline(a.srv,h2.FT_WINUPD,0,3,"\x00\x00\x00\x01",a.dl) !_: return
  a.ok=1
 
-struct _RetirePeer: srv net.TcpStream, dl uint
+struct _UploadPeer: srv net.TcpStream, dl, split uint
 
-_retire_send_window_peer(a _RetirePeer) bool uses alloc io net:
+_retire_send_window_peer(a _UploadPeer) bool uses alloc io net:
  while true:
   f=h2.read_frame_deadline(&a.srv,16384,a.dl) !_: return false
   if f.ftype==h2.FT_HEADERS&&f.sid==3: break
@@ -64,6 +64,27 @@ _retire_send_window_peer(a _RetirePeer) bool uses alloc io net:
   if f.ftype==h2.FT_DATA&&f.sid==5&&(f.flags&h2.FL_END_STREAM)!=0 { if f.payload.as_str()!="z": return false; break }
  h2.write_frame_deadline(&a.srv,h2.FT_HEADERS,h2.FL_END_HEADERS|h2.FL_END_STREAM,5,"\x88",a.dl) !_: return false
  true
+
+_upload_control_peer(a _UploadPeer) bool uses alloc io net:
+ head=h2.read_frame_deadline(&a.srv,16384,a.dl) !_: return false
+ if head.ftype!=h2.FT_HEADERS||head.sid!=3||head.flags!=h2.FL_END_HEADERS: return false
+ first=h2.read_frame_deadline(&a.srv,16384,a.dl) !_: return false
+ if first.ftype!=h2.FT_DATA||first.sid!=3||first.flags!=0||first.payload!="a": return false
+ wire=str.buf_with_cap(30)
+ h2.encode_frame(&wire,h2.FT_WINUPD,0,3,"\x00\x00\x00\x03") !badh2: return false
+ cut=wire.len+a.split
+ h2.encode_frame(&wire,h2.FT_PING,0,0,"uploadok") !badh2: return false
+ ps=wire.as_str()
+ // A partial PING finishes once the credited DATA arrives.
+ _=a.srv.write_str_deadline(if a.split==0: ps else: ps[..cut],a.dl) !net: return false
+ before=h2.read_frame_deadline(&a.srv,16384,a.dl) !_: return false
+ if a.split!=0: _=a.srv.write_str_deadline(ps[cut..],a.dl) !net: return false
+ after=h2.read_frame_deadline(&a.srv,16384,a.dl) !_: return false
+ _ok(&a.srv,3,a.dl) !_: return false
+ if a.split==0: _upload_ack(&before)&&_upload_data(&after) else: _upload_data(&before)&&_upload_ack(&after)
+
+_upload_ack(f const *h2.Frame) bool: f.ftype==h2.FT_PING&&f.flags==h2.FL_ACK&&f.sid==0&&f.payload=="uploadok"
+_upload_data(f const *h2.Frame) bool: f.ftype==h2.FT_DATA&&f.sid==3&&f.flags==h2.FL_END_STREAM&&f.payload=="bcd"
 
 struct _PausedCreditPeer: srv *net.TcpStream, dl uint, ok uint
 
@@ -285,10 +306,26 @@ test "An active upload rejects stream-window overflow":
  assert(peer.ok==1&&rejected&&cli.dead&&cli.peer_init_win==65535)
  cli.close()
 
+_upload_control_order(split uint) bool!net|badh2|limit|eof uses alloc io net sync:
+ cfg=h2.default_config(); dl=net.deadline_after(3000)?
+ cli,srv=_capacity_pair(&cfg,"\x00\x04\x00\x00\x00\x01",dl)?
+ peer=par.go(_upload_control_peer,_UploadPeer{srv dl split}) !_: trap()
+ req=h2.request("POST","one.test","http","/upload"); req.set_body("abcd")
+ resp=cli.send_timeout(&cfg,&req,0,net.deadline_remaining(dl))?
+ ok=peer.join()
+ resp.status==200&&ok
+
+test "A readable PING precedes resumed HTTP/2 upload DATA":
+ assert(_upload_control_order(0)?)
+
+test "A split PING does not block credited HTTP/2 upload DATA":
+ assert(_upload_control_order(5)?)
+ assert(_upload_control_order(12)?)
+
 test "A completed upload retires its stream window before the response":
  cfg=h2.default_config(); dl=net.deadline_after(3000)?
  cli,srv=_capacity_pair(&cfg,"\x00\x04\x00\x00\x00\x00",dl)?
- peer=par.go(_retire_send_window_peer,_RetirePeer{srv dl})?
+ peer=par.go(_retire_send_window_peer,_UploadPeer{srv dl 0})?
  post=h2.request("POST","one.test","http","/upload"); post.set_body("x")
  first=cli.send_timeout(&cfg,&post,0,net.deadline_remaining(dl))?
  assert(first.status==200&&cli.peer_init_win==2)

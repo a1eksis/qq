@@ -1,0 +1,52 @@
+import std/bytes: read_u32_be
+import std/net
+import std/str
+
+// Stage only the current frame, leaving later frames in the socket.
+pkg struct Reader: header byte[9], header_len, received uint, payload str.Buf
+
+Reader._begin(max_frame uint)!badh2 uses alloc:
+ n=read_u32_be(header[..],0)>>8
+ n<=max_frame else badh2
+ b=str.repeat("\x00",n); payload.close(); payload=b
+
+Reader._take() (byte,byte,word,str.Buf):
+ sid=(read_u32_be(header[..],5)&0x7fff_ffff) as word
+ header_len=0; received=0
+ (header[3],header[4],sid,payload.take())
+
+_read(c *net.TcpStream,dst bytes,dl uint) ?uint!net|badh2 uses io net:
+ ready=c.poll_events(net.POLL_IN,0)?
+ ready&=net.POLL_IN|net.POLL_ERR|net.POLL_HUP
+ if ready==0: return none
+ net.deadline_remaining(dl)>0 else net
+ n=c.read_into(dst) !net {
+  if (ready&(net.POLL_ERR|net.POLL_HUP))!=0: fail net
+  return none
+ }
+ n>0 else badh2
+ n
+
+// Consume available bytes without waiting for an incomplete frame.
+pkg Reader.try_next(c *net.TcpStream,max_frame,dl uint) ?(byte,byte,word,str.Buf)!net|badh2 uses alloc io net:
+ c.nonblock else net
+ if header_len<9:
+  n=_read(c,header[header_len..],dl)? else return none
+  header_len+=n
+  if header_len<9: return none
+  _begin(max_frame)?
+ if received<payload.len:
+  n=_read(c,payload[received..],dl)? else return none
+  received+=n
+  if received<payload.len: return none
+ _take()
+
+// With no upload work ready, finish the same frame under the caller's deadline.
+pkg Reader.next(c *net.TcpStream,max_frame,dl uint) (byte,byte,word,str.Buf)!net|badh2 uses alloc io net:
+ if header_len<9:
+  c.read_exact_deadline(header[header_len..],dl) !eof: fail badh2
+  _begin(max_frame)?
+ if received<payload.len: c.read_exact_deadline(payload[received..],dl) !eof: fail badh2
+ _take()
+
+pkg Reader.partial() bool: header_len!=0

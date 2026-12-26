@@ -6,7 +6,7 @@ A Tree-sitter grammar for qq source files. It is intended for syntax trees, edit
 
 Install the Tree-sitter CLI 0.27.3, then run tree-sitter generate and tree-sitter test from this directory. Run tree-sitter parse path/to/file.qq to inspect a syntax tree. The test corpus lives in test/corpus.
 
-The external scanner recognises indentation boundaries and complete formatted-string literals. Other source files are ordinary grammar rules in grammar.js.
+The external scanner recognises layout boundaries, context-sensitive braced-block starts, semicolon-separated `elif` clauses, type-argument starts and membership separators. Formatted strings are tokenized by grammar.js.
 
 ## Editor queries
 

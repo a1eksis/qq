@@ -3,7 +3,10 @@
 #include "tree_sitter/alloc.h"
 #include "tree_sitter/parser.h"
 
-enum Token { INDENT, DEDENT, NEWLINE };
+enum Token { INDENT, DEDENT, NEWLINE, BRACED_BLOCK_START, SEMICOLON_ELIF,
+    CAST_TYPE_ARGUMENTS_START, GENERIC_TYPE_ARGUMENTS_START,
+    IN_SEPARATOR, HARD_BRACED_BLOCK_START, MATCH_COLON_BLOCK_START,
+    MATCH_ARROW_BLOCK_START, IF_BRACED_BLOCK_START };
 typedef struct {
     uint16_t col[TREE_SITTER_SERIALIZATION_BUFFER_SIZE / sizeof(uint16_t)];
     unsigned depth;
@@ -115,11 +118,198 @@ static bool branch(TSLexer *l) {
     if (!take(l, 'e') || !take(l, 'l')) return false;
     if (!(take(l, 's') && take(l, 'e')) && !(take(l, 'i') && take(l, 'f'))) return false;
     int c = l->lookahead;
-    return !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_');
+    return !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+        (c >= '0' && c <= '9') || c == '_');
+}
+
+static bool semicolon_elif(TSLexer *l) {
+    spaces(l);
+    if (!take(l, ';')) return false;
+    l->mark_end(l);
+    while (true) {
+        spaces(l);
+        if (l->lookahead != '/') break;
+        step(l);
+        if (l->lookahead != '/') return false;
+        step(l);
+        while (!l->eof(l) && l->lookahead != '\n' && l->lookahead != '\r') step(l);
+        if (!newline(l)) return false;
+    }
+    spaces(l);
+    if (!take(l, 'e') || !take(l, 'l') || !take(l, 'i') || !take(l, 'f')) return false;
+    int c = l->lookahead;
+    if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+        (c >= '0' && c <= '9') || c == '_') return false;
+    l->result_symbol = SEMICOLON_ELIF;
+    return true;
+}
+
+static bool ident_start(int c);
+static bool ident_continue(int c);
+static bool cast_followed_by_operand(TSLexer *l);
+static bool generic_followed_by_suffix(TSLexer *l);
+
+static bool type_argument_start(TSLexer *l) {
+    while (true) {
+        while (l->lookahead == ' ' || l->lookahead == '\t' ||
+               l->lookahead == '\n' || l->lookahead == '\r') step(l);
+        if (l->lookahead != '/') break;
+        step(l);
+        if (l->lookahead != '/') return false;
+        while (!l->eof(l) && l->lookahead != '\n' && l->lookahead != '\r') step(l);
+    }
+    int c = l->lookahead;
+    return ident_start(c) || c == '*' || c == '[' || c == '?' || c == '(';
+}
+
+static bool type_arguments_start(TSLexer *l, const bool *valid) {
+    if (!take(l, '<')) return false;
+    l->mark_end(l);
+    if (!type_argument_start(l)) return false;
+    unsigned angles = 1;
+    unsigned parens = 0;
+    unsigned brackets = 0;
+    bool closed_nested_type = false;
+    int quote = 0;
+    bool escaped = false;
+    while (!l->eof(l)) {
+        int c = l->lookahead;
+        if (quote) {
+            step(l);
+            if (escaped) escaped = false;
+            else if (c == '\\') escaped = true;
+            else if (c == quote) quote = 0;
+            continue;
+        }
+        if (c == '"' || c == '\'') {
+            quote = c;
+            step(l);
+            continue;
+        }
+        if (parens == 0 && brackets == 0 && angles == 1 &&
+            (c == ';' || c == '|' || c == '&')) return false;
+        if (c == '/') {
+            step(l);
+            if (l->lookahead == '/') {
+                while (!l->eof(l) && l->lookahead != '\n' && l->lookahead != '\r') step(l);
+            }
+            continue;
+        }
+        if (c == '-' && parens == 0 && brackets == 0 && angles == 1) {
+            step(l);
+            if (l->lookahead == '>') step(l);
+            continue;
+        }
+        if (c == '(') parens++;
+        else if (c == ')' && parens) parens--;
+        else if (c == '[') brackets++;
+        else if (c == ']' && brackets) brackets--;
+        else if (parens == 0 && brackets == 0 && c == '<') angles++;
+        else if (parens == 0 && brackets == 0 && c == '>') {
+            if (angles == 1) {
+                step(l);
+                if (l->lookahead == '=' || (l->lookahead == '>' && !closed_nested_type)) return false;
+                if (valid[GENERIC_TYPE_ARGUMENTS_START] && generic_followed_by_suffix(l)) {
+                    l->result_symbol = GENERIC_TYPE_ARGUMENTS_START;
+                    return true;
+                }
+                if (valid[CAST_TYPE_ARGUMENTS_START] && !cast_followed_by_operand(l)) {
+                    l->result_symbol = CAST_TYPE_ARGUMENTS_START;
+                    return true;
+                }
+                return false;
+            }
+            angles--;
+            closed_nested_type = true;
+        }
+        step(l);
+    }
+    return false;
+}
+
+static void skip_quoted(TSLexer *l) {
+    int quote = l->lookahead;
+    step(l);
+    bool escaped = false;
+    while (!l->eof(l) && l->lookahead != '\n' && l->lookahead != '\r') {
+        int c = l->lookahead;
+        step(l);
+        if (escaped) escaped = false;
+        else if (c == '\\') escaped = true;
+        else if (c == quote) return;
+    }
+}
+
+#include "scanner_blocks.h"
+
+static bool ident_start(int c) {
+    return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c == '_';
+}
+
+static bool cast_followed_by_operand(TSLexer *l) {
+    while (l->lookahead == ' ' || l->lookahead == '\t') step(l);
+    int c = l->lookahead;
+    if (ident_start(c) || (c >= '0' && c <= '9') || c == '"' || c == '\'' ||
+        c == '(' || c == '[' || c == '+' || c == '-' || c == '~' || c == '*') return true;
+    if (c == '!') {
+        step(l);
+        return l->lookahead != '=';
+    }
+    if (c == '&') {
+        step(l);
+        return l->lookahead != '&';
+    }
+    return false;
+}
+
+static bool generic_followed_by_suffix(TSLexer *l) {
+    while (l->lookahead == ' ' || l->lookahead == '\t' ||
+           l->lookahead == '\n' || l->lookahead == '\r') step(l);
+    int c = l->lookahead;
+    return c == '(' || c == ')' || c == '.' || c == '[' || c == '{' || c == '?';
+}
+
+static bool ident_continue(int c) {
+    return ident_start(c) || (c >= '0' && c <= '9');
 }
 
 bool tree_sitter_qq_external_scanner_scan(void *p, TSLexer *l, const bool *valid) {
     Layout *s = p;
+    bool spaced = false;
+    if (valid[HARD_BRACED_BLOCK_START] || valid[MATCH_ARROW_BLOCK_START] ||
+        valid[MATCH_COLON_BLOCK_START] || valid[IF_BRACED_BLOCK_START] ||
+        valid[BRACED_BLOCK_START]) {
+        l->mark_end(l);
+        spaces(l);
+        spaced = true;
+        if (l->lookahead == '{') {
+            if (valid[IF_BRACED_BLOCK_START])
+                return if_braced_block_start(l, IF_BRACED_BLOCK_START);
+            if (valid[MATCH_ARROW_BLOCK_START])
+                return hard_braced_block_start(l, MATCH_ARROW_BLOCK_START);
+            if (valid[MATCH_COLON_BLOCK_START])
+                return braced_block_start(l, MATCH_COLON_BLOCK_START, true);
+            if (valid[HARD_BRACED_BLOCK_START])
+                return hard_braced_block_start(l, HARD_BRACED_BLOCK_START);
+            return braced_block_start(l, BRACED_BLOCK_START, false);
+        }
+    }
+    bool type_args = valid[CAST_TYPE_ARGUMENTS_START] || valid[GENERIC_TYPE_ARGUMENTS_START];
+    if (valid[SEMICOLON_ELIF] && (l->lookahead == ' ' || l->lookahead == '\t')) {
+        l->mark_end(l);
+        spaces(l);
+        if (l->lookahead == ';') return semicolon_elif(l);
+    }
+    if (valid[SEMICOLON_ELIF] && l->lookahead == ';')
+        return semicolon_elif(l);
+    if (type_args && (l->lookahead == ' ' || l->lookahead == '\t')) {
+        l->mark_end(l);
+        spaces(l);
+        if (type_args && l->lookahead == '<') return type_arguments_start(l, valid);
+        spaced = true;
+    }
+    if (type_args && l->lookahead == '<') return type_arguments_start(l, valid);
+    if (valid[IN_SEPARATOR] && l->lookahead == ',') return in_separator(l);
     if (s->pending_newline) {
         s->pending_newline = false;
         if (valid[NEWLINE]) {
@@ -128,8 +318,10 @@ bool tree_sitter_qq_external_scanner_scan(void *p, TSLexer *l, const bool *valid
         }
     }
     if (valid[INDENT] && valid[DEDENT] && valid[NEWLINE]) return false;
-    l->mark_end(l);
-    spaces(l);
+    if (!spaced) {
+        l->mark_end(l);
+        spaces(l);
+    }
     bool line = newline(l);
     if (!line && !l->eof(l)) return false;
     unsigned top = s->depth ? s->col[s->depth - 1] : 0;

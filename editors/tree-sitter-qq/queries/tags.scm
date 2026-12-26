@@ -23,10 +23,13 @@
 (import_declaration path: (_) @name) @reference.module
 (import_declaration name: (identifier) @name) @definition.module
 (named_type (identifier) @name "." name: (identifier)) @reference.module
+(cast_named_type (identifier) @name "." name: (identifier)) @reference.module
 
 (type_parameters (identifier) @name) @definition.type
 (function_declaration receiver: (identifier) @name) @reference.type
 ((named_type name: (identifier) @name) @reference.type
+  (#not-match? @name "^(void|bool|byte|half|word|uint|int|str|bytes|usize|isize|f32|f64|[iu](8|16|32|64))$"))
+((cast_named_type name: (identifier) @name) @reference.type
   (#not-match? @name "^(void|bool|byte|half|word|uint|int|str|bytes|usize|isize|f32|f64|[iu](8|16|32|64))$"))
 
 (fields (field_declaration name: (identifier) @name) @definition.field)
@@ -34,6 +37,8 @@
 (variant (field_declaration name: (identifier) @name type: (_)) @definition.field)
 (variant name: (identifier) @name) @definition.constant
 (variant_expression (identifier) @name) @reference.constant
+((cast_type_arguments (named_type name: (identifier) @name) @reference.type)
+  (#not-match? @name "^(void|bool|byte|half|word|uint|int|str|bytes|usize|isize|f32|f64|[iu](8|16|32|64))$"))
 
 (call_expression function: [
   (identifier) @name

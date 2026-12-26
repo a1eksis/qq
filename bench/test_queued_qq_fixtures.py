@@ -22,6 +22,7 @@ FIXTURES = {
             "json ArrIter and ObjIter pull iteration with alloc, live views, and error checks",
             "json ObjIter keeps raw keys and validates the next separator at word boundaries",
             "json ObjIter scans compact key delimiters across word boundaries",
+            "JSON unsigned member spans preserve numeric grammar and overflow",
         ),
         (
             ("Stage 0 interp", "qqc", "interp", False),

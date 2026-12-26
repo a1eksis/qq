@@ -35,7 +35,7 @@ async function makeReader(bytes, { linesOnly = false } = {}) {
       app.qq_free?.(ptr)
       if (status || !result) return paused('Finish the qq expression to resume.')
       const view = JSON.parse(result)
-      view.mixed = /^(?:#|\/\/) qq \| /m.test(view.text)
+      view.mixed ??= /^(?:#|\/\/) qq \| /m.test(view.text)
       if (!linesOnly) mapSites(src, view)
       return view
     } catch (error) {

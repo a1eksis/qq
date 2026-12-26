@@ -91,3 +91,46 @@ flush(use v *View) uses alloc:
  while i<sites.len {sites[i].view+=delta;i++}
  temp.push(out.as_str()[pos..])
  out.truncate(row_start);out.push(temp.as_str())
+
+// Seek from the previous site, including when a reading reorders its arguments.
+pkg locate(tokens const *Vec<tok.Tok>,start,lo uint) uint:
+ hi=tokens.len
+ if lo==hi||tokens[lo].start>start {hi=lo;lo=0}
+ elif lo+8<hi&&tokens[lo+8].start>=start: hi=lo+8
+ while hi-lo>8:
+  k=(lo+hi)/2
+  if tokens[k].start<start: lo=k+1
+  else: hi=k
+ while lo<hi&&tokens[lo].start<start: lo++
+ lo
+
+// A single-file reading cannot tell whether an imported call returns a value.
+// Keep only that scoped callback in qq, with its original spacing and source sites.
+pkg source_callback(use v *View,e,call Expr) bool uses alloc:
+ if e.flag||e.d!=1||in_string||e.line==0||e.line>idx.offs.len||e.col==0: return false
+ start=idx.offs[e.line-1]+e.col-1;end=call.end as uint
+ if end<=start||end>src.len||src[start]!='|'||src[end-1]!=')': return false
+ if str.contains(src[start..end],"\n"): return false
+ // A brace body, grouped tail or index before the call could need a later delimiter.
+ callee=tree.exprs[call.a]
+ if !(callee.kind in EK_IDENT,EK_FIELD): return false
+ name=suggest.name_start(tree,callee) else return false
+ if name<=start||name>=end: return false
+ for b in src[start..name]:
+  if !str.is_alnum(b)&&!(b in '|',',',' ','\t','*','.'): return false
+ inline_qq=true;v.put("/* qq */ ")
+ sites.push(Site{out.len start end-start})
+ out.push(src[start..end])
+ true
+
+// Layout moves the whole span once. Split it at real token boundaries only for the editor.
+pkg expand(input const []Site,src str,tokens const *Vec<tok.Tok>) Vec<Site> uses alloc:
+ result=Vec<Site>{}
+ for s in input:
+  if s.source>=src.len||src[s.source]!='|' {result.push(s);continue}
+  i=locate(tokens,s.source,0)
+  while i<tokens.len&&tokens[i].start<s.source+s.size:
+   t=tokens[i];i++
+   if t.kind in tok.TK_IDENT,tok.TK_INT,tok.TK_STR,tok.TK_TRUE,tok.TK_FALSE:
+    result.push(Site{s.view+t.start-s.source t.start t.len})
+ result

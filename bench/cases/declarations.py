@@ -292,7 +292,7 @@ e(x E) uint: match x { .ALT: 1, _: 2 }
 f(x E) bool: false && (match x { .Reed: true, _: false })
 g(x E) uint: match x { _: 0, Unknown: 1 }
 h(x **E) uint: match x { E.Red: 1, _: 2 }
-""", min_count=8, selfhost_strict=True,
+""", min_count=8, must_contain=("variant pattern 'E.Red' cannot match '**E'",), selfhost_strict=True,
     ),
     Case(
         "enum_bare_call", "cap", "check", "err:E108",

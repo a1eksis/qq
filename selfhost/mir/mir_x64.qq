@@ -1,0 +1,175 @@
+/// Standalone System V leaf functions for the scalar pilot. Share the C11
+/// harness ABI and the production encoder. No executable memory is needed.
+import ast; import x64_asm.*
+import mir_ir.*; import mir_source; import mir_opt; import mir_alloc.*; import mir_locations
+import std/fs; import std/str; import std/io; import std/os; import std/vec
+
+// rdi is the output pointer. After the arguments are placed, rsi holds
+// the read-only view table. rax, rcx and rdx are fixed scratch registers.
+_reg(i uint) uint:
+ regs=[R8,R9,R10,R11,RBX,R12,R13,R14,R15]
+ regs[i]
+
+struct Patch: off, label uint
+struct Emit:
+ a Asm
+ regs, frame, blocks uint
+ fix Vec<Patch>
+Emit.close() uses alloc { a.close(); fix.close() }
+
+Emit.read(loc,scratch uint) uint uses alloc:
+ if loc<regs: return _reg(loc)
+ a.load(scratch,RSP,((loc-regs)*8) as int,8)
+ scratch
+
+Emit.write(loc,r uint) uses alloc:
+ if loc<regs: a.mov_rr(_reg(loc),r)
+ else: a.store(RSP,((loc-regs)*8) as int,r,8)
+
+Emit.move(src,dst uint) uses alloc:
+ if src==dst: return
+ reg=if dst<regs: _reg(dst) else: RAX
+ x=read(src,reg)
+ write(dst,x)
+
+Emit.reject_if(cc,code uint) uses alloc:
+ off=a.jcc_rel32(cc)
+ fix.push(Patch{=off label=blocks+code})
+
+Emit.route(p const *Plan,r Route,e Edge,next uint) uses alloc:
+ for i in r.first..r.end:
+  mv=p.moves[i]
+  move(mv.src,mv.dst)
+ if e.target!=next:
+  off=a.jmp_rel32()
+  fix.push(Patch{=off label=e.target})
+
+Emit.binary_op(v Inst,s Step) bool uses alloc:
+ op=v.op
+ x=read(s.x,RAX); y=read(s.y,RCX)
+ dst=if s.dst<regs: _reg(s.dst) else: RAX
+ if ast.is_cmp(op):
+  codes=[CC_E,CC_NE,CC_B,CC_BE,CC_A,CC_AE]
+  a.cmp(x,y); a.setcc(codes[op-ast.BO_EQ],dst); a.movzx8(dst,dst)
+ elif op in ast.BO_DIV,ast.BO_REM:
+  if v.proof==CHECKED { a.test_(y,y); reject_if(CC_E,DIV_ZERO) }
+  a.mov_rr(RAX,x); a.xor32(RDX,RDX); a.div(y)
+  dst=if op==ast.BO_DIV: RAX else: RDX
+ elif op in ast.BO_SHL,ast.BO_SHR:
+  a.mov_rr(RCX,y); a.mov_rr(dst,x)
+  if op==ast.BO_SHL: a.shl(dst)
+  else: a.shr(dst)
+ else:
+  // A two-address operation may overwrite a dying right operand.
+  if dst==y && x!=y:
+   if op==ast.BO_SUB: dst=RAX
+   else { t=x; x=y; y=t }
+  a.mov_rr(dst,x)
+  match op:
+   ast.BO_ADD: a.add(dst,y)
+   ast.BO_SUB: a.sub(dst,y)
+   ast.BO_MUL: a.imul(dst,y)
+   ast.BO_AND: a.and_(dst,y)
+   ast.BO_OR: a.or_(dst,y)
+   ast.BO_XOR: a.xor_(dst,y)
+   _: return false
+ write(s.dst,dst)
+ true
+
+Emit.step(v Inst,s Step) bool uses alloc:
+ if s.save!=ABSENT: move(s.dst,s.save)
+ if binary(v.op): return binary_op(v,s)
+ dst=if s.dst<regs: _reg(s.dst) else: RAX
+ if v.op==LIT: a.mov_ri64(dst,v.x)
+ elif v.op in LENGTH,INDEX:
+  x=read(s.x,RAX)
+  a.mov_rr(RAX,x); a.shl_i(RAX,4); a.add(RAX,RSI)
+  if v.op==LENGTH: a.load(dst,RAX,8,8)
+  else:
+   y=read(s.y,RCX)
+   if v.proof==CHECKED:
+    a.load(RDX,RAX,8,8); a.cmp(y,RDX); reject_if(CC_AE,BOUNDS)
+   a.load(RAX,RAX,0,8); a.load_idx(dst,RAX,y,0,0,1)
+ else: return false
+ write(s.dst,dst)
+ true
+
+Emit.function_(m const *Mir,p const *Plan) bool uses alloc:
+ // Decline frames large enough to require stack probing.
+ if p.regs>9 || p.slots>=480 || m.blocks.len==0 || m.blocks[0].params>0xffffff: return false
+ if !mir_locations.valid(m,p): return false
+ regs=p.regs; frame=(p.slots+1)*8; blocks=m.blocks.len
+ use labels=vec.zeros<uint>(blocks+4)
+ for i in 4..regs: a.push(_reg(i))
+ a.sub_i(RSP,frame as int)
+ for i..m.blocks[0].params:
+  ty=m.code[i].ty
+  a.load(RAX,RSI,(i*8) as int,8)
+  if ty==BIT { a.cmp_i(RAX,1); reject_if(CC_A,BAD) }
+  elif ty==TEXT { a.cmp(RAX,RCX); reject_if(CC_AE,BAD) }
+  elif ty!=NUM: return false
+  write(p.steps[i].dst,RAX)
+ a.mov_rr(RSI,RDX)
+ for bi,b in m.blocks:
+  labels[bi]=a.pos()
+  for id in b.first+b.params..b.end:
+   if !step(m.code[id],p.steps[id]): return false
+  t=b.term; tail=p.tails[bi]
+  if t.kind==RET:
+   x=read(tail.value,RAX); a.store(RDI,0,x,8)
+   off=a.jmp_rel32(); fix.push(Patch{=off label=blocks+DONE})
+  elif t.kind==JUMP: route(p,tail.yes,t.yes,bi+1)
+  else:
+   x=read(tail.value,RAX); a.test_(x,x); other=a.jcc_rel32(CC_E)
+   route(p,tail.yes,t.yes,ABSENT)
+   a.patch_here(other)
+   route(p,tail.no,t.no,bi+1)
+ // Emit one cleanup sequence. Only materialize statuses used here.
+ used=0
+ for i..fix.len:
+  label=fix[i].label
+  if label>=blocks: used|=1<<(label-blocks)
+ use exits=vec.new<uint>()
+ while used!=0:
+  status=ctz(used); used&=used-1
+  labels[blocks+status]=a.pos()
+  a.mov_ri64(RAX,status)
+  if used!=0: exits.push(a.jmp_rel32())
+ for off in exits: a.patch_here(off)
+ a.add_i(RSP,frame as int)
+ i=regs
+ while i>4 { i--; a.pop(_reg(i)) }
+ a.ret_()
+ for i..fix.len:
+  f=fix[i]
+  if !a.patch_rel32(f.off,labels[f.label]): return false
+ !a.overflow
+
+// Let the system linker bind the test symbols. Instruction selection
+// and all branch displacements are already complete.
+_symbol(out *str.Buf,fid uint,code str) uses alloc:
+ out.push(f".globl f{fid}\n.type f{fid},@function\nf{fid}:\n")
+ for i,b in code:
+  if i%16==0: out.push(".byte ")
+  else: out.push_byte(',')
+  out.push_u64(b)
+  if i%16==15 || i+1==code.len: out.push_byte('\n')
+ out.push(f".size f{fid},.-f{fid}\n")
+
+main() int uses io alloc mem:
+ if os.argc()!=3: return 2
+ regs=str.parse_u64(os.argv(2)) !_: return 2
+ if regs>9: return 2
+ use src=fs.read_all(os.argv(1)) !_: return 2
+ functions=mir_source.parse(src.as_str()) else return 1
+ use out=str.buf_new()
+ out.push(".text\n")
+ for fid..functions.len:
+  o=mir_opt.optimize(&functions[fid]) else return 1
+  p=allocate(&o,regs) else return 1
+  use g=Emit{a=asm_new()}
+  if !g.function_(&o,&p): return 1
+  _symbol(&out,fid,g.a.code.as_str())
+ out.push(".section .note.GNU-stack,\"\",@progbits\n")
+ io.print(out.as_str())
+ 0

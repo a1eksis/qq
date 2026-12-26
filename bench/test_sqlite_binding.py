@@ -96,6 +96,9 @@ main() i32 uses alloc io:
  if _reject("SELECT 7;\x0c")!="success"||_reject("SELECT 7; /* comment */\x0c")!="success": return 16
  if _reject("SELECT 7; -- x\rSELECT 8")!="success": return 17
  if _reject("SELECT 7; -- x\nSELECT 8")!="bad_sql": return 18
+ if _reject("SELECT 7; ; -- empty statements\n; /* done */ ;")!="success": return 32
+ if _reject("SELECT 7; \xef\xbb\xbf")!="success": return 33
+ if _reject("SELECT 7; ; \xef\xbb\xbfSELECT 8")!="bad_sql": return 34
  if _reject("SELECT FROM")!="prepare_failed": return 19
  if _reject("DELETE FROM qq_item")!="wrong_mode"||!_control("COMMIT; -- trailing comment"): return 20
  if _error("bad\x00path",sqlite.Command{sql="SELECT 1"})!="bad_path": return 21

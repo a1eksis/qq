@@ -126,6 +126,15 @@ def labels(qq, root):
     expect(exe, 1, f"qq trap 0x01 (assert)\n  in inner ({safe}:2)\n  in main ({safe}:4)\n")
 
 
+def posix_backslash_label(qq, root):
+    if os.name != "posix":
+        return
+    name = r"left\right"
+    exe = build(qq, root, name, MULTI, "--release", "-g")
+    expect(exe, 2, f"qq trap 0x01 (assert)\n  in inner ({name}.qq:2)\n"
+           f"  in outer ({name}.qq:6)\n  in main ({name}.qq:14)\n")
+
+
 def suite(qq, root):
     expect(build(qq, root, "multi", MULTI), 1, "qq trap 0x5\n")
     c = build(qq, root, "multi", MULTI, "--debug", target="c11")
@@ -162,6 +171,7 @@ def suite(qq, root):
            + "  in boom (rec.qq:3)\n" * 63 + "  ... (stack truncated)\n")
     exe = build(qq, root, "worker", WORKER, "--debug")
     expect(exe, 1, "qq trap 0x01 (assert)\n  in worker (worker.qq:2)\n")
+    posix_backslash_label(qq, root)
     print(f"PASS {qq} C11 trap diagnostics")
 
 

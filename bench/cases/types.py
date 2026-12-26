@@ -51,6 +51,28 @@ Row.reuse() { self,b=(missing,5); _=self.n; _=b }
         must_not_contain_re=r"undefined identifier '[ab]'", selfhost_strict=True,
     ),
     Case(
+        "invalid_default_diagnostic_named", "cap", "check", "err:E108",
+        """f(x str="default") uint!bad: fail bad
+g(x uint=sizeof(f()),y uint=0) uint!bad: x+y
+take(x uint) uint: x
+main() { _=g(y=0)+1; _=take("wrong"); _=f()+1 }
+""",
+        allow_extra=("E112", "E116"),
+        must_contain=(":2:10: error[E108]: default parameter value must be a compile-time constant",
+                      ":4:12: error[E112]:", ":4:29: error[E116]:", ":4:41: error[E112]:"),
+        must_not_contain_re=r":2:\d+: error\[E112\]", selfhost_strict=True,
+    ),
+    Case(
+        "invalid_default_diagnostic_range", "cap", "check", "err:E116",
+        """g<T>(a T=-1,b T=0) T: a
+take(x bool): _=x
+main() { _=g<uint>(b=7); take("bad") }
+""",
+        must_contain=(":1:10: error[E116]: integer literal -1 out of range for 'uint'",
+                      ":3:31: error[E116]: type mismatch: expected 'bool', got 'str'"),
+        must_not_contain_re=r"(?s:out of range for 'uint'.*out of range for 'uint')", selfhost_strict=True,
+    ),
+    Case(
         "c11_ptr_ops_err", "cap", "check", "err:E116",
         """f(p *uint) uses mem:
  _ = p & 1

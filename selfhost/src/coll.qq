@@ -406,21 +406,20 @@ validate_fn_defaults(sm *Sema, fid uint) uses alloc mem io:
  for i..f.par_n:
   fp = sm.fparams[f.par_s + i]
   if !fp.has_def: continue
-  de = sm.ctx.exprs[fp.def_e]
-  if !_is_const_ast(sm.ctx, fp.def_e):
-   err_code(sm.ctx, "E108", de.file, de.line, de.col, "default parameter value must be a compile-time constant")
-   continue
-  dfc = _mk_def_fctx(sm, f, false)
-  _=cexpr.check_expr(&dfc, fp.def_e, fp.ty)
-  null_ptr = de.kind==EK_CAST && sm.ctx.exprs[de.b].kind==EK_INT && sm.ctx.exprs[de.b].ival==0 && sm.tys[fp.ty].kind==K_PTR && (f.decl_eff & EFF_MEM)!=0
-  enf = dfc.eff & EFF_ENF
-  ok = _is_const_resolved(&dfc, fp.def_e) && (enf==0 || (null_ptr && enf==EFF_MEM))
-  if !ok:
-   err_code(sm.ctx, "E108", de.file, de.line, de.col, "default parameter value must be a compile-time constant")
-  else:
-   dfc.report = true; dfc.eff = 0
-   dt = cexpr.check_expr(&dfc, fp.def_e, fp.ty)
-   _=ccall.check_iface_box(&dfc, fp.def_e, dt, fp.ty, de.file, de.line, de.col)
+  de = sm.ctx.exprs[fp.def_e]; before = sm.ctx.diags.len; ok = false
+  if _is_const_ast(sm.ctx, fp.def_e):
+   dfc = _mk_def_fctx(sm, f, false)
+   _=cexpr.check_expr(&dfc, fp.def_e, fp.ty)
+   null_ptr = de.kind==EK_CAST && sm.ctx.exprs[de.b].kind==EK_INT && sm.ctx.exprs[de.b].ival==0 && sm.tys[fp.ty].kind==K_PTR && (f.decl_eff & EFF_MEM)!=0
+   enf = dfc.eff & EFF_ENF
+   ok = _is_const_resolved(&dfc, fp.def_e) && (enf==0 || (null_ptr && enf==EFF_MEM))
+   if ok:
+    dfc.report = true; dfc.eff = 0
+    dt = cexpr.check_expr(&dfc, fp.def_e, fp.ty)
+    _=ccall.check_iface_box(&dfc, fp.def_e, dt, fp.ty, de.file, de.line, de.col)
+  if !ok: err_code(sm.ctx, "E108", de.file, de.line, de.col, "default parameter value must be a compile-time constant")
+  // Keep reporting on clones unless the declaration already showed the error.
+  sm.fparams[f.par_s + i].default_error = sm.ctx.diags.len > before
 
 arg_label(sm *Sema, ci ExprInfo, name str) str uses alloc mem:
  if ci.rk == RK_FN || ci.rk == RK_METHOD: return safety_util.fn_disp(sm, sm.fns[ci.r1])

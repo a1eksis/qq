@@ -7,6 +7,7 @@ import tempfile
 from pathlib import Path
 from xml.etree import ElementTree
 
+from seed_fixture import seed_copy
 from test_introspection import run
 
 
@@ -20,7 +21,7 @@ def page(source: str) -> ElementTree.Element:
     return main
 
 
-def check(qq: Path, std: Path, tmp: Path):
+def check(qq: Path, qqc: Path, std: Path, tmp: Path):
     def doc(*args: str) -> str:
         result = run(qq, std, "doc", *args)
         assert result.returncode == 0, result
@@ -56,6 +57,9 @@ test "not in API": assert(inspect())
 ''', encoding="utf-8")
     md = doc("--no-deps", str(src))
     result = doc("--html", "--no-deps", str(src))
+    seed = seed_copy(tmp, qqc, forward_to=qq)
+    stage0 = run(seed, std, "doc", "--html", "--no-deps", str(src))
+    assert stage0.returncode == 0 and stage0.stdout == result, stage0
     main = page(result)
     sigs = [e.text for e in main.findall(".//h3/a/code")]
     assert sigs == [s[5:-1] for s in md.splitlines() if s.startswith("### `")]
@@ -72,6 +76,9 @@ test "not in API": assert(inspect())
     saved = target.read_bytes()
     combined = doc("--html", "--no-std", str(src))
     assert saved == combined.encode()
+    stage0_target = tmp / "api-stage0.html"
+    stage0_write = run(seed, std, "doc", "--no-std", "--html", "-o", str(stage0_target), str(src))
+    assert stage0_write.returncode == 0 and stage0_target.read_bytes() == saved, stage0_write
     assert [e.text for e in page(combined).findall(".//h3/a/code")] == sigs + ["other() uint"]
     failed = run(qq, std, "doc", "--html", "-o", str(target), str(tmp / "missing.qq"))
     assert failed.returncode != 0 and target.read_bytes() == saved
@@ -80,8 +87,9 @@ test "not in API": assert(inspect())
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--qq", type=Path, default=Path("bin/qq"))
+    parser.add_argument("--qqc", type=Path, default=Path("target/release/qqc"))
     parser.add_argument("--std", type=Path, default=Path("std"))
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix="qq doc ") as tmp:
-        check(args.qq.resolve(), args.std.resolve(), Path(tmp))
+        check(args.qq.resolve(), args.qqc.resolve(), args.std.resolve(), Path(tmp))
     print("offline documentation checks passed")

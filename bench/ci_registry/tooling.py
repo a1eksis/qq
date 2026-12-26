@@ -6,7 +6,7 @@ def suites(c):
         ("test_cli_bench", c.sh),
         ("test_cli_help", c.both),
         ("test_cli_lint", c.sh),
-        ("test_doc_html", c.sh),
+        ("test_doc_html", c.both),
         ("test_doctor", c.sh),
         ("test_d_trace", c.sh),
         ("test_fmt_source", c.both),

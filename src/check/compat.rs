@@ -163,6 +163,12 @@ impl Checker<'_> {
             Some((name, i)) => format!("argument {} of '{name}' expects '{want}', got '{got}'", i + 1),
             None => format!("type mismatch: expected '{want}', got '{got}'"),
         };
+        if let Ty::Opt(inner) = *self.types.get(from)
+            && !matches!(self.types.get(to), Ty::Opt(_)) && self.types.can_widen(inner, to)
+        {
+            msg.push_str(" (use '??' for a fallback or bind the value with 'if value = opt:')");
+            return msg;
+        }
         // Cast to the payload. A plain value can widen to its optional type.
         let to = self.types.unwrap_opts(to);
         // Only name a local. Repeating a call or field access may read a different value.

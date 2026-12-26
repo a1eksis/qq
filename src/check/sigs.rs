@@ -53,6 +53,39 @@ impl Checked {
             && fd.recv.as_deref().is_none_or(|name| show_member(opts, name) && !self.program.modules[mi].pkg_item(name))
     }
 
+    // The resolved type loses the spelling of aliases and re-exports at the field site.
+    fn field_type(&self, declared: &TypeExpr, ty: TyId) -> String {
+        fn member(name: &str) -> bool { !matches!(name, "len" | "size" | "align") }
+        fn qualified_len(arena: &Arena, id: ExprId) -> bool {
+            let visit = |e| qualified_len(arena, e);
+            match arena.get_expr(id).0 {
+                Expr::Field { name, base } => member(name) || visit(*base),
+                Expr::Unary { inner, .. } | Expr::Cast { inner, .. } => visit(*inner),
+                Expr::Binary { lhs, rhs, .. } => visit(*lhs) || visit(*rhs),
+                Expr::Call { args, .. } => args.iter().any(|a| visit(a.value)),
+                _ => false,
+            }
+        }
+        fn qualified(arena: &Arena, t: &TypeExpr) -> bool {
+            let visit = |t| qualified(arena, t);
+            match t {
+                TypeExpr::Qual(..) => true,
+                TypeExpr::Generic { module, args, .. } => module.is_some() || args.iter().any(visit),
+                TypeExpr::Array { inner, len } => visit(inner) || match len {
+                    ArrayLen::Prop(_, name) => member(name),
+                    ArrayLen::Expr(id) => qualified_len(arena, *id),
+                    _ => false,
+                },
+                TypeExpr::Ptr { inner, .. } | TypeExpr::Slice { inner, .. } | TypeExpr::Opt(inner) => visit(inner),
+                TypeExpr::FnPtr { params, ret, .. } | TypeExpr::Closure { params, ret, .. } =>
+                    params.iter().any(visit) || ret.as_deref().is_some_and(visit),
+                TypeExpr::Tuple(items) => items.iter().any(visit),
+                TypeExpr::Named(_) | TypeExpr::Void => false,
+            }
+        }
+        if qualified(&self.program.arena, declared) { fmt_type_expr(&self.program.arena, declared) } else { self.types.display(ty) }
+    }
+
     fn fmt_const_val(&self, ty: TyId, val: u64) -> String {
         if ty == self.types.str_ {
             let bytes = self.const_strs.get(val as usize).map_or(&[][..], Vec::as_slice);
@@ -135,7 +168,7 @@ impl Checked {
                 }
                 let si = self.types.structs.iter().find(|s| s.module == mi && s.name == *name && !s.name.contains('$'))?;
                 let fs = fmt_names(si.fields.iter().zip(fields).filter(|(_, d)| !opts.only_pub || d.is_public()).map(|(f, d)| Named {
-                    is_pkg: d.is_pkg, offset: opts.layout.then_some(f.offset), ..named(&f.name, self.types.display(f.ty))
+                    is_pkg: d.is_pkg, offset: opts.layout.then_some(f.offset), ..named(&f.name, self.field_type(&d.ty, f.ty))
                 }), opts.layout, false);
                 Some(if opts.layout { format!("{pk}struct {name}({}/{}) {{{}}}", si.layout.size, si.layout.align, fs) }
                     else { format!("{pk}struct {name} {{{}}}", fs) })

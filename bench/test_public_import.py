@@ -59,6 +59,31 @@ def run(exe, cwd, *args, status=0):
     return p.stdout
 
 
+def field_signatures(compilers, cwd):
+    # These names resolve to one declaration. Grouping by resolved type would erase the first spelling.
+    imports = "import surface as api\nimport leaf\n"
+    record = "struct Batch: a api.Row, _hidden api.Row, b leaf.Row, pkg c api.Slot<leaf.Row>, rows api.Row[api.N], flags byte[api.N+1]"
+    write(cwd, "main", imports + record + "\n")
+    for public in (False, True):
+        flags = ["--pub"] if public else []
+        expected = [("a", "api.Row"), ("b", "leaf.Row"), ("rows", "api.Row[api.N]"), ("flags", "byte[api.N + 1]")]
+        if not public:
+            expected.insert(1, ("_hidden", "api.Row"))
+            expected.insert(3, ("c", "api.Slot<leaf.Row>"))
+        for layout in (False, True):
+            opts = ("--no-deps", *flags, *(["--layout"] if layout else []))
+            texts = [run(exe, cwd, "sigs", *opts) for exe in compilers]
+            assert texts[0] == texts[1], texts
+            for exe in compilers:
+                module, = json.loads(run(exe, cwd, "sigs", *opts, "--json"))["modules"]
+                batch, = module["structs"]
+                assert [(f["name"], f["ty"]) for f in batch["fields"]] == expected, batch
+                if layout:
+                    assert [f["offset"] for f in batch["fields"]] == ([0, 16, 32, 56] if public else [0, 8, 16, 24, 32, 56])
+            if public and not layout:
+                assert "struct Batch {a api.Row, b leaf.Row, rows api.Row[api.N], flags byte[api.N + 1]}" in texts[0], texts
+
+
 def check(compilers, cwd):
     write(cwd, "leaf", LEAF)
     write(cwd, "left", f"pub import leaf: {ITEMS}\n")
@@ -70,6 +95,7 @@ def check(compilers, cwd):
         for target in ("interp", "native"):
             run(exe, cwd, "run", "-t", target)
 
+    field_signatures(compilers, cwd)
     write(cwd, "other", "count() uint: 12\n")
     write(cwd, "main", "import surface\nmain(): return\n")
     for text, code in (

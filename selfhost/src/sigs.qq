@@ -249,6 +249,35 @@ _fmt_fparams(sm *Sema, ps, pn uint, show_use bool, sb *Buf, ast_start uint=NO) u
   if p.has_def { sb.push(" = "); doc_expr.write(sm.ctx, p.def_e, 0, sb) }
  sb.push_byte(')')
 
+// A resolved type can have several spellings through imports and re-exports.
+_length_member(name str) bool: name!="len" && name!="size" && name!="align"
+
+_qualified_len(ctx const *Ctx,id uint) bool:
+ e=ctx.exprs[id]
+ if e.kind==EK_FIELD: return _length_member(e.s) || _qualified_len(ctx,e.a)
+ if e.kind in EK_CAST,EK_UNARY: return _qualified_len(ctx,e.b)
+ if e.kind==EK_BINARY: return _qualified_len(ctx,e.b) || _qualified_len(ctx,e.c)
+ if e.kind==EK_CALL:
+  for i..ctx.explicit_args(&e) { if _qualified_len(ctx,ctx.cargs[e.d+i].val): return true }
+ false
+
+_qualified(ctx const *Ctx,id uint) bool:
+ if id==NO: return false
+ t=ctx.tys[id]
+ if t.kind==TE_QUAL || t.kind==TE_GENERIC && t.s.len>0: return true
+ if t.kind==TE_ARRAY && (t.s2.len>0 && _length_member(t.s2) || t.c>0 && _qualified_len(ctx,t.c-1)): return true
+ if t.kind in TE_PTR,TE_SLICE,TE_OPT,TE_ARRAY: return _qualified(ctx,t.a)
+ if t.kind in TE_VOID,TE_NAMED: return false
+ if t.kind in TE_FNPTR,TE_CLOSURE: if _qualified(ctx,t.c): return true
+ for i..t.b { if _qualified(ctx,ctx.ids[t.a+i]): return true }
+ false
+
+pkg field_type(sm *Sema,id,ty uint) str uses alloc mem:
+ if !_qualified(sm.ctx,id): return sm.fmt_ty(ty)
+ b=str.buf_new()
+ fmt_te_to(sm.ctx,id,&b)
+ sm.ctx.sp.take(&b)
+
 _te_eq(ctx const *Ctx, a, b uint) bool:
  if a == b: return true
  if a == NO || b == NO: return false
@@ -305,12 +334,15 @@ _fmt_decl_ex(sm *Sema, mi uint, dl Decl, layout, incl_gen, only_pub bool, sb *Bu
     if !first: sb.push(", ")
     if d.is_pkg && !in_pkg: sb.push("pkg ")
     first = false; sb.push(f.name)
-    if layout { sb.push_byte('@'); sb.push_u64(f.off); sb.push_byte(' '); sb.push(sm.fmt_ty(f.ty)) }
+    if layout { sb.push_byte('@'); sb.push_u64(f.off); sb.push_byte(' '); sb.push(field_type(sm,d.ty,f.ty)) }
     else:
      ni=_next_field(sm.ctx,dl,i,only_pub)
      grouped=ni<si.f_n && _same_scope(sm.ctx.fields[dl.c+ni],d) && sm.sfields[si.f_s+ni].ty==f.ty
+     if grouped:
+      next=sm.ctx.fields[dl.c+ni].ty
+      if d.ty!=next && (_qualified(sm.ctx,d.ty) || _qualified(sm.ctx,next)): grouped=_te_eq(sm.ctx,d.ty,next)
      in_pkg=d.is_pkg && grouped && !keep
-     if keep || !grouped && (f.ty!=T_U64 || ni<si.f_n): _field_type(sb,sm.fmt_ty(f.ty),colon)
+     if keep || !grouped && (f.ty!=T_U64 || ni<si.f_n): _field_type(sb,field_type(sm,d.ty,f.ty),colon)
    sb.push_byte('}'); return true
  elif k == DK_STRUCT && dl.b > 0 && incl_gen:
   return fmt_ast_struct(sm.ctx, dl, only_pub, layout, sb)

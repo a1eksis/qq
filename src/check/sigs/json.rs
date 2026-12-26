@@ -89,7 +89,7 @@ impl Checked {
                             let Some(si) = self.types.structs.iter().find(|s| s.module == mi && s.name == *name) else { continue };
                             if opts.layout { parts.push(format!("\"size\":{},\"align\":{}", si.layout.size, si.layout.align)); }
                             si.fields.iter().zip(fields).filter(|(_, d)| !opts.only_pub || d.is_public()).map(|(f, d)| {
-                                json_field(d, &self.types.display(f.ty), opts.layout.then_some(f.offset))
+                                json_field(d, &self.field_type(&d.ty, f.ty), opts.layout.then_some(f.offset))
                             }).collect()
                         } else {
                             parts.push(format!("\"type_params\":{}", json_str_arr(type_params.iter().map(String::as_str))));

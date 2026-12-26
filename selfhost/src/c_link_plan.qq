@@ -1,0 +1,95 @@
+/// Ask Clang for the system link command while its integrated frontend compiles the object.
+import pool.*
+import std/par
+
+// Leave wrappers, cross drivers and custom toolchains with their usual single invocation.
+_system(cc, ld str) bool uses io:
+ if !fs.is_symlink("/proc/self/exe") || !(str.path_dir(ld) in "/usr/bin","/bin"): return false
+ if !(c_hdr.path_base(ld) in "ld","ld.bfd","ld.gold","x86_64-linux-gnu-ld","x86_64-linux-gnu-ld.bfd","x86_64-linux-gnu-ld.gold"): return false
+ if !(cc in "/usr/bin/clang","/bin/clang"):
+  if str.starts_with(cc,"/usr/lib/llvm-") && str.ends_with(cc,"/bin/clang"):
+   for ch in cc["/usr/lib/llvm-".len..cc.len-"/bin/clang".len]: if !str.is_digit(ch) && ch!='.': return false
+  elif (str.path_dir(cc) in "/usr/bin","/bin") && str.starts_with(c_hdr.path_base(cc),"clang-"):
+   for ch in c_hdr.path_base(cc)["clang-".len..]: if !str.is_digit(ch) && ch!='.': return false
+  else: return false
+ use f=fs.open(cc) !_: return false
+ hdr byte[20]
+ f.read_exact(hdr[..]) !_: return false
+ hdr[..4] as str=="\x7fELF" && hdr[4]==2 && hdr[5]==1 && hdr[18]==62 && hdr[19]==0
+
+struct _Query: prefix const []str, cc str, threads bool
+
+_query(q _Query) Buf uses io alloc:
+ // An existing non-source input makes the dry run contain just one linker command.
+ use av=vec.with_cap<str>(q.prefix.len+7)
+ av.extend_slice(q.prefix); av.extend_slice([q.cc,"-###","/dev/null","-o","qq","-lm"])
+ if q.threads: av.push("-pthread")
+ use r=os.capture(av[..],32768) !_: return str.buf_new()
+ if !r.ok() || r.stdout.len!=0: return str.buf_new()
+ r.stderr.take()
+
+// Accept one unescaped line of quoted arguments with no extra diagnostics.
+_args(sp *Pool,log,ld,obj,out str,argv *Vec<str>) bool uses io alloc mem:
+ line=""; n=0
+ for s in str.lines(log):
+  if n==0 { if !str.contains(s,"clang version "): return false }
+  elif n==1 { if !str.starts_with(s,"Target: x86_64-") || !str.ends_with(s,"-linux-gnu"): return false }
+  elif n==2 { if s!="Thread model: posix": return false }
+  elif n==3 { if !(s in "InstalledDir: /usr/bin","InstalledDir: /bin"): return false }
+  elif n==4: line=str.trim(s)
+  else: return false
+  n++
+ if n!=5: return false
+ start=argv.len; has_obj=false; has_out=false; output=false
+ for tok in str.split_by(line,' '):
+  if tok.len<3 || tok[0]!='"' || tok[tok.len-1]!='"': return false
+  s=tok[1..tok.len-1]
+  for c in s: if !str.is_alnum(c) && !(c in '/', '-', '.', '_', '=', '+'): return false
+  if argv.len==start:
+   if s[0]!='/' || pkg_cache.canon(sp,s)!=ld: return false
+  elif output:
+   if has_out || s!="qq": return false
+   s=out; has_out=true; output=false
+  elif s=="-o": output=true
+  elif s=="/dev/null":
+   if has_obj: return false
+   s=obj; has_obj=true
+  argv.push(s)
+ has_obj && has_out && !output
+
+_link(av const []str) bool uses io alloc:
+ use r=os.capture(av,65536) !_: return false
+ if !r.ok(): return false
+ if r.stdout.len!=0: io.print(r.stdout.as_str())
+ if r.stderr.len!=0: io.eprint(r.stderr.as_str())
+ true
+
+// Stay on the usual driver path for noncanonical temp settings or staging fallbacks.
+_same_temp(obj str) bool uses io:
+ root=str.path_dir(str.path_dir(obj))
+ if td=os.env("TMPDIR"): return td==root
+ for name in ["TMP","TEMP","TEMPDIR"]:
+  if _=os.env(name): return false
+ root=="/tmp"
+
+// Return none only before starting compilation. Fall back to linking the object through Clang.
+pkg compile(sp *Pool,compiler,flags const []str,obj,out str,threads bool) ?int uses io alloc mem sync:
+ if cpu_count()<2 || !_same_temp(obj) || !check_cache.default_driver(): return none
+ cc=check_cache.system_tool(sp,"clang"); ld=check_cache.system_tool(sp,"ld").real
+ if !_system(cc.real,ld): return none
+ // Keep the private staging directory for compilation, the query and both link paths.
+ prefix=compiler[..compiler.len-1]
+ use av=vec.with_cap<str>(48)
+ av.extend_slice(prefix); av.push(cc.path); av.extend_slice(flags); av.push("-c"); av.push("-o"); av.push(obj)
+ use worker=par.go(_query,_Query{=prefix cc=cc.path threads}) !_: return none
+ rc=os.exec(av.as_slice())
+ use log=worker.join()
+ if rc!=0: return rc
+ av.clear(); av.extend_slice(prefix)
+ if _args(sp,log.as_str(),ld,obj,out,&av):
+  // Keep successful links and let the driver explain failures.
+  if _link(av.as_slice()): return 0
+ av.clear(); av.extend_slice(prefix); av.push(cc.path)
+ if threads: av.push("-pthread")
+ av.push(obj); av.push("-o"); av.push(out); av.push("-lm")
+ os.exec(av.as_slice())

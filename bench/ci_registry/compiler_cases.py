@@ -1,5 +1,6 @@
 def suites(c):
     return [
+        ("test_clang_plan", c.sh),
         ("test_coalesce_assign_move", c.pair),
         ("test_coalesce_assign_view", c.pair),
         ("test_effect_guards", c.both),

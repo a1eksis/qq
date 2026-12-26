@@ -183,39 +183,56 @@ _configured(sp *Pool,dir str) bool uses io alloc mem:
  if xdg.len>0 && _clang_config(pkg_cache.join_raw(sp,xdg,"clang")): return true
  _clang_config(dir) || _clang_config("/etc/clang") || _clang_config(pkg_cache.join_raw(sp,str.path_dir(dir),"etc/clang"))
 
-_tool(sp *Pool,path,name str,win bool) str uses io alloc mem:
- if win: return ""
+// Clang uses the invocation directory to find its companion tools.
+pkg struct Tool: path, real str
+
+_tool(sp *Pool,path,name str,win bool,system bool=false) Tool uses io alloc mem:
+ if win: return Tool{}
  i=0
  while i<path.len:
   start=i
   while i<path.len && path[i]!=':': i++
   dir=path[start..i]
   i++
-  if dir.len==0 || dir[0]!='/': return ""
+  if dir.len==0 || dir[0]!='/': return Tool{}
   tool=pkg_cache.join_raw(sp,dir,name)
   if fs.path_kind(tool)==fs.PK_MISSING: continue
-  st=fs.stat(tool) !_: return ""
-  if st.mode&0o111==0: return ""
+  if system && !(dir in "/usr/bin","/bin"): return Tool{}
+  st=fs.stat(tool) !_: return Tool{}
+  if st.mode&0o111==0: return Tool{}
   real=pkg_cache.canon(sp,tool)
-  if real.len>0 && name=="clang" && _configured(sp,str.path_dir(real)): return ""
-  return real
- ""
+  if real.len>0 && name=="clang":
+   if _configured(sp,str.path_dir(real)): return Tool{}
+   if system && dir!=str.path_dir(real):
+    // /bin can be a directory alias. List its resolved directory and keep the original argv[0].
+    root=pkg_cache.canon(sp,dir)
+    if !(root in "/usr/bin","/bin") || _clang_config(root): return Tool{}
+  return Tool{path=tool real}
+ Tool{}
 
-driver(sp *Pool,source,opt str,mac,win bool) Entry uses io alloc mem:
+pkg default_driver() bool uses io:
  // Custom headers and search paths can refer to files outside the source graph.
  for name in ["CPATH","C_INCLUDE_PATH","CPLUS_INCLUDE_PATH","OBJC_INCLUDE_PATH",
               "LIBRARY_PATH","COMPILER_PATH","GCC_EXEC_PREFIX","CCC_OVERRIDE_OPTIONS",
               "SDKROOT","MACOSX_DEPLOYMENT_TARGET","SOURCE_DATE_EPOCH","LD_RUN_PATH",
               "LDEMULATION","GNUTARGET","LD_LIBRARY_PATH","LD_PRELOAD",
-              "LD_AUDIT"]:
-  if _=os.env(name): return Entry{}
+              "LD_AUDIT","CC_PRINT_OPTIONS","CC_PRINT_HEADERS","CC_PRINT_PROC_STAT",
+              "CC_LOG_DIAGNOSTICS","CLANG_SPAWN_CC1","CCC_PRINT_OPTIONS"]:
+  if _=os.env(name): return false
+ true
+
+pkg system_tool(sp *Pool,name str) Tool uses io alloc mem:
+ _tool(sp,os.env_or("PATH",""),name,false,true)
+
+driver(sp *Pool,source,opt str,mac,win bool) Entry uses io alloc mem:
+ if !default_driver(): return Entry{}
  h=crypto.sha256_init()
  _field(&h,"qq-native-driver-v2")
  if !_compiler(sp,&h): return Entry{}
  path=os.env_or("PATH","")
  _field(&h,path)
  for tool in ["clang","ld"]:
-  if !_image(&h,_tool(sp,path,tool,win),false): return Entry{}
+  if !_image(&h,_tool(sp,path,tool,win).real,false): return Entry{}
  _field(&h,opt)
  _num(&h,mac as uint)
  _num(&h,win as uint)

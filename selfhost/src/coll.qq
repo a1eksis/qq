@@ -401,12 +401,13 @@ check_def_expr_in_callee(sm *Sema, fid, eid, pt uint, rep bool) uses alloc mem i
  dt = cexpr.check_expr(&dfc, eid, pt)
  if pt != NO { de = sm.ctx.exprs[eid]; _=ccall.check_iface_box(&dfc, eid, dt, pt, de.file, de.line, de.col) }
 
-validate_fn_defaults(sm *Sema, fid uint) uses alloc mem io:
+validate_fn_defaults(sm *Sema, fid uint, report bool=false) uses alloc mem io:
  f = sm.fns[fid]
  for i..f.par_n:
   fp = sm.fparams[f.par_s + i]
-  if !fp.has_def: continue
-  de = sm.ctx.exprs[fp.def_e]; before = sm.ctx.diags.len; ok = false
+  if !fp.has_def || (report && !fp.default_error): continue
+  de = sm.ctx.exprs[fp.def_e]; before = sm.ctx.errs; ok = false; silent = sm.ctx.silent
+  if !report: sm.ctx.silent = true
   if _is_const_ast(sm.ctx, fp.def_e):
    dfc = _mk_def_fctx(sm, f, false)
    _=cexpr.check_expr(&dfc, fp.def_e, fp.ty)
@@ -418,8 +419,8 @@ validate_fn_defaults(sm *Sema, fid uint) uses alloc mem io:
     dt = cexpr.check_expr(&dfc, fp.def_e, fp.ty)
     _=ccall.check_iface_box(&dfc, fp.def_e, dt, fp.ty, de.file, de.line, de.col)
   if !ok: err_code(sm.ctx, "E108", de.file, de.line, de.col, "default parameter value must be a compile-time constant")
-  // Keep reporting on clones unless the declaration already showed the error.
-  sm.fparams[f.par_s + i].default_error = sm.ctx.diags.len > before
+  // Classify errors before calls clone the default and report them in function order.
+  if !report { sm.ctx.silent = silent; sm.fparams[f.par_s + i].default_error = sm.ctx.errs > before; sm.ctx.errs = before }
 
 arg_label(sm *Sema, ci ExprInfo, name str) str uses alloc mem:
  if ci.rk == RK_FN || ci.rk == RK_METHOD: return safety_util.fn_disp(sm, sm.fns[ci.r1])

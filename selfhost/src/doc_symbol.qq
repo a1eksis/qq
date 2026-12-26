@@ -2,6 +2,7 @@
 import ast.*; import cli_aux.*; import doc.*; import doc_record; import mono; import pool.*; import sigs.*
 
 struct Selector: arg, recv, symbol str, root uint
+struct Selected: decl, field uint
 
 is_query(a str) bool:
  if !str.starts_with(a,"std/")||str.ends_with(a,".qq"): return false
@@ -112,7 +113,7 @@ _report_missing(sm *tys.Sema,q Selector,mi uint) uses io alloc:
  if recv.len==0: io.eprintln(f"Did you mean {modpath}.{dl.name}?")
  else: io.eprintln(f"Did you mean {modpath}.{recv}.{dl.name}?")
 
-_select(sm *tys.Sema, q Selector, mi uint) ?uint uses io alloc:
+_select(sm *tys.Sema, q Selector, mi uint) ?Selected uses io alloc:
  selected=NO
  if mi<sm.ctx.mods.len:
   m=sm.ctx.mods[mi]
@@ -123,10 +124,10 @@ _select(sm *tys.Sema, q Selector, mi uint) ?uint uses io alloc:
    if recv!=q.recv: continue
    if selected!=NO { io.eprintln(f"qq doc: ambiguous symbol '{q.arg}'"); return none }
    selected=di
- if selected==NO:
-  _report_missing(sm,q,mi)
-  return none
- selected
+  if selected!=NO: return Selected{decl=selected field=NO}
+  if field=doc_fields.find(sm.ctx,m,q.recv,q.symbol): return Selected{decl=field.0 field=field.1}
+ _report_missing(sm,q,mi)
+ none
 
 _run_batch(sp *Pool,st,n uint) int uses io alloc mem:
  use files=vec.new<str>()
@@ -154,14 +155,15 @@ _run_batch(sp *Pool,st,n uint) int uses io alloc mem:
  win=source_path.windows(&files)
  use modules=vec.with_cap<uint>(files.len)
  for f in files: modules.push(_module(&sm,sp,source_path.input(sp,f,win)))
- use selected=vec.with_cap<uint>(queries.len)
+ use selected=vec.with_cap<Selected>(queries.len)
  for q in queries:
   hit=_select(&sm,q,modules[q.root]) else return 2
   selected.push(hit)
- for i,di in selected:
+ for i,hit in selected:
   q=queries[i]
   if queries.len>1: io.println(q.arg)
-  _render(&sm,modules[q.root],di)
+  if hit.field==NO: _render(&sm,modules[q.root],hit.decl)
+  else: _render_field(sm.ctx,hit)
  0
 
 _push_methods(sm *tys.Sema,mi uint,recv str,out *Buf) uses alloc mem:
@@ -215,6 +217,22 @@ _error_triggers(sm *tys.Sema,mi uint,fd FnDecl) Buf uses alloc mem io:
  if f.err_n==0: return Buf{}
  str.join(sm.strs[f.err_s..f.err_s+f.err_n],", ")
 
+_push_docs(ctx const *Ctx,file,line,col uint,out *Buf) uses alloc:
+ if file>=ctx.files.len: return
+ src=ctx.files[file].src; li=build_lines(src); notes=Buf{}
+ if doc.emit_doc_above(src,&li,line,col,&notes):
+  out.push("Documentation: "); out.push(notes.as_str())
+
+_render_field(ctx const *Ctx,hit Selected) uses io alloc:
+ dl=ctx.decls[hit.decl]; fl=ctx.fields[hit.field]; out=Buf{}
+ out.push(f"Signature: {dl.name}")
+ sigs.push_targs(ctx,dl.a,dl.b,&out)
+ out.push(f".{fl.name}")
+ sigs.ast_field_type(ctx,fl.ty,&out)
+ out.push_byte('\n')
+ _push_docs(ctx,dl.file,fl.line,fl.col,&out)
+ io.println(out.as_str())
+
 _render(sm *tys.Sema,mi,di uint) uses io alloc mem:
  dl=sm.ctx.decls[di]
  sig=Buf{}; out=Buf{}; effects=Buf{}; errs=Buf{}
@@ -233,10 +251,7 @@ _render(sm *tys.Sema,mi,di uint) uses io alloc mem:
  if effects.len>0: out.push(f"Effects: {effects.as_str()}\n")
  if errs.len>0: out.push(f"Error triggers: {errs.as_str()}\n")
  if dl.kind==DK_STRUCT: _record_notes(sm,mi,dl,&out)
- if dl.file<sm.ctx.files.len:
-  src=sm.ctx.files[dl.file].src; li=build_lines(src); notes=Buf{}
-  if doc.emit_doc_above(src,&li,dl.line,dl.col,&notes):
-   out.push("Documentation: "); out.push(notes.as_str())
+ _push_docs(sm.ctx,dl.file,dl.line,dl.col,&out)
  if dl.kind in DK_STRUCT,DK_ENUM: _push_methods(sm,mi,dl.name,&out)
  io.println(out.as_str())
 

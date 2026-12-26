@@ -152,7 +152,15 @@ _same_bindings(sm *Sema, left, right uint) bool:
 
 check_arm(fc *chk.FnCtx, st uint, ar MatchArm, fi uint) uses alloc mem io:
  sm = fc.sm; before = sm.ctx.errs
- for j..ar.p_n: _check(fc, st, ar.p_s + j, fi, ar.line, ar.col, j == 0)
+ optional = ar.p_n > 1 && st != NO && sm.is_opt(st)
+ seen_optional = false
+ for j..ar.p_n:
+  pid = ar.p_s + j
+  optional_variant = optional && sm.ctx.pats[pid].b_n != 0
+  if optional_variant:
+   if seen_optional: continue
+   seen_optional = true
+  _check(fc, st, pid, fi, ar.line, ar.col, j == 0 || optional_variant)
  if !fc.report || ar.p_n < 2 || sm.ctx.errs != before || st == NO || sm.tys[st].kind != K_ENUM: return
  for j in 1..ar.p_n:
   if !_same_bindings(sm, ar.p_s, ar.p_s + j):
@@ -195,6 +203,17 @@ _check(fc *chk.FnCtx, st uint, pid, fi, ln, col uint, bind bool) uses alloc mem 
     sm.pbinds.push(PatBind{var_id=lid ty=ft})
    sm.pinfo[pid].b_s = bs; sm.pinfo[pid].b_n = pt.b_n
    return
+ if sty.kind == K_OPT && pt.b_n != 0:
+  if fc.report:
+   msg = f"cannot match optional '{sm.fmt_ty(st)}' with a variant pattern (use 'if value = optional:' and handle 'none' with 'else:')"
+   err_code(sm.ctx, "E107", fi, ln, col, sm.ctx.sp.take(&msg))
+  // An optional has one payload regardless of the invalid variant name.
+  if bind:
+   ty = if pt.b_n == 1: sty.a else: T_ERR
+   for j..pt.b_n:
+    bn = sm.ctx.strs[pt.b_s + j]
+    if bn != "_": _ = fc.define(bn, ty)
+  return
  if !pt.dot && pt.b_n == 0:
   errs = sm.ctx.errs
   cid = _const(fc, pt.s, fi, ln, col)

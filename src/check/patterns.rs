@@ -282,7 +282,16 @@ impl Checker<'_> {
         match pat {
             Pattern::Or(ps) => {
                 let before = self.diags.items.len();
-                for (i, p) in ps.iter().enumerate() { self.check_pattern(ctx, scrut_ty, p, span, bind && i == 0); }
+                let optional = self.types.is_opt(scrut_ty);
+                let mut seen_optional = false;
+                for (i, p) in ps.iter().enumerate() {
+                    let optional_variant = optional && matches!(p, Pattern::Variant { binds, .. } if !binds.is_empty());
+                    if optional_variant {
+                        if seen_optional { continue; }
+                        seen_optional = true;
+                    }
+                    self.check_pattern(ctx, scrut_ty, p, span, bind && (i == 0 || optional_variant));
+                }
                 if ctx.report && self.diags.items.len() == before && let Ty::Enum(eid) = *self.types.get(scrut_ty) {
                     let en = &self.types.enums[eid.0 as usize];
                     if ps.windows(2).any(|w| !same_bindings(&w[0], &w[1], en)) {
@@ -307,6 +316,18 @@ impl Checker<'_> {
                         }
                     } else if ctx.report && (*dot || !binds.is_empty() || !self.pattern_const(ctx, scrut_ty, name, span)) {
                         self.diags.error("E107", span, format!("unknown enum variant '{name}'"));
+                    }
+                } else if !binds.is_empty() && let Ty::Opt(payload) = *self.types.get(scrut_ty) {
+                    if ctx.report {
+                        self.diags.error("E107", span, format!(
+                            "cannot match optional '{}' with a variant pattern (use 'if value = optional:' and handle 'none' with 'else:')",
+                            self.types.display(scrut_ty),
+                        ));
+                    }
+                    // An optional has one payload regardless of the invalid variant name.
+                    if bind {
+                        let ty = if binds.len() == 1 { payload } else { self.types.error };
+                        for b in binds.iter().filter(|b| *b != "_") { ctx.define(b, ty); }
                     }
                 } else if ctx.report && scrut_ty != self.types.error {
                     if *dot || !binds.is_empty() || (name.contains('.') && !self.pattern_const(ctx, scrut_ty, name, span)) {

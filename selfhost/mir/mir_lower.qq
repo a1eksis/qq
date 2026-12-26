@@ -22,11 +22,11 @@ _bin(w *Walk,op,x,y uint) uint uses alloc:
 
 // A branch in the second operand must transport the first operand as
 // a block parameter. A temporary local participates in every snapshot.
-_pair(sm const *Sema,w *Walk,left,right uint) (uint,uint) uses alloc:
- x=_expr(sm,w,left)
+_pair(sm const *Sema,w *Walk,left,right uint,compare bool=false) (uint,uint) uses alloc:
+ x=_expr(sm,w,left,compare)
  if x==ABSENT: return (ABSENT,ABSENT)
  pos=w.locals.len; w.locals.push(x)
- y=_expr(sm,w,right)
+ y=_expr(sm,w,right,compare)
  x=w.locals[pos]; w.locals.truncate(pos)
  (x,y)
 
@@ -158,10 +158,21 @@ _value(sm const *Sema,w *Walk,st Stmt) uint uses alloc:
  if st.kind==SK_MATCH: return _match(sm,w,st.a,st.b,st.c)
  ABSENT
 
-_expr(sm const *Sema,w *Walk,id uint) uint uses alloc:
+_byte_index(sm const *Sema,w *Walk,ex Expr) uint uses alloc:
+ if ex.flag: return ABSENT
+ x,y=_pair(sm,w,ex.a,ex.b)
+ if x==ABSENT || y==ABSENT: return ABSENT
+ w.m.add(Inst{op=INDEX ty=NUM =x =y})
+
+_expr(sm const *Sema,w *Walk,id uint,compare bool=false) uint uses alloc:
  if id==NO || id>=sm.einfo.len: return ABSENT
  ex=sm.ctx.exprs[id]; info=sm.einfo[id]; ty=_type(sm,info.ty)
- if info.fallible || ty==0: return ABSENT
+ if info.fallible: return ABSENT
+ // Comparisons may widen checked byte reads and unsigned literals.
+ if compare && (info.ty in T_U8,T_U16,T_U32):
+  if ex.kind==EK_INT || (info.ty==T_U8 && ex.kind==EK_CHAR): return w.m.lit(ex.ival)
+  if info.ty==T_U8 && ex.kind==EK_INDEX: return _byte_index(sm,w,ex)
+ if ty==0: return ABSENT
  if ex.kind==EK_INT && ty==NUM: return w.m.lit(ex.ival)
  if ex.kind==EK_IDENT && info.rk==RK_CONST && info.ty==T_U64 && info.r2==0: return w.m.lit(info.r1)
  if ex.kind==EK_BOOL: return w.m.lit(ex.flag as uint,BIT)
@@ -176,7 +187,7 @@ _expr(sm const *Sema,w *Walk,id uint) uint uses alloc:
   if ex.a==BO_LAND: return _choose(sm,w,ex.b,ex.c,NO)
   if ex.a==BO_LOR: return _choose(sm,w,ex.b,NO,ex.c)
   if !binary(ex.a): return ABSENT
-  x,y=_pair(sm,w,ex.b,ex.c)
+  x,y=_pair(sm,w,ex.b,ex.c,is_cmp(ex.a))
   return _bin(w,ex.a,x,y)
  if ex.kind in EK_CHAINED,EK_IN: return _choose(sm,w,id,NO,NO)
  if ex.kind==EK_IF: return _conditional(sm,w,sm.ctx.ifs[ex.a])
@@ -190,16 +201,8 @@ _expr(sm const *Sema,w *Walk,id uint) uint uses alloc:
   if x!=ABSENT: return w.m.add(Inst{op=LENGTH ty=NUM =x})
  if ex.kind==EK_CAST && ty==NUM:
   src=sm.ctx.exprs[ex.b]
-  if src.kind==EK_INDEX && !src.flag && sm.einfo[ex.b].ty==T_U8:
-   x,y=_pair(sm,w,src.a,src.b)
-   if x!=ABSENT && y!=ABSENT: return w.m.add(Inst{op=INDEX ty=NUM =x =y})
+  if src.kind==EK_INDEX && sm.einfo[ex.b].ty==T_U8: return _byte_index(sm,w,src)
  ABSENT
-
-// The checker can keep unsigned literals narrow in comparison lists.
-_compare_operand(sm const *Sema,w *Walk,id uint) uint uses alloc:
- e=sm.ctx.exprs[id]
- if e.kind==EK_INT && (sm.einfo[id].ty in T_U8,T_U16,T_U32): return w.m.lit(e.ival)
- _expr(sm,w,id)
 
 // A chain continues on success with the right operand as the new left.
 // Membership continues on failure and keeps the original left operand.
@@ -207,13 +210,13 @@ _compare_list(sm const *Sema,w *Walk,saved const []uint,ex Expr,taken,missed *ui
  member=ex.kind==EK_IN
  count=if member: ex.c else: ex.d
  if count==0 || (!member && (count<2 || ex.b!=count+1)): return false
- first=_compare_operand(sm,w,if member: ex.a else: sm.ctx.ids[ex.a])
+ first=_expr(sm,w,if member: ex.a else: sm.ctx.ids[ex.a],true)
  if first==ABSENT || w.m.code[first].ty!=NUM: return false
  pos=w.locals.len; w.locals.push(first)
  use next_scope=vec.from(w.locals[..])
  for i..count:
   op=if member: BO_EQ else: sm.ctx.ids[ex.c+i]
-  right=_compare_operand(sm,w,sm.ctx.ids[if member: ex.b+i else: ex.a+i+1])
+  right=_expr(sm,w,sm.ctx.ids[if member: ex.b+i else: ex.a+i+1],true)
   if !is_cmp(op) || right==ABSENT || w.m.code[right].ty!=NUM: return false
   cmp=_bin(w,op,w.locals[pos],right)
   if i+1==count:

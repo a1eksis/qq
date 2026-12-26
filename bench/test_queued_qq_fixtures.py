@@ -46,12 +46,12 @@ FIXTURES = {
 
 
 def check(compiler: Path, label: str, target: str, strict: bool,
-          source: str, expected: Counter) -> None:
+          sources: tuple[str, ...], expected: Counter) -> None:
     command = [str(compiler.resolve()), "test", "--json", "--release", "--warn-leaks",
                "-t", target]
     if strict:
         command.append("--strict-borrows")
-    command.append(source)
+    command.extend(sources)
     env = dict(os.environ, QQ_STD=str(ROOT / "std"), PYTHONOPTIMIZE="0")
     try:
         result = subprocess.run(command, cwd=ROOT, env=env, capture_output=True, text=True,
@@ -73,19 +73,24 @@ def check(compiler: Path, label: str, target: str, strict: bool,
         raise ValueError(f"{label} incomplete fixture report: {report}")
 
 
-def main(fixture: str) -> int:
+def run_fixture(fixture: str, cases: dict[str, tuple[str, ...]],
+                runs: tuple[tuple[str, str, str, bool], ...]) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--qq", type=Path, default=ROOT / "bin" / "qq")
     parser.add_argument("--qqc", type=Path, default=ROOT / "target" / "release" / "qqc")
     args = parser.parse_args()
     try:
-        source, names, runs = FIXTURES[fixture]
-        expected = Counter((source, name) for name in names)
+        expected = Counter((source, name) for source, names in cases.items() for name in names)
         for label, compiler_kind, target, strict in runs:
             compiler = args.qqc if compiler_kind == "qqc" else args.qq
-            check(compiler, label, target, strict, source, expected)
+            check(compiler, label, target, strict, tuple(cases), expected)
             print(f"PASS {fixture} {label} {expected.total()} cases", flush=True)
     except (KeyError, OSError, ValueError) as error:
         print(f"FAIL {fixture} {error}", file=sys.stderr)
         return 1
     return 0
+
+
+def main(fixture: str) -> int:
+    source, names, runs = FIXTURES[fixture]
+    return run_fixture(fixture, {source: names}, runs)

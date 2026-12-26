@@ -264,7 +264,7 @@ impl Parser<'_> {
             let callee = self.expr(Expr::Field { base: expr, name }, start);
             return Some(self.parse_call_suffix(callee, type_args, start));
         }
-        let ok_ref = matches!(self.cur().kind, TokKind::Dot | TokKind::Comma | TokKind::RParen | TokKind::RBrack
+        let ok_ref = matches!(self.cur().kind, TokKind::Dot | TokKind::Comma | TokKind::RParen | TokKind::RBrack | TokKind::Else | TokKind::Elif
             | TokKind::RBrace | TokKind::Semi | TokKind::Newline | TokKind::Dedent | TokKind::Eof | TokKind::As | TokKind::EqEq | TokKind::BangEq)
             || (self.at_ident() && matches!(self.peek(1).kind, TokKind::Eq | TokKind::Colon))
             || (self.at(&TokKind::Eq) && self.cur().ws_before && matches!(self.peek(1).kind, TokKind::Ident(_)));

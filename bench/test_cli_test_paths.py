@@ -8,13 +8,15 @@ from pathlib import Path
 import subprocess
 import tempfile
 
+from seed_fixture import seed_copy
+
 
 def put(path, text):
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(text, encoding='utf-8')
 
 
-def check(compiler, root, sdk):
+def check(compiler, root, sdk, *, forwarded=None):
     put(root / 'x.qq', 'test "explicit": assert(7==7)\n')
     put(root / 'specs' / 'zeta.qq', 'test "leaf": assert(3==3)\n')
     put(root / 'specs' / 'nested' / 'alpha.qq', 'test "nested": assert(2==2)\n')
@@ -22,8 +24,8 @@ def check(compiler, root, sdk):
     put(root / 'specs' / 'ignored.txt', 'unparsed content\n')
     put(root / 'other' / 'hidden.qq', 'test "outside directory": assert(false)\n')
 
-    def run(*args, target='interp'):
-        argv = [compiler, 'test', '--json', '--no-cache', '-t', target, *args]
+    def run(*args, target='interp', driver=compiler):
+        argv = [driver, 'test', '--json', '--no-cache', '-t', target, *args]
         return subprocess.run(
             argv, cwd=root, env=dict(os.environ, QQ_STD=str(sdk)),
             capture_output=True, text=True, timeout=45,
@@ -55,9 +57,10 @@ def check(compiler, root, sdk):
     manifest = run()
     assert manifest.returncode == 2, manifest
 
-    affected = run('--affected', 'nested', 'specs')
+    delegated = forwarded or compiler
+    affected = run('--affected', 'nested', 'specs', driver=delegated)
     assert affected.returncode == 2 and 'specify one root file' in affected.stderr, affected
-    workspace = run('--workspace', 'specs')
+    workspace = run('--workspace', 'specs', driver=delegated)
     assert workspace.returncode == 2 and 'do not pass explicit files' in workspace.stderr, workspace
 
     if os.name != 'nt':
@@ -97,9 +100,11 @@ def main():
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix='qq-test-paths-') as directory:
         root = Path(directory).resolve()
-        for name, compiler in (('selfhost', args.qq), ('stage0', args.qqc)):
-            check(compiler, root / name, args.std)
-            print(f'{name} test directory discovery passed')
+        forwarded = seed_copy(root / 'forwarding', args.qqc, forward_to=args.qq)
+        check(args.qq, root / 'selfhost', args.std)
+        print('selfhost test directory discovery passed')
+        check(args.qqc, root / 'stage0', args.std, forwarded=forwarded)
+        print('stage0 test directory discovery passed')
 
 
 if __name__ == '__main__':

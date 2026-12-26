@@ -7,20 +7,23 @@ pkg peel_addr_cast(sm *tys.Sema, eid, inner uint) bool:
 
 c_push_pending(g *cgen.CGen, eid, m uint) uses alloc mem:
  if g.eb.len == m: return
- cf = drop_plan.pending_cf(g.sm, eid)
- if cf != ast.NO:
-  is_g = (drop_plan.temp_action(g.sm, eid) & drop_plan.TEMP_GUARD) != 0
+ act = drop_plan.temp_action(g.sm, eid)
+ if act == drop_plan.TEMP_NO_SKIP: return
+ discard = (act & drop_plan.TEMP_DISCARD) != 0
+ cf = act & ~(drop_plan.TEMP_DISCARD | drop_plan.TEMP_INDEX | drop_plan.TEMP_GUARD)
+ ei = g.sm.einfo[eid]; tm = ast.NO
+ if discard && ei.fallible:
   tm = cgen.next_tmp(g)
-  cgen.w(g, cgen.cty(g, g.sm.einfo[eid].ty)); cgen.wb(g, ' '); cgen.w_tm(g, tm); cgen.wb(g, '='); cgen.eb_flush(g, m); cgen.w(g, ";\n")
-  g.clean.push(cgen.Cleanup{is_use=true is_ptr=false is_guard=is_g s=tm n=0 lid=ast.NO cfid=cf flag_lid=0}); cgen.ew_tm(g, tm); return
- dcf = drop_plan.discard_cf(g.sm, eid); if dcf == ast.NO: return
- ei = g.sm.einfo[eid]; tm = cgen.next_tmp(g)
- if ei.fallible:
-  cgen.w(g, "qqr_"); cgen.wu(g, ei.ty); cgen.wb(g, ' '); cgen.w_tm(g, tm); cgen.wb(g, '='); cgen.eb_flush(g, m)
-  cgen.w(g, ";\nif("); cgen.w_tm(g, tm); cgen.w(g, ".e==0U)qqf_"); cgen.wu(g, dcf); cgen.w(g, "(&"); cgen.w_tm(g, tm); cgen.w(g, ".v);\n")
+  cgen.w(g, "qqr_"); cgen.wu(g, ei.ty); cgen.wb(g, ' '); cgen.w_tm(g, tm); cgen.wb(g, '=')
+ else: tm = cframe.temp_lhs(g, ei.ty, false)
+ cgen.eb_flush(g, m); cgen.w(g, ";\n")
+ if discard:
+  if ei.fallible { cgen.w(g, "if("); cgen.w_tm(g, tm); cgen.w(g, ".e==0U)") }
+  cgen.w(g, "qqf_"); cgen.wu(g, cf); cgen.w(g, "(&"); cgen.w_tm(g, tm)
+  cgen.w(g, if ei.fallible: ".v);\n" else: ");\n")
  else:
-  cgen.w(g, cgen.cty(g, ei.ty)); cgen.wb(g, ' '); cgen.w_tm(g, tm); cgen.wb(g, '='); cgen.eb_flush(g, m)
-  cgen.w(g, ";\nqqf_"); cgen.wu(g, dcf); cgen.w(g, "(&"); cgen.w_tm(g, tm); cgen.w(g, ");\n")
+  guard = (act & drop_plan.TEMP_GUARD) != 0
+  g.clean.push(cgen.Cleanup{is_use=true is_guard=guard s=tm lid=ast.NO cfid=cf})
  cgen.ew_tm(g, tm)
 
 // Index evaluation is nested in this expression, so its base needs no

@@ -1,0 +1,18 @@
+import ast; import lex; import prs; import chk; import drop_plan
+
+const _MOVES="mut closed=0\nstruct Item: n uint\nItem.close() uses state: closed+=n\nmake(n uint) Item: Item{n}\nconsume(x Item) uses state: _=x.n\nchoose(b bool) uses state:\n x=make(1); y=make(2)\n if b: consume(x)\n else: consume(y)\n _=make(3)\nmain() uses state: choose(true)\n"
+
+test "conditional moves and discarded temporaries survive lookup collisions":
+ use ctx=ast.ctx_new()
+ ctx.files.push(ast.File{path="moves.qq" src=_MOVES})
+ toks=lex.lex_vec(&ctx,0,_MOVES)
+ _=prs.parse_module(&ctx,"app",0,toks)
+ sm=chk.check(&ctx)
+ assert(ctx.errs==0)
+ assert(sm.drops.pend_map.len>0 && sm.drops.expr_act_map.len>0)
+ // A set bit can mean a different expression. A missing bit must never hide an action.
+ for i..sm.einfo.len:
+  for eid in [i,i+1024]:
+   assert(drop_plan.temp_action(&sm,eid)==(sm.drops.pend_map.get(eid)??drop_plan.TEMP_NO_SKIP))
+   start,n=drop_plan.expr_acts(&sm,eid)
+   assert(((start<<32)|n)==(sm.drops.expr_act_map.get(eid)??0))

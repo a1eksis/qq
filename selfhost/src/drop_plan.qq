@@ -21,7 +21,9 @@ rep_member(sm const *Sema, target uint) SField:
  ei=sm.einfo[target]; sid=if ei.rk==RK_WITH_FIELD: ei.r4 else: ei.r1
  sm.sfields[sm.structs[sid].f_s+ei.r2]
 
+_ACTION_WORDS = 16
 struct Drops:
+ pend_mask, expr_mask uint[_ACTION_WORDS]
  by_ty Vec<byte>
  call_fn Vec<uint>
  h_fids, h_tys, h_cs, h_cn, h_cp Vec<uint>
@@ -29,6 +31,7 @@ struct Drops:
  fn_has_drop Vec<byte>
  fn_loc_s, fn_loc_n, fn_flag_s, fn_flag_n, fn_cf_s, fn_cf_n, fn_cfs Vec<uint>
  loc_drops Vec<LocDrop>
+ // Use set_expr_acts and set_pending so the lookup masks include every inserted ID.
  expr_act_map, stmt_act_map, branch_act_map, rep_map, unp_map, pend_map map.U64Map
  flag_acts Vec<FlagAct>
  rep_acts Vec<RepAct>
@@ -39,7 +42,17 @@ struct Drops:
 Drops.clear():
  for f in Drops.fields:
   if f.type.kind=="struct": f.ptr(self).clear()
+ for i.._ACTION_WORDS { pend_mask[i] = 0; expr_mask[i] = 0 }
  cutover=false
+
+// A clear bit rules out a lookup. Collisions and removals only add probes.
+pkg Drops.set_expr_acts(eid, pk uint) uses alloc:
+ expr_mask[(eid >> 6) & (_ACTION_WORDS - 1)] |= 1 << (eid & 63)
+ expr_act_map.set(eid, pk)
+
+pkg Drops.set_pending(eid, act uint) uses alloc:
+ pend_mask[(eid >> 6) & (_ACTION_WORDS - 1)] |= 1 << (eid & 63)
+ pend_map.set(eid, act)
 
 drops_new() Drops uses alloc mem:
  Drops{
@@ -66,7 +79,7 @@ is_local_drop_active(sm *Sema, fid, lid uint) bool:
  ld.kind != DROP_NONE || ld.has_rep || ld.has_field_rep
 
 expr_acts(sm *Sema, eid uint) (uint, uint):
- if sm.drops.expr_act_map.len == 0: return (0, 0)
+ if (sm.drops.expr_mask[(eid >> 6) & (_ACTION_WORDS - 1)] & (1 << (eid & 63))) == 0: return (0, 0)
  if pk = sm.drops.expr_act_map.get(eid): return (pk >> 32, pk & 0xffffffff)
  (0, 0)
 
@@ -97,9 +110,8 @@ match_offset(sm *Sema,sty,idx uint) uint:
  v=sm.evars[sm.enums[sm.tys[sty].a].v_s+(idx>>16)]
  sm.vfields[v.f_s+(idx&0xffff)].off
 
-temp_action(sm *Sema, eid uint) uint: if sm.drops.pend_map.len == 0: TEMP_NO_SKIP else: sm.drops.pend_map.get(eid) ?? TEMP_NO_SKIP
+temp_action(sm *Sema, eid uint) uint: if (sm.drops.pend_mask[(eid >> 6) & (_ACTION_WORDS - 1)] & (1 << (eid & 63))) == 0: TEMP_NO_SKIP else: sm.drops.pend_map.get(eid) ?? TEMP_NO_SKIP
 pending_cf(sm *Sema, eid uint) uint { v = temp_action(sm, eid); if (v & (TEMP_DISCARD | TEMP_NO_SKIP)) == 0: v & ~(TEMP_INDEX | TEMP_GUARD) else: NO }
-discard_cf(sm *Sema, eid uint) uint { v = temp_action(sm, eid); if (v & TEMP_DISCARD) != 0: v & ~TEMP_DISCARD else: NO }
 has_temp(sm *Sema, eid uint) bool: temp_action(sm, eid) != TEMP_NO_SKIP
 
 ret_skip_lid(sm *Sema, fid, eid uint) uint:

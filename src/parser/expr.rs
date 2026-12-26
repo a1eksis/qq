@@ -61,7 +61,7 @@ impl Parser<'_> {
         loop {
             if min_prec <= 4 && self.eat(&TokKind::QQ) {
                 if !self.step_chain(&mut steps) { break; }
-                let rhs = self.parse_bin(5);
+                let rhs = if self.coalesce_statement() { self.expr(Expr::Int(0), self.cur().span) } else { self.parse_bin(5) };
                 let start = self.arena.get_expr(lhs).1;
                 lhs = self.expr(Expr::Coalesce { lhs, rhs }, start);
                 continue;
@@ -99,6 +99,16 @@ impl Parser<'_> {
         lhs
     }
 
+    // Return true when the rejected statement has no operand to consume.
+    fn coalesce_statement(&mut self) -> bool {
+        let message = match self.cur().kind {
+            TokKind::Return => "`??` takes a value fallback. To return early, bind with `value = opt else return result`",
+            TokKind::Fail => "`??` takes a value fallback. To fail early, bind with `value = opt else fail tag`",
+            _ => return false,
+        };
+        let at = self.bump().span; self.diags.error("E010", at, message);
+        self.at_stmt_end() || matches!(self.cur().kind, TokKind::Comma | TokKind::RParen | TokKind::RBrack | TokKind::Else | TokKind::Elif | TokKind::Colon | TokKind::DotDot | TokKind::DotDotEq)
+    }
     fn parse_in_list(&mut self, val: ExprId) -> ExprId {
         let items = if self.eat(&TokKind::LParen) {
             let outer = std::mem::take(&mut self.no_inline_catch);

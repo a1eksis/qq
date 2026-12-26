@@ -333,13 +333,17 @@ main():
   assert(d== -MAX && u==0xffff_ffff_ffff_ffff && u>>1==MAX)
 """, profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True),
     Case("deferred_zero", "arith", "run", "pass", """width<T>(x T) uint: sizeof(T)
+mut reads uint
+sample(x int) int uses state:
+ reads+=1
+ x
 twice<T>(x T) T:
  total=0
  next=x
  total+=next
  total+=x
  total
-main():
+main() uses state panic:
  x i8=-7
  y f32=1.25
  n=0
@@ -347,6 +351,11 @@ main():
  n=x
  assert(n== -7 && width(n)==1)
  assert(twice(x)== -14 && twice(y)==2.5)
+ signed=0
+ signed+=sample(-3)
+ scaled=0
+ scaled=y+y
+ assert(signed== -3 && reads==1 && scaled==2.5 && width(scaled)==4)
  b byte=200
  u=0
  u+=b
@@ -360,7 +369,10 @@ main():
         ("observed", "n=0; if b { _=n }; n+=x"),
         ("unreachable", "n=0; if b { return } else { return }; n=x"),
         ("unsigned", "n=0; n+=x; u uint=n"),
+        ("prior_write", "n=0; n=1; n+=x+x"),
     )],
+    _check("deferred_zero_rhs", "read(p const *uint) int: *p as int\nf():\n n=0\n n+=read(&n)", "err:E116",
+           must_contain=("expected 'uint', got 'int'",)),
     Case(
         "generic_literal_context", "arith", "run", "pass",
         """const K=7

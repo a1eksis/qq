@@ -28,15 +28,16 @@ impl<'a> Visit<'a> for Mentions<'a> {
 impl Checker<'_> {
     pub(super) fn refine_zero(&mut self, arena: &Arena, ctx: &mut FnCtx, prior: &[StmtId], target: ExprId, value: ExprId, goal: TyId) -> bool {
         if !self.types.is_signed(goal) && !self.types.is_float(goal) { return false; }
-        let (Expr::Ident(name), Expr::Ident(rhs)) = (arena.get_expr(target).0, arena.get_expr(value).0) else { return false };
+        let Expr::Ident(name) = arena.get_expr(target).0 else { return false };
         let Some((_, _, BindingKind::Zero(decl))) = ctx.local(name) else { return false };
-        if ctx.lookup(rhs) != Some(goal) { return false; }
         // A nested write cannot choose a type for a sibling branch or an outer loop.
         for (i, &sid) in prior.iter().enumerate().rev() {
             let Stmt::Assign { target: id, value: init, .. } = arena.get_stmt(sid).0 else { continue };
             if id != decl { continue; }
             let mut scan = Mentions { arena, name, found: false, locals: Vec::new() };
             scan.block(&prior[i + 1..]);
+            // The value was checked with the original local in scope.
+            scan.expr(value);
             if scan.found || self.stmts_diverge(arena, prior) { return false; }
             self.check_expr(arena, ctx, *init, Some(goal));
             self.expr_ty[id.0 as usize] = goal;

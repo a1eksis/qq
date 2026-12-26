@@ -70,6 +70,16 @@ emit_zero_sse2(a *Asm, n uint) uses alloc:
   if n > 48: st_ups(a, R10, 32, 0)
   st_ups(a, R10, (n - 16) as int, 0)
 
+// Preserve destination evaluation even when no bytes are written.
+pkg try_memzero_const(g *XGen, ex Expr) bool uses alloc mem:
+ sm = g.sm; size = sm.ctx.cargs[ex.d + 1].val; si = sm.einfo[size]
+ if si.ty != T_U64 || (si.rk != RK_CONST && sm.ctx.exprs[size].kind != EK_INT): return false
+ n = x64_opt.const_u64(sm, size)
+ if !n.ok || n.v > 64 || !x64_reg.can_simple(sm, size, T_U64): return false
+ x64_expr.emit_coerce(g, sm.ctx.cargs[ex.d].val, NO, 0)
+ if n.v != 0 { g.a.mov_rr(R10, RAX); emit_zero(g, n.v) }
+ true
+
 // --- 3. Fast SSE2 runtime thunks (`RT_MEMMOVE`, `RT_MEMZERO`, `RT_STR_EQ`) ---
 // Private ABI: R10=dst, R11=src, RCX=n. Clobbers ONLY {RAX, R10, R11, RCX, XMM0, XMM1}.
 emit_memmove_fast(a *Asm) uint uses alloc:

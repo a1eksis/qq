@@ -1,0 +1,26 @@
+/// Straight-line clears for small literal or layout widths.
+
+import ast.*; import tys.*; import rv_common.*
+
+pkg width(g *RGen, ex Expr) ?uint:
+ sm = g.sm; eid = sm.ctx.cargs[ex.d + 1].val; ei = sm.einfo[eid]
+ if ei.ty != T_U64 || (ei.rk != RK_CONST && sm.ctx.exprs[eid].kind != EK_INT): return none
+ n = bk_util.const_u64(sm, eid)
+ if !n.ok || n.v > inline_bytes(g) || drop_plan.has_temp(sm, eid) || drop_plan.expr_acts(sm, eid).1 != 0: return none
+ n.v
+
+// A raw byte pointer may have any alignment. Only the aligned branch uses wider stores.
+pkg emit(g *RGen, n uint) uses alloc:
+ if n < 4 { for i..n: g.a.sb(ZERO, A0, i as int); return }
+ align = if g.a.rv64 && n >= 8: 8 else: 4
+ g.a.andi(T5, A0, (align - 1) as int); slow = g.a.b_fwd(BR_NE, T5, ZERO)
+ emit_zero(g, A0, n)
+ done = g.a.j_fwd(); g.a.patch_j_here(slow)
+ // Align up by zero or one byte. The edge writes cover either residue.
+ g.a.andi(T5, A0, 1); g.a.add(T5, A0, T5)
+ pairs = (n - 1) >> 1
+ g.a.sb(ZERO, A0, 0)
+ for i..pairs: g.a.sh(ZERO, T5, (i * 2) as int)
+ if (n & 1) == 0: g.a.sb(ZERO, T5, (pairs * 2) as int)
+ g.a.sb(ZERO, A0, (n - 1) as int)
+ g.a.patch_j_here(done)

@@ -50,6 +50,7 @@ fn effect(c: &Checked, cfg: &Scfg, st: &mut State, facts: &Facts, pid: u32, eid:
     }
     if !pointer && !owner_slice && !closes { return; }
     let vector = !closes && expr_ty(c, eid).is_some_and(|ty| receiver::direct_vector_field(c, pk, ty));
+    let strings = !closes && eid != SC_NO && reach::string_array(c, ek, ExprId(eid));
     let mut frontier = vec![pk];
     if rk != pk { frontier.push(rk); }
     let initial = frontier.len();
@@ -57,6 +58,7 @@ fn effect(c: &Checked, cfg: &Scfg, st: &mut State, facts: &Facts, pid: u32, eid:
     while index < frontier.len() {
         if closes && direct_ptr && !iface_ptr && index >= initial { break; }
         let current = frontier[index]; index += 1;
+        if strings && current == ek { continue; }
         let base = receiver::slot_base(&st.deps, current);
         for j in 0..st.deps.len() {
             let d = st.deps[j];

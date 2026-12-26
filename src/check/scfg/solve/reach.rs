@@ -24,6 +24,14 @@ pub(super) fn follow(deps: &[Dep], keys: &mut Vec<u64>, key: u64, edges: Edges) 
     }
 }
 
+// A direct array address can overwrite descriptors but cannot write through their strings.
+pub(super) fn string_array(c: &Checked, key: u64, expr: ExprId) -> bool {
+    if root_kind(key) != SC_ROOT_LOCAL || root_only(key) != key { return false; }
+    let Expr::AddrOf(inner) = *c.program.arena.get_expr(expr).0 else { return false };
+    matches!(c.program.arena.get_expr(inner).0, Expr::Ident(_))
+        && matches!(c.types.get(c.ty_of(inner)), Ty::Array { inner, .. } if *inner == c.types.str_)
+}
+
 // The queue doubles as the visited set. A cycle can enqueue each place only once.
 pub(super) fn extend(deps: &[Dep], keys: &mut Vec<u64>, mut head: usize, edges: Edges) {
     while head < keys.len() {

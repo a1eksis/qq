@@ -41,6 +41,14 @@ f(out, src *[2]str, name str) uint:
  put(out,src,name)
  name.len
 """
+    if n == 3 and bad:
+        yield "repeated_slot", "E132", """put(out *[2]str, part *str):
+ (*out)[0]="new"
+ *part="part"
+lookup():
+ out=["",""]
+ put(&out,&out[0])
+"""
     yield "argument", "E132", f"""mix(a {read}uint,b *uint) uint {{ *b=2; {stars}a }}
 f(x,y uint) uint:
 {chain(n, 'x', 'uint')}
@@ -115,6 +123,15 @@ f(flag bool) uint:
 
 
 def replacements():
+    yield "repeated_input", "", """struct Entry: name str
+struct Names: entries Entry[2]
+put(out *[2]str,name str): (*out)[0]=name
+read(names *Names) uint:
+ out=["",""]
+ for i..2:
+  put(&out,names.entries[i].name)
+ out[0].len
+"""
     # An offset from the reader participates in the copy without lending its storage.
     yield "displacement", "", """struct Reader: pos uint
 struct Out: len uint

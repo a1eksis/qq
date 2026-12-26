@@ -1,13 +1,6 @@
 /// Lower a checked scalar function. Unsupported constructs decline the
 /// entire function. The caller can always keep the original backend.
-import ast.*; import tys.*; import mir_ir.*; import mir_replay; import mir_owner; import std/vec
-
-struct Walk:
- m *Mir
- locals Vec<uint>
- owner mir_owner.Shape
- base, depth, calls uint
-Walk.close() uses alloc: locals.close()
+import ast.*; import tys.*; import mir_ir.*; import mir_replay; import mir_owner; import mir_lower_state.*; import std/vec
 
 _type(t uint) byte: if t==T_U64: NUM elif t==T_BOOL: BIT elif t==T_STR: TEXT else: 0
 
@@ -31,17 +24,17 @@ _choose(sm const *Sema,w *Walk,condition,yes,no uint) uint uses alloc:
  use saved=vec.from(w.locals[..])
  taken=ABSENT; missed=ABSENT
  if !_condition(sm,w,saved[..],condition,&taken,&missed): return ABSENT
- _resolve(w,taken,w.m.blocks.len)
- _=_enter(w,saved[..])
+ w.resolve(taken,w.m.blocks.len)
+ _=w.enter(saved[..])
  a=if yes==NO: w.m.lit(1,BIT) else: _expr(sm,w,yes)
  if a==ABSENT: return ABSENT
- first=_jump(w,saved[..],0,a)
- _resolve(w,missed,w.m.blocks.len)
- _=_enter(w,saved[..])
+ first=w.jump(saved[..],0,a)
+ w.resolve(missed,w.m.blocks.len)
+ _=w.enter(saved[..])
  b=if no==NO: w.m.lit(0,BIT) else: _expr(sm,w,no)
  if b==ABSENT: return ABSENT
- _=_jump(w,saved[..],w.m.blocks.len,b)
- join=_enter(w,saved[..])
+ _=w.jump(saved[..],w.m.blocks.len,b)
+ join=w.enter(saved[..])
  w.m.blocks[first].term.yes.target=join
  ty=w.m.code[a].ty
  w.m.param(ty)
@@ -80,12 +73,12 @@ _match(sm const *Sema,w *Walk,scrut,s,n uint) uint uses alloc:
    for j..arm.p_n:
     cond=_pattern(w,w.locals[top],sm.ctx.pats[arm.p_s+j])
     if cond==ABSENT: return ABSENT
-    _fork(w,cond,scope,live[..],&taken,&missed)
+    w.fork(cond,scope,live[..],&taken,&missed)
     if j+1!=arm.p_n:
-     _resolve(w,missed,w.m.blocks.len); missed=ABSENT
-     _=_enter(w,live[..])
-   _resolve(w,taken,w.m.blocks.len)
-   _=_enter(w,scope)
+     w.resolve(missed,w.m.blocks.len); missed=ABSENT
+     _=w.enter(live[..])
+   w.resolve(taken,w.m.blocks.len)
+   _=w.enter(scope)
   w.locals.truncate(top)
   st=sm.ctx.stmts[sm.ctx.ids[arm.b_s]]
   if st.kind==SK_RETURN: return ABSENT
@@ -93,33 +86,41 @@ _match(sm const *Sema,w *Walk,scrut,s,n uint) uint uses alloc:
   if y==ABSENT: return ABSENT
   if i==0: ty=w.m.code[y].ty
   if w.m.code[y].ty!=ty: return ABSENT
-  exits=_jump(w,scope,exits,y)*2
+  exits=w.jump(scope,exits,y)*2
   if !last:
    w.locals.push(ABSENT)
-   _resolve(w,missed,w.m.blocks.len)
-   _=_enter(w,live[..])
- join=_enter(w,scope)
- _resolve(w,exits,join)
+   w.resolve(missed,w.m.blocks.len)
+   _=w.enter(live[..])
+ join=w.enter(scope)
+ w.resolve(exits,join)
  w.m.param(ty)
 
 _supported(f FnInfo) bool:
  (_type(f.ret) in NUM,BIT) && !f.fallible && f.recv==NO && f.cap_n==0 && f.req_n==0 && f.ens_n==0 && f.par_n<=f.nlocals
 
-// Inline direct scalar expressions only. Evaluate arguments in source
-// order, assigning each result to the declared parameter slot. Earlier
-// arguments travel with the caller through any branch in a later one.
+// A local prefix cannot exit the callee. Its tail contributes a value
+// to the caller, including when the source spells an explicit return.
+_inline_prefix(sm const *Sema,w *Walk,s,end uint) bool uses alloc:
+ for i in s..end:
+  id=sm.ctx.ids[i]; st=sm.ctx.stmts[id]
+  if !(st.kind in SK_DECL,SK_ASSIGN,SK_INCDEC) || !_assign(sm,w,id,st,sm.sinfo[id]): return false
+ true
+
+// Bind arguments in source order to the declared slots. Earlier values
+// and caller bindings travel through branches in later expressions.
 _call(sm const *Sema,w *Walk,ex Expr,info ExprInfo) uint uses alloc:
- if w.owner.ty!=0 || w.depth>=8 || w.calls>=32 || ex.a>=sm.einfo.len: return ABSENT
+ if w.owner.ty!=0 || w.depth>=8 || w.expanded>=32 || ex.a>=sm.einfo.len: return ABSENT
  callee=sm.einfo[ex.a]
  if callee.rk!=RK_FN || callee.r1>=sm.fns.len || sm.ctx.exprs[ex.a].kind!=EK_IDENT: return ABSENT
  f=sm.fns[callee.r1]
- if !_supported(f) || f.decl==0 || f.is_mono || f.body_n!=1 || f.ret!=info.ty: return ABSENT
- if f.par_n!=f.nlocals || f.par_n!=ex.ival: return ABSENT
- body=sm.ctx.stmts[sm.ctx.ids[f.body_s]]
+ if !_supported(f) || f.decl==0 || f.is_mono || f.ret!=info.ty: return ABSENT
+ if f.par_n!=ex.ival || f.body_n==0 || f.body_n>32-w.expanded: return ABSENT
+ end=f.body_s+f.body_n-1
+ body=sm.ctx.stmts[sm.ctx.ids[end]]
  if !(body.kind in SK_RETURN,SK_EXPR,SK_IF,SK_MATCH): return ABSENT
- w.calls++; w.depth++
+ w.expanded+=f.body_n; w.depth++
  start=w.locals.len
- for i..f.par_n: w.locals.push(ABSENT)
+ for _..f.par_n: w.locals.push(ABSENT)
  for i..ex.ival:
   p=sm.arg_slot(info.ord_s,info.ord_n,i)
   if p>=f.par_n || w.locals[start+p]!=ABSENT: return ABSENT
@@ -128,8 +129,9 @@ _call(sm const *Sema,w *Walk,ex Expr,info ExprInfo) uint uses alloc:
   value=_expr(sm,w,sm.ctx.cargs[ex.d+i].val)
   if value==ABSENT || w.m.code[value].ty!=_type(param.ty): return ABSENT
   w.locals[start+p]=value
+ for _ in f.par_n..f.nlocals: w.locals.push(ABSENT)
  saved=w.base; w.base=start
- value=_value(sm,w,body)
+ value=if _inline_prefix(sm,w,f.body_s,end): _value(sm,w,body) else: ABSENT
  w.base=saved; w.depth--
  w.locals.truncate(start)
  value
@@ -181,53 +183,6 @@ _expr(sm const *Sema,w *Walk,id uint) uint uses alloc:
    if x!=ABSENT && y!=ABSENT: return w.m.add(Inst{op=INDEX ty=NUM =x =y})
  ABSENT
 
-_here(w *Walk) uint: w.m.blocks.len-1
-_open(w *Walk) bool { b=_here(w); w.m.blocks[b].term.kind==0 }
-
-// Snapshots select only bindings in the enclosing scope. Branch-local
-// bindings never flow to siblings or survive an exit from the scope.
-_enter(w *Walk,saved const []uint) uint uses alloc:
- b=w.m.start()
- for i,id in saved:
-  if id==ABSENT: w.locals[i]=ABSENT
-  else:
-   ty=w.m.code[id].ty
-   value=w.m.param(ty); w.locals[i]=value
- b
-
-_link(w *Walk,saved const []uint,target uint=0) Edge uses alloc:
- first=w.m.args.len
- for i,id in saved:
-  if id!=ABSENT: w.m.args.push(w.locals[i])
- Edge{=target =first count=w.m.args.len-first}
-
-_jump(w *Walk,saved const []uint,target uint=0,result uint=ABSENT) uint uses alloc:
- b=_here(w); e=_link(w,saved,target)
- if result!=ABSENT { w.m.args.push(result); e.count++ }
- w.m.blocks[b].term=Exit{kind=JUMP yes=e}
- b
-
-// Thread pending edges through their target fields until the destination
-// opens. The low bit selects the arm. A jump has only the first arm.
-_redirect(w *Walk,at,target uint) uint:
- i=at>>1
- old=edge_at(w.m.blocks[i].term,at&1).target
- if (at&1)==0: w.m.blocks[i].term.yes.target=target
- else: w.m.blocks[i].term.no.target=target
- old
-
-_resolve(w *Walk,at,target uint):
- while at!=ABSENT: at=_redirect(w,at,target)
-
-_fork(w *Walk,cond uint,first,second const []uint,taken,missed *uint) uses alloc:
- b=_here(w)
- yes=_link(w,first,*taken); no=_link(w,second,*missed)
- w.m.blocks[b].term=Exit{kind=BRANCH value=cond =yes =no}
- *taken=b*2; *missed=b*2+1
-
-_branch(w *Walk,cond uint,saved const []uint,taken,missed *uint) uses alloc:
- _fork(w,cond,saved,saved,taken,missed)
-
 // Branch directly to the selected continuation. Only a value context
 // needs to materialize the boolean and merge it into a block parameter.
 _condition(sm const *Sema,w *Walk,saved const []uint,id uint,taken,missed *uint) bool uses alloc:
@@ -239,26 +194,26 @@ _condition(sm const *Sema,w *Walk,saved const []uint,id uint,taken,missed *uint)
   if ex.a==BO_LAND:
    if !_condition(sm,w,saved,ex.b,&next,missed): return false
   elif !_condition(sm,w,saved,ex.b,taken,&next): return false
-  _resolve(w,next,w.m.blocks.len)
-  _=_enter(w,saved)
+  w.resolve(next,w.m.blocks.len)
+  _=w.enter(saved)
   return _condition(sm,w,saved,ex.c,taken,missed)
  v=_expr(sm,w,id)
  if v==ABSENT: return false
- _branch(w,v,saved,taken,missed)
+ w.branch(v,saved,taken,missed)
  true
 
 struct Cycle: saved const []uint, stop, skip uint
 
 _exit(w *Walk,c *Cycle,stop bool) uses alloc:
  if w.owner.ty!=0: mir_owner.finish(w.m,&w.locals,c.saved)
- at=_jump(w,c.saved,if stop: c.stop else: c.skip)
+ at=w.jump(c.saved,if stop: c.stop else: c.skip)
  if stop: c.stop=at*2
  else: c.skip=at*2
 
 _ret_value(w *Walk,v uint) bool uses alloc:
  if v==ABSENT: return false
  if w.owner.ty!=0: mir_owner.finish(w.m,&w.locals,[])
- b=_here(w); w.m.blocks[b].term=Exit{kind=RET value=v}
+ b=w.here(); w.m.blocks[b].term=Exit{kind=RET value=v}
  true
 
 _ret(sm const *Sema,w *Walk,id uint) bool uses alloc:
@@ -271,14 +226,14 @@ _guard(sm const *Sema,w *Walk,c *Cycle,id,kind,rhs uint) bool uses alloc:
  use saved=vec.from(w.locals[..])
  taken=ABSENT; missed=ABSENT
  if !_condition(sm,w,saved[..],id,&taken,&missed): return false
- _resolve(w,missed,w.m.blocks.len)
- _=_enter(w,saved[..])
+ w.resolve(missed,w.m.blocks.len)
+ _=w.enter(saved[..])
  if kind==GK_RETURN:
   if !_ret(sm,w,rhs): return false
  elif kind in GK_BREAK,GK_CONT: _exit(w,c,kind==GK_BREAK)
  else: return false
- _resolve(w,taken,w.m.blocks.len)
- _=_enter(w,saved[..])
+ w.resolve(taken,w.m.blocks.len)
+ _=w.enter(saved[..])
  true
 
 _if(sm const *Sema,w *Walk,c *Cycle,d IfData,tail bool) bool uses alloc:
@@ -286,21 +241,21 @@ _if(sm const *Sema,w *Walk,c *Cycle,d IfData,tail bool) bool uses alloc:
  use saved=vec.from(w.locals[..])
  taken=ABSENT; missed=ABSENT
  if !_condition(sm,w,saved[..],d.cond,&taken,&missed): return false
- _resolve(w,taken,w.m.blocks.len)
- _=_enter(w,saved[..])
+ w.resolve(taken,w.m.blocks.len)
+ _=w.enter(saved[..])
  if !_stmts(sm,w,c,d.th_s,d.th_n,tail): return false
  more=d.el_n!=0 || d.eb_n!=0
  exits=if more: ABSENT else: missed
- if _open(w):
+ if w.open():
   if w.owner.ty!=0: mir_owner.finish(w.m,&w.locals,saved[..])
-  exits=_jump(w,saved[..],exits)*2
+  exits=w.jump(saved[..],exits)*2
  if more:
-  _resolve(w,missed,w.m.blocks.len)
-  _=_enter(w,saved[..])
+  w.resolve(missed,w.m.blocks.len)
+  _=w.enter(saved[..])
   if !_otherwise(sm,w,c,d,tail): return false
-  if _open(w):
+  if w.open():
    if w.owner.ty!=0: mir_owner.finish(w.m,&w.locals,saved[..])
-   exits=_jump(w,saved[..],exits)*2
+   exits=w.jump(saved[..],exits)*2
  _join(w,saved[..],exits)
 
 _otherwise(sm const *Sema,w *Walk,c *Cycle,d IfData,tail bool) bool uses alloc:
@@ -321,15 +276,15 @@ _select_owner(sm const *Sema,w *Walk,sid,id uint) bool uses alloc:
  use saved=vec.from(w.locals[..])
  taken=ABSENT; missed=ABSENT
  if !_condition(sm,w,saved[..],d.cond,&taken,&missed): return false
- _resolve(w,taken,w.m.blocks.len)
- _=_enter(w,saved[..])
+ w.resolve(taken,w.m.blocks.len)
+ _=w.enter(saved[..])
  if !mir_owner.assign(sm,w.owner,w.m,&w.locals,sid,a.a): return false
  use left=vec.from(w.locals[..])
- yes=_jump(w,left[..],ABSENT)*2
- _resolve(w,missed,w.m.blocks.len)
- _=_enter(w,saved[..])
+ yes=w.jump(left[..],ABSENT)*2
+ w.resolve(missed,w.m.blocks.len)
+ _=w.enter(saved[..])
  if !mir_owner.assign(sm,w.owner,w.m,&w.locals,sid,b.a): return false
- no=_jump(w,left[..],yes)*2
+ no=w.jump(left[..],yes)*2
  _join(w,left[..],no)
 
 // An if arm and a loop break both transfer their surviving locals.
@@ -338,8 +293,8 @@ _select_owner(sm const *Sema,w *Walk,sid,id uint) bool uses alloc:
 _join(w *Walk,saved const []uint,exits uint) bool uses alloc:
  if exits==ABSENT: return true
  if w.owner.ty==0:
-  join=_enter(w,saved)
-  _resolve(w,exits,join)
+  join=w.enter(saved)
+  w.resolve(exits,join)
   return true
  use shape=vec.from(saved)
  if !mir_owner.unify(w.m,exits,&shape): return false
@@ -354,19 +309,19 @@ _join(w *Walk,saved const []uint,exits uint) bool uses alloc:
    incoming[i]=y
    if w.m.code[x].ty!=w.m.code[y].ty: adapt=true
   if adapt:
-   _=_redirect(w,exits,w.m.blocks.len)
-   _=_enter(w,incoming[..])
+   _=w.redirect(exits,w.m.blocks.len)
+   _=w.enter(incoming[..])
    for i,x in shape:
     if x!=ABSENT && w.m.code[x].ty!=w.m.code[w.locals[i]].ty:
      tag=w.m.add(Inst{op=ARM ty=PENDING x=w.locals[i]})
      w.locals[i]=tag
-   pending=_jump(w,saved,pending)*2
+   pending=w.jump(saved,pending)*2
   else:
-   _=_redirect(w,exits,pending)
+   _=w.redirect(exits,pending)
    pending=exits
   exits=edge.target
- join=_enter(w,shape[..])
- _resolve(w,pending,join)
+ join=w.enter(shape[..])
+ w.resolve(pending,join)
  true
 
 // Reserve a private slot for the range limit. It is evaluated exactly
@@ -381,8 +336,8 @@ _loop(sm const *Sema,w *Walk,st Stmt,si StmtInfo) bool uses alloc:
   w.locals[iv]=lo; w.locals.push(hi)
  use saved=vec.from(w.locals[..])
  c=Cycle{saved=saved[..] stop=ABSENT skip=ABSENT}
- _=_jump(w,c.saved,w.m.blocks.len)
- head=_enter(w,c.saved)
+ _=w.jump(c.saved,w.m.blocks.len)
+ head=w.enter(c.saved)
  // The checker marks literal-true while loops without a break.
  forever=!counted && si.flag
  if !forever && (counted || sm.ctx.exprs[st.a].kind!=EK_BOOL || !sm.ctx.exprs[st.a].flag):
@@ -390,43 +345,43 @@ _loop(sm const *Sema,w *Walk,st Stmt,si StmtInfo) bool uses alloc:
   if counted:
    cmp=if st.flag: BO_LE else: BO_LT
    cond=_bin(w,cmp,w.locals[iv],w.locals[top])
-   _branch(w,cond,c.saved,&taken,&c.stop)
+   w.branch(cond,c.saved,&taken,&c.stop)
   elif !_condition(sm,w,c.saved,st.a,&taken,&c.stop): return false
-  _resolve(w,taken,w.m.blocks.len)
-  _=_enter(w,c.saved)
+  w.resolve(taken,w.m.blocks.len)
+  _=w.enter(c.saved)
  if counted && st.filter!=NO && !_guard(sm,w,&c,st.filter,GK_CONT,NO): return false
  s=if counted: st.c else: st.b
  n=if counted: st.d else: st.c
  if !_stmts(sm,w,&c,s,n,false): return false
- if w.owner.ty!=0 && _open(w): mir_owner.finish(w.m,&w.locals,c.saved)
+ if w.owner.ty!=0 && w.open(): mir_owner.finish(w.m,&w.locals,c.saved)
  if c.skip!=ABSENT:
   if counted:
-   if _open(w): _=_jump(w,c.saved,w.m.blocks.len)
-   step=_enter(w,c.saved)
-   _resolve(w,c.skip,step)
-  else: _resolve(w,c.skip,head)
- if _open(w):
+   if w.open(): _=w.jump(c.saved,w.m.blocks.len)
+   step=w.enter(c.saved)
+   w.resolve(c.skip,step)
+  else: w.resolve(c.skip,head)
+ if w.open():
   if counted:
    // An inclusive range must exit before incrementing the final value,
    // even on a filtered iteration at the maximum unsigned integer.
    if st.flag:
     more=_bin(w,BO_LT,w.locals[iv],w.locals[top])
     taken=ABSENT
-    _branch(w,more,c.saved,&taken,&c.stop)
-    _resolve(w,taken,w.m.blocks.len)
-    _=_enter(w,c.saved)
+    w.branch(more,c.saved,&taken,&c.stop)
+    w.resolve(taken,w.m.blocks.len)
+    _=w.enter(c.saved)
    one=w.m.lit(1)
    next=_bin(w,BO_ADD,w.locals[iv],one)
    w.locals[iv]=next
-  _=_jump(w,c.saved,head)
+  _=w.jump(c.saved,head)
  if forever: return c.stop==ABSENT
  if !_join(w,c.saved,c.stop): return false
  if counted { w.locals.truncate(top); w.locals[iv]=ABSENT }
  true
 
 _set(w *Walk,slot,id,ty uint) bool:
- if slot>=w.locals.len || id==ABSENT || w.m.code[id].ty!=_type(ty): return false
- w.locals[slot]=id
+ if slot>=w.locals.len-w.base || id==ABSENT || w.m.code[id].ty!=_type(ty): return false
+ w.locals[w.base+slot]=id
  true
 
 _assign(sm const *Sema,w *Walk,id uint,st Stmt,si StmtInfo) bool uses alloc:
@@ -453,13 +408,13 @@ _assign(sm const *Sema,w *Walk,id uint,st Stmt,si StmtInfo) bool uses alloc:
    x=mir_owner.access(w.m,w.locals[lid])
    rhs=_bin(w,ao_to_bo(op),x,rhs)
   return rhs!=ABSENT && mir_owner.access(w.m,w.locals[lid],rhs)!=ABSENT
- if e.rk!=RK_LOCAL || e.r1>=w.locals.len: return false
- if op!=AO_SET: rhs=_bin(w,ao_to_bo(op),w.locals[e.r1],rhs)
+ if e.rk!=RK_LOCAL || e.r1>=w.locals.len-w.base: return false
+ if op!=AO_SET: rhs=_bin(w,ao_to_bo(op),w.locals[w.base+e.r1],rhs)
  _set(w,e.r1,rhs,e.ty)
 
 _stmts(sm const *Sema,w *Walk,c *Cycle,s,n uint,tail bool) bool uses alloc:
  for i..n:
-  if !_open(w): return false
+  if !w.open(): return false
   id=sm.ctx.ids[s+i]; st=sm.ctx.stmts[id]; si=sm.sinfo[id]
   last=tail && i+1==n
   if st.kind==SK_RETURN || (last && (st.kind in SK_EXPR,SK_MATCH)):

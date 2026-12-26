@@ -1,0 +1,57 @@
+/// Construction state for AST lowering. Pending edge links are resolved
+/// before a completed body is passed to verification.
+import mir_ir.*; import mir_owner; import std/vec
+
+pkg struct Walk:
+ m *Mir
+ locals Vec<uint>
+ owner mir_owner.Shape
+ base, depth, expanded uint
+Walk.close() uses alloc: locals.close()
+
+pkg Walk.here() uint: m.blocks.len-1
+pkg Walk.open() bool { b=self.here(); m.blocks[b].term.kind==0 }
+
+// Snapshots select only bindings in the enclosing scope. Branch-local
+// bindings never flow to siblings or survive an exit from the scope.
+pkg Walk.enter(saved const []uint) uint uses alloc:
+ b=m.start()
+ for i,id in saved:
+  if id==ABSENT: locals[i]=ABSENT
+  else:
+   ty=m.code[id].ty
+   value=m.param(ty); locals[i]=value
+ b
+
+Walk.link(saved const []uint,target uint=0) Edge uses alloc:
+ first=m.args.len
+ for i,id in saved:
+  if id!=ABSENT: m.args.push(locals[i])
+ Edge{=target =first count=m.args.len-first}
+
+pkg Walk.jump(saved const []uint,target uint=0,result uint=ABSENT) uint uses alloc:
+ b=self.here(); e=self.link(saved,target)
+ if result!=ABSENT { m.args.push(result); e.count++ }
+ m.blocks[b].term=Exit{kind=JUMP yes=e}
+ b
+
+// Thread pending edges through their target fields until the destination
+// opens. The low bit selects the arm. A jump has only the first arm.
+pkg Walk.redirect(at,target uint) uint:
+ i=at>>1
+ old=edge_at(m.blocks[i].term,at&1).target
+ if (at&1)==0: m.blocks[i].term.yes.target=target
+ else: m.blocks[i].term.no.target=target
+ old
+
+pkg Walk.resolve(at,target uint):
+ while at!=ABSENT: at=self.redirect(at,target)
+
+pkg Walk.fork(cond uint,first,second const []uint,taken,missed *uint) uses alloc:
+ b=self.here()
+ yes=self.link(first,*taken); no=self.link(second,*missed)
+ m.blocks[b].term=Exit{kind=BRANCH value=cond =yes =no}
+ *taken=b*2; *missed=b*2+1
+
+pkg Walk.branch(cond uint,saved const []uint,taken,missed *uint) uses alloc:
+ self.fork(cond,saved,saved,taken,missed)

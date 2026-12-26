@@ -131,6 +131,17 @@ inspect(s str,i uint) uint:
 
 order_match(s str,i,d uint) uint:
  (i/d)+(match s[i] as uint { 0: d+1; _: 3 })
+
+inline_mix(a,b uint,take bool) uint:
+ x=if take: a else: b
+ step uint = x
+ step++
+ a+=3
+ return a*10+step+b
+
+inline_order(s str,i,d uint,take bool) uint:
+ keep=70+i
+ keep+inline_mix(b=i/d,a=s[i] as uint,take=if i==1: take else: !take)+i+(s[0] as uint)
 """
 
 
@@ -234,6 +245,17 @@ def vectors():
     yield 26, (1, 2, 2), None
     yield 26, (0, 1, 1), 4
     yield 26, (0, 0, 6), 7
+    for a, b, take in ((2, 7, 1), (2, 7, 0), (MASK, MASK, 0)):
+        yield 27, (a, b, take), 10 * (a + 3) + (a if take else b) + 1 + b
+    for s, i, d, take in ((0, 1, 2, 1), (0, 1, 2, 0), (0, 2, 1, 0),
+                          (0, 0, 3, 1), (0, 4, 0, 1), (0, len(DATA), 1, 0),
+                          (0, len(DATA), 0, 0), (1, 0, 5, 1)):
+        result = None
+        if not s and i < len(DATA) and d:
+            a, b = DATA[i], i // d
+            test = take if i == 1 else not take
+            result = 70 + 2 * i + DATA[0] + 10 * (a + 3) + 1 + (a if test else b) + b
+        yield 28, (s, i, d, take), result
 
 
 def expected():
@@ -243,6 +265,8 @@ def expected():
             status = 3
         elif result is None and fid in (13, 21, 22, 24):
             status = 2
+        elif result is None and fid == 28:
+            status = 2 if not args[2] else 1
         elif result is None and fid == 23:
             status = 1 if args[1] >= len(DATA) else 2
         elif result is None and fid in (25, 26):
@@ -301,6 +325,8 @@ def main():
         unsupported = (
             "unsupported(x int) int: x\n",
             "identity<T>(x T) T: x\n",
+            "early_helper(x uint) uint:\n x!=0 else return 8\n y=x+1\n y\n"
+            "early_call(x uint) uint: 100+early_helper(x)\n",
             "const OMITTED=3\n",
             "exit_arm(n uint) uint:\n v=match n:\n  0: return 9\n  _: 1\n v+7\n",
         )
@@ -313,8 +339,8 @@ def main():
         for regs in (0, 1, 2, 8):
             output = run(driver, src, regs)
             checks = output.count("return 1;"), output.count("return 2;")
-            if checks != (9, 10):
-                raise ValueError(f"expected 9 bound checks and 10 division checks, got {checks}")
+            if checks != (11, 11):
+                raise ValueError(f"expected 11 bound checks and 11 division checks, got {checks}")
             c.write_text(output + body)
             run("clang", "-O2", "-std=c11", "-fsanitize=undefined", "-fno-sanitize-recover=all",
                 c, "-o", exe)

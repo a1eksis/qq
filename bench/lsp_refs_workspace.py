@@ -105,6 +105,41 @@ def check_rename(qq, cache):
         assert _apply_rename_plan(plan, {h: private}, {h: 7}) == {h: private.replace("qty", "amount")}
 
 
+def stale_closed_rename(qq, cache):
+    source = "import helper\nread() uint: helper.old()\n"
+    original = "old() uint: 1\n\n"
+    moved = "\nold() uint: 1\n"
+    files = {"main.qq": source, "helper.qq": original}
+    with _rename_workspace(qq, cache, files) as (root, c):
+        helper = root / "helper.qq"
+        uri, peer = (root / "main.qq").as_uri(), helper.as_uri()
+        assert not c.edit("Open", source, v=7, uri=uri)
+
+        def check_edit(version):
+            reply = _rename(c, source, "old", "renamed", uri=uri)
+            changed = _apply_rename_plan(reply, {uri: source, peer: original}, {uri: 7, peer: version})
+            assert changed == {uri: source.replace("old", "renamed"),
+                               peer: original.replace("old", "renamed")}, changed
+
+        check_edit(None)
+        try:
+            for replacement in (moved, original + "// extra bytes\n", None):
+                if replacement is None:
+                    helper.unlink()
+                else:
+                    helper.write_bytes(replacement.encode())
+                reply = _rename(c, source, "old", "renamed", uri=uri)
+                error = reply.get("error", {})
+                assert error.get("code") == -32803 and "a closed file changed on disk" in error["message"], reply
+            helper.write_bytes(moved.encode())
+            for version in (None, 11):
+                assert not c.edit("Open", original, v=version, uri=peer)
+                check_edit(version)
+                assert not c.edit("Close", uri=peer)
+        finally:
+            helper.write_bytes(original.encode())
+
+
 def check_uninstantiated_enum_refs(qq, cache):
     # Neither generic has a caller to supply type information.
     files = {
@@ -385,6 +420,7 @@ if __name__ == "__main__":
         check_references(args.qq.resolve(), cache)
         check_prefix_budget_matrix(args.qq.resolve(), cache)
         check_rename(args.qq.resolve(), cache)
+        stale_closed_rename(args.qq.resolve(), cache)
         check_indirect_rename(args.qq.resolve(), cache)
         check_closed_generic_references(args.qq.resolve(), cache)
         check_generic_member_ambiguity(args.qq.resolve(), cache)

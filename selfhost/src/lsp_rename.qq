@@ -62,18 +62,25 @@ pkg snapshot(use docs *lsp.Docs,plan const *refactor.Plan,out *lsp.Docs) uses al
   if !found: out.entries.push(lsp_workspace.document(f.uri.as_str(),f.after.as_str(),NO,win))
   fi++
 
-_version(entries const *Vec<lsp_workspace.Document>,path,uri str) int:
- i=0
- while i<entries.len:
-  d=&entries[i]
-  if d.uri==uri: return d.version
-  i++
- i=0
- while i<entries.len:
-  d=&entries[i]
-  if path.len>0&&d.path==path: return d.version
-  i++
+_open_entry(entries const *Vec<lsp_workspace.Document>,path,uri str) uint:
+ for i..entries.len:
+  if entries[i].uri==uri: return i
+ if path.len>0:
+  for i..entries.len:
+   if entries[i].path==path: return i
  NO
+
+_version(entries const *Vec<lsp_workspace.Document>,path,uri str) int:
+ i=_open_entry(entries,path,uri)
+ if i==NO: NO else: entries[i].version
+
+closed_sources(plan const *refactor.Plan,entries const *Vec<lsp_workspace.Document>) bool uses io:
+ for i..plan.files.len:
+  f=&plan.files[i]
+  path=f.path.as_str()
+  if _open_entry(entries,path,f.uri.as_str())!=NO: continue
+  if !load_overlay.matches_disk(path,f.before.as_str()): return false
+ true
 
 workspace(plan const *refactor.Plan,entries const *Vec<lsp_workspace.Document>,out *Buf) uses alloc mem:
  out.push("{\"documentChanges\":[")
@@ -169,4 +176,7 @@ reply(use docs *lsp.Docs,id_raw,params str,prepare bool) uses io alloc mem:
   edits=refactor.Plan{}
   if !build_plan(docs,off,nb.as_str(),&edits) {lsp_wire.send_err(id_raw,-32803,edits.problem);return}
   workspace(&edits,&entries,&out)
+  if !closed_sources(&edits,&entries):
+   lsp_wire.send_err(id_raw,-32803,"a closed file changed on disk or cannot be read. Reload it before renaming")
+   return
  lsp_wire.send_res(id_raw,out.as_str())

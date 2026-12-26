@@ -8,6 +8,8 @@ struct CapScan:
  sh_names Vec<str>
  out *Vec<CapItem>
  moving bool
+ watch str
+ found bool
 
 _sh_has(cs *CapScan, nm str) bool:
  for name in cs.sh_names: if name == nm: return true
@@ -18,9 +20,11 @@ _out_has(cs *CapScan, nm str) bool:
  false
 
 _sh_def(cs *CapScan, nm str) uses alloc:
+ if cs.watch.len>0 { cs.found=cs.found || nm==cs.watch; return }
  if nm.len > 0 && nm != "_": cs.sh_names.push(nm)
 
 _note_id(cs *CapScan, nm str, assign bool=false) uses alloc:
+ if cs.watch.len>0 { _sh_def(cs,nm); return }
  if nm.len == 0 || nm == "_" || _sh_has(cs, nm) || _out_has(cs, nm): return
  fc = cs.fc
  if nm=="self" && cs.moving:
@@ -105,7 +109,10 @@ _scan_match(cs *CapScan, scrut, a_s, a_n uint) uses alloc:
  _scan_e(cs, scrut)
  for i..a_n:
   ar = cs.ctx.arms[a_s + i]; mark=cs.sh_names.len
-  for j..ar.p_n: _scan_pat(cs, ar.p_s + j)
+  // Only the first alternative installs bindings, even on an invalid arm.
+  for j..ar.p_n:
+   if cs.watch.len>0 && j>0: break
+   _scan_pat(cs, ar.p_s + j)
   _scan_stmts(cs, ar.b_s, ar.b_n, mark)
 
 _scan_e(cs *CapScan, id uint) uses alloc:
@@ -129,6 +136,15 @@ _scan_e(cs *CapScan, id uint) uses alloc:
  elif k == EK_LAMBDA:
   mark=cs.sh_names.len; for i..ex.b { _sh_def(cs, ctx.lam_params[ex.a + i].name) }
   _scan_stmts(cs, ex.c, ex.d, mark)
+
+// Include binders and tuple destinations without recording any captures.
+pkg mentions(fc *FnCtx, s,n uint, watch str) bool uses alloc mem:
+ use out=vec.new<CapItem>()
+ cs=CapScan{=ctx=fc.sm.ctx fc sh_names=vec.new() out=&out watch}
+ _scan_stmts(&cs,s,n,0)
+ found=cs.found
+ drop_val(&cs)
+ found
 
 find_captures(fc *FnCtx, ex Expr) Vec<CapItem> uses alloc mem:
  out = vec.new<CapItem>()

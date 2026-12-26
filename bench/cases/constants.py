@@ -280,6 +280,35 @@ main():
   u=x-1
   assert(d== -MAX && u==0xffff_ffff_ffff_ffff && u>>1==MAX)
 """, profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True),
+    Case("deferred_zero", "arith", "run", "pass", """width<T>(x T) uint: sizeof(T)
+twice<T>(x T) T:
+ total=0
+ next=x
+ total+=next
+ total+=x
+ total
+main():
+ x i8=-7
+ y f32=1.25
+ n=0
+ if x==0: return
+ n=x
+ assert(n== -7 && width(n)==1)
+ assert(twice(x)== -14 && twice(y)==2.5)
+ b byte=200
+ u=0
+ u+=b
+ u+=b
+ assert(u==400 && width(u)==8)
+""", profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True),
+    *[_check("deferred_zero_"+name, "f(x int,b bool) { "+body+" }", "err:E116") for name, body in (
+        ("alias", "n=0; p=&n; _=p; n=x"),
+        ("capture", "n=0; read=|| n; _=read(); n+=x"),
+        ("branch", "n=0; if b { n=x } else { n+=1 }"),
+        ("observed", "n=0; if b { _=n }; n+=x"),
+        ("unreachable", "n=0; if b { return } else { return }; n=x"),
+        ("unsigned", "n=0; n+=x; u uint=n"),
+    )],
     Case(
         "generic_literal_context", "arith", "run", "pass",
         """const K=7

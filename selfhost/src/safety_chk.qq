@@ -344,7 +344,7 @@ check_foreign_struct_lit(fc *chk.FnCtx, sid uint, ex Expr) uses alloc:
    if (if lf.has_name: lf.name == sf.name else: i == k) { given = true; break }
   if !given && has_no_empty_std(sm, fc.module, sf.ty, 0) { fc.eff |= EFF_MEM; return }
 
-pkg check_assign(fc *chk.FnCtx, sid uint, st Stmt):
+pkg check_assign(fc *chk.FnCtx, sid uint, st Stmt, s,n uint):
  before = fc.sm.ctx.errs
  fc.sm.sinfo[sid].is_new = false
  if st.b == AO_DIV || st.b == AO_REM: fc.eff |= EFF_DIV
@@ -415,7 +415,7 @@ pkg check_assign(fc *chk.FnCtx, sid uint, st Stmt):
   elif is_const_lval(fc, st.a): report_const_write(fc, st, fc.sm.einfo[st.a].rk)
   elif !is_assignable_place(fc, st.a): report_non_place(fc, st.a)
  if st.b == AO_QQ && fc.report && tt != NO && tt != T_ERR && !fc.sm.is_opt(tt): err_code(fc.sm.ctx, "E116", st.file, st.line, st.col, "coalescing assignment '??=' requires an optional target")
- check_assign_rhs(fc, tt, &st)
+ tt = check_assign_rhs(fc, tt, &st, s, n)
  allow_bool_bit = tt == T_BOOL && (st.b in AO_AND,AO_OR,AO_XOR)
  if st.b != AO_SET && st.b != AO_QQ && !allow_bool_bit:
   _ = numeric.invalid_operands(fc, before, st.file, st.line, st.col, tt)
@@ -431,7 +431,7 @@ pkg check_incdec(fc *chk.FnCtx, st Stmt):
  elif fc.report && is_const_lval(fc, st.a): report_const_write(fc, st, fc.sm.einfo[st.a].rk)
  _ = numeric.invalid_operands(fc, before, st.file, st.line, st.col, tt)
 
-check_assign_rhs(fc *chk.FnCtx, tt uint, st *Stmt) uses alloc mem io:
+check_assign_rhs(fc *chk.FnCtx, tt uint, st *Stmt, s,n uint) uint uses alloc mem io:
  op = st.b
  is_pa = fc.sm.is_ptr(tt) && (op == AO_ADD || op == AO_SUB)
  rexp = if is_pa: T_U64 elif op == AO_QQ: fc.sm.unwrap_opt(tt) else: tt
@@ -440,8 +440,11 @@ check_assign_rhs(fc *chk.FnCtx, tt uint, st *Stmt) uses alloc mem io:
   what=if is_pa: "pointer offset" else: "shift count"
   _=numeric.integer_rhs(fc.sm,tt,vt,st.file,st.line,st.col,fc.report,what)
  else:
+  if vt!=tt && tt==T_U64 && (op in AO_SET,AO_ADD,AO_SUB,AO_MUL,AO_DIV) && zero.refine(fc,st,s,n,vt):
+   tt=vt; rexp=vt
   if fc.sm.tys[vt].kind==K_CLOSURE: closure.check_use(fc,st.c,vt,rexp,st.a)
   _=ccall.check_iface_box(fc,st.c,vt,rexp,st.file,st.line,st.col)
+ tt
 
 emit_e112(fc *chk.FnCtx, id uint, caught bool) uses alloc mem io:
  sm=fc.sm; ex=sm.ctx.exprs[id]

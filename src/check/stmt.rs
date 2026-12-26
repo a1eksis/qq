@@ -1,3 +1,4 @@
+mod zero;
 use super::{collect::*, fx::*, sigs::emit_insert, *};
 
 pub(super) struct IfParts<'b> {
@@ -144,7 +145,7 @@ impl Checker<'_> {
             let is_t = i + 1 == stmts.len();
             ctx.in_inf_ret_tail = saved_inf && is_t;
             ctx.tail_mode = if !is_t { MODE_VAL } else if tail_exp.is_none() { saved_mode | super::expr::MODE_PEER } else { saved_mode };
-            last = self.check_stmt(arena, ctx, sid, is_t.then_some(tail_exp).flatten());
+            last = self.check_stmt(arena, ctx, sid, is_t.then_some(tail_exp).flatten(), &stmts[..i]);
             if is_t && (saved_inf || tail_exp.is_some() || ctx.discard_tail) && matches!(self.types.get(last), Ty::Closure { .. }) { self.closure_tail(arena, ctx, sid, last, tail_exp.is_none()); }
         }
         ctx.withs.truncate(saved_withs); (ctx.in_inf_ret_tail, ctx.tail_mode) = (saved_inf, saved_mode);
@@ -200,7 +201,7 @@ impl Checker<'_> {
         }
     }
 
-    fn check_stmt(&mut self, arena: &Arena, ctx: &mut FnCtx, sid: StmtId, tail_exp: Option<TyId>) -> TyId {
+    fn check_stmt(&mut self, arena: &Arena, ctx: &mut FnCtx, sid: StmtId, tail_exp: Option<TyId>, prior: &[StmtId]) -> TyId {
         let (st, span) = arena.get_stmt(sid);
         if ctx.tail_mode & MODE_CAUGHT != 0 && !matches!(st, Stmt::Expr(_) | Stmt::If { .. } | Stmt::Match { .. } | Stmt::Trust { .. }) { ctx.tail_mode &= !MODE_CAUGHT; }
         match st {
@@ -228,7 +229,7 @@ impl Checker<'_> {
                 ctx.bind(name, vt, self.fn_value_kind(arena, ctx, *value, vt));
                 if ctx.report { self.stmt_var_ty.insert(sid, vt); }
             }
-            Stmt::Assign { target, op, value } => self.check_assign(arena, ctx, *target, *op, *value, span),
+            Stmt::Assign { target, op, value } => self.check_assign(arena, ctx, *target, *op, *value, (span, prior)),
             Stmt::IncDec { target, inc } => {
                 let before = self.diags.items.len();
                 let tt = self.check_expr(arena, ctx, *target, None);
@@ -324,7 +325,7 @@ impl Checker<'_> {
         self.types.void
     }
 
-    fn check_assign(&mut self, arena: &Arena, ctx: &mut FnCtx, target: ExprId, op: AssignOp, value: ExprId, span: Span) {
+    fn check_assign(&mut self, arena: &Arena, ctx: &mut FnCtx, target: ExprId, op: AssignOp, value: ExprId, (span, prior): (Span, &[StmtId])) {
         if matches!(op, AssignOp::Div | AssignOp::Rem) { ctx.used_effects = ctx.used_effects.union(Effects::DIV); }
         let before = self.diags.items.len();
         let existing_ty = if let (Expr::Ident(name), _) = arena.get_expr(target) {
@@ -369,13 +370,15 @@ impl Checker<'_> {
                 }
                 let vt = self.check_expr(arena, ctx, value, None);
                 let vt = if vt == self.types.void { self.value_error(ctx, arena.get_expr(value).1) } else { vt };
-                ctx.bind(name, vt, self.binding_kind(arena, ctx, value, vt));
+                let kind = if matches!(arena.get_expr(value).0, Expr::Int(0)) { BindingKind::Zero(target) }
+                    else { self.binding_kind(arena, ctx, value, vt) };
+                ctx.bind(name, vt, kind);
                 self.expr_ty[target.0 as usize] = vt;
                 if ctx.report { self.expr_res.insert(target, ExprRes::Local(name.clone())); }
                 return;
             }
         } else { Some(self.check_expr(arena, ctx, target, None)) };
-        let Some(tt) = existing_ty else { return };
+        let Some(mut tt) = existing_ty else { return };
         let atomic_err = ctx.report && !matches!(arena.get_expr(target).0, Expr::Ident(_)) && self.is_private_atomic_global_place(arena, ctx, target);
         if atomic_err {
             self.emit_e114(target, span, "cannot reassign a private sync.Atomic global directly, use '.store(...)' or '.xchg(...)'".into());
@@ -393,12 +396,14 @@ impl Checker<'_> {
             self.diags.error("E116", span, "coalescing assignment '??=' requires an optional target");
         }
         let is_ptr_addsub = matches!(self.types.get(tt), Ty::Ptr { .. }) && matches!(op, AssignOp::Add | AssignOp::Sub);
-        let rhs_exp = if is_ptr_addsub { self.types.u64_ } else if op == AssignOp::QQ { self.types.unwrap_opt(tt).unwrap_or(tt) } else { tt };
+        let mut rhs_exp = if is_ptr_addsub { self.types.u64_ } else if op == AssignOp::QQ { self.types.unwrap_opt(tt).unwrap_or(tt) } else { tt };
         let vt = self.check_expr(arena, ctx, value, Some(rhs_exp));
         if matches!(op, AssignOp::Shl | AssignOp::Shr) || is_ptr_addsub {
             let what = if is_ptr_addsub { "pointer offset" } else { "shift count" };
             self.integer_rhs(tt, vt, span, ctx.report, what);
         } else {
+            if vt != tt && tt == self.types.u64_ && matches!(op, AssignOp::Set | AssignOp::Add | AssignOp::Sub | AssignOp::Mul | AssignOp::Div)
+                && self.refine_zero(arena, ctx, prior, target, value, vt) { tt = vt; rhs_exp = vt; }
             self.closure_assignment(arena, ctx, Some(target), value, vt, rhs_exp);
             self.check_compat_expr(arena, ctx, value, vt, rhs_exp, span);
         }

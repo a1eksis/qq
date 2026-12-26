@@ -1,0 +1,24 @@
+/// Let an unused zero take its first incompatible arithmetic peer's type.
+
+import ast.*; import tys.*
+
+pkg refine(fc *chk.FnCtx, st *Stmt, s,n,goal uint) bool uses alloc mem io:
+ sm=fc.sm; ctx=sm.ctx
+ if !sm.is_signed(goal) && !sm.is_float(goal): return false
+ if ctx.exprs[st.a].kind!=EK_IDENT || ctx.exprs[st.c].kind!=EK_IDENT: return false
+ if sm.einfo[st.a].rk!=RK_LOCAL || sm.einfo[st.c].rk!=RK_LOCAL: return false
+ name=ctx.exprs[st.a].s; idx=fc.lookup(name)
+ if idx==NO || fc.scopes[idx].depth!=fc.depth: return false
+ // A nested write cannot choose a type for a sibling branch or an outer loop.
+ i=n
+ while i>0:
+  i--; sid=ctx.ids[s+i]
+  if !sm.sinfo[sid].is_new || sm.sinfo[sid].var_id!=fc.scopes[idx].lid: continue
+  decl=ctx.stmts[sid]
+  if decl.kind!=SK_ASSIGN || ctx.exprs[decl.c].kind!=EK_INT || ctx.exprs[decl.c].ival!=0: return false
+  if capture.mentions(fc,s+i+1,n-i-1,name) || safety_util.block_exits(sm,s,n): return false
+  _=cexpr.check_expr(fc,decl.c,goal)
+  sm.sinfo[sid].var_ty=goal; sm.einfo[decl.a].ty=goal
+  sm.einfo[st.a].ty=goal; fc.scopes[idx].ty=goal
+  return true
+ false

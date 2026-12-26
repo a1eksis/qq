@@ -431,7 +431,7 @@ def main():
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix="tls-http-") as folder:
         tmp = Path(folder)
-        paths = {"PATH": os.defpath, "QQ_STD": str(ROOT / "std")}
+        paths = {"PATH": os.environ.get("PATH", os.defpath), "QQ_STD": str(ROOT / "std")}
 
         def build(name, source):
             path = tmp / (name + ".qq")
@@ -487,7 +487,7 @@ def main():
                     policy.write(f"SignatureAlgorithms=rsa_pss_rsae_{leaf[4:]}\n")
             subprocess.run([sys.executable, "-I", "-B", "-S", Path(__file__).resolve(), "--serve",
                             binary, suite, leaf, ca, host, result], cwd=tmp, timeout=25, check=True,
-                           env={"PATH": os.defpath, "OPENSSL_CONF": str(conf)})
+                           env={"PATH": os.environ.get("PATH", os.defpath), "OPENSSL_CONF": str(conf)})
 
 
 if __name__ == "__main__":

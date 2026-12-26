@@ -105,6 +105,23 @@ def samples():
         (" g=Watch{&v}", " u=vec.new<uint>()\n g=Watch{&u}"),
     ], "err:E123"), [conditional(12, "v")]
 
+    payload = Case("catch_binding_shadow", "ownership", "check", "pass", """struct Owner: n uint
+Owner.close(): n=0
+fresh() uint!bad(Owner): fail bad(Owner{n=1})
+dispose(staged *Owner):
+ _=fresh() catch { bad(staged): { staged.close(); 0 } }
+read() uint:
+ owner=Owner{n=7}
+ dispose(&owner)
+ owner.n
+""")
+    yield payload, []
+    shadowed = "bad(staged): { staged.close()"
+    yield variant(payload, "catch_binding_renamed", [(shadowed, "bad(payload): { payload.close()")]), []
+    yield variant(payload, "catch_binding_formal", [
+        (shadowed, "bad(payload): { (*staged).close()"),
+    ], "err:E123"), [closed(9, "owner")]
+
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)

@@ -282,7 +282,7 @@ impl Walk<'_> {
             Expr::Catch { inner, ref arms, .. } => {
                 let mut m = self.expr(inner);
                 for arm in arms {
-                    m = join(m, self.stmts(&arm.body, Some(self.c.ty_of(id))), &mut self.origins);
+                    m = join(m, self.scoped(&arm.body, Some(c.ty_of(id)), arm.bind.iter().cloned(), EMPTY), &mut self.origins);
                 }
                 m
             }

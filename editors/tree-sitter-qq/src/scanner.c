@@ -96,27 +96,32 @@ static bool newline(TSLexer *l) {
     return true;
 }
 
-// Peek through comment lines, but keep the comment nodes in the tree.
-static unsigned next_line(TSLexer *l) {
-    do {
-        unsigned col = spaces(l);
-        if (l->lookahead != '/') return col;
-        step(l);
-        if (l->lookahead != '/') return col;
-        while (!l->eof(l) && l->lookahead != '\n' && l->lookahead != '\r') step(l);
-    } while (newline(l));
-    return 0;
-}
-
 static bool take(TSLexer *l, int c) {
     if (l->lookahead != c) return false;
     step(l);
     return true;
 }
 
+static bool skip_line_comment(TSLexer *l) {
+    if (!take(l, '/') || !take(l, '/')) return false;
+    while (!l->eof(l) && l->lookahead != '\n' && l->lookahead != '\r') step(l);
+    return true;
+}
+
+// Peek through comment lines, but keep the comment nodes in the tree.
+static unsigned next_line(TSLexer *l) {
+    do {
+        unsigned col = spaces(l);
+        if (!skip_line_comment(l)) return col;
+    } while (newline(l));
+    return 0;
+}
+
 static bool branch(TSLexer *l) {
     if (!take(l, 'e') || !take(l, 'l')) return false;
-    if (!(take(l, 's') && take(l, 'e')) && !(take(l, 'i') && take(l, 'f'))) return false;
+    if (l->lookahead == 's') {
+        if (!take(l, 's') || !take(l, 'e')) return false;
+    } else if (!take(l, 'i') || !take(l, 'f')) return false;
     int c = l->lookahead;
     return !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
         (c >= '0' && c <= '9') || c == '_');
@@ -147,7 +152,7 @@ static bool semicolon_elif(TSLexer *l) {
 static bool ident_start(int c);
 static bool ident_continue(int c);
 static bool cast_followed_by_operand(TSLexer *l);
-static bool generic_followed_by_suffix(TSLexer *l);
+static bool type_arguments_end(TSLexer *l, const bool *valid);
 
 static bool type_argument_start(TSLexer *l) {
     while (true) {
@@ -209,15 +214,7 @@ static bool type_arguments_start(TSLexer *l, const bool *valid) {
             if (angles == 1) {
                 step(l);
                 if (l->lookahead == '=' || (l->lookahead == '>' && !closed_nested_type)) return false;
-                if (valid[GENERIC_TYPE_ARGUMENTS_START] && generic_followed_by_suffix(l)) {
-                    l->result_symbol = GENERIC_TYPE_ARGUMENTS_START;
-                    return true;
-                }
-                if (valid[CAST_TYPE_ARGUMENTS_START] && !cast_followed_by_operand(l)) {
-                    l->result_symbol = CAST_TYPE_ARGUMENTS_START;
-                    return true;
-                }
-                return false;
+                return type_arguments_end(l, valid);
             }
             angles--;
             closed_nested_type = true;
@@ -262,11 +259,37 @@ static bool cast_followed_by_operand(TSLexer *l) {
     return false;
 }
 
-static bool generic_followed_by_suffix(TSLexer *l) {
-    while (l->lookahead == ' ' || l->lookahead == '\t' ||
-           l->lookahead == '\n' || l->lookahead == '\r') step(l);
+static bool branch_after_layout(TSLexer *l) {
+    do {
+        spaces(l);
+        if (l->lookahead == '/' && !skip_line_comment(l)) return false;
+    } while (newline(l));
+    return branch(l);
+}
+
+static bool type_arguments_end(TSLexer *l, const bool *valid) {
+    bool generic = valid[GENERIC_TYPE_ARGUMENTS_START];
+    if (generic) {
+        while (l->lookahead == ' ' || l->lookahead == '\t' ||
+               l->lookahead == '\n' || l->lookahead == '\r') step(l);
+    } else {
+        spaces(l);
+    }
     int c = l->lookahead;
-    return c == '(' || c == ')' || c == '.' || c == '[' || c == '{' || c == '?';
+    if (c == 'e') {
+        // Every other identifier here can be an operand of a comparison.
+        if (!branch(l)) return false;
+        l->result_symbol = generic ? GENERIC_TYPE_ARGUMENTS_START : CAST_TYPE_ARGUMENTS_START;
+        return true;
+    }
+    if (generic && (c == '(' || c == ')' || c == '.' || c == '[' || c == '{' || c == '?' ||
+                    (c == '/' && branch_after_layout(l)))) {
+        l->result_symbol = GENERIC_TYPE_ARGUMENTS_START;
+        return true;
+    }
+    if (!valid[CAST_TYPE_ARGUMENTS_START] || (c != '/' && cast_followed_by_operand(l))) return false;
+    l->result_symbol = CAST_TYPE_ARGUMENTS_START;
+    return true;
 }
 
 static bool ident_continue(int c) {
@@ -350,8 +373,7 @@ bool tree_sitter_qq_external_scanner_scan(void *p, TSLexer *l, const bool *valid
     }
     if (!valid[NEWLINE] || !line) return false;
     l->mark_end(l);
-    next_line(l);
-    if (branch(l)) return false;
+    if (branch_after_layout(l)) return false;
     l->result_symbol = NEWLINE;
     return true;
 }

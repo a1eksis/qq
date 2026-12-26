@@ -166,6 +166,28 @@ pkg lower_place(w *LowerWalk, eid uint) uint uses alloc:
  if ex.kind==EK_INDEX { base=lower_place(w,ex.a); return if base==NO: NO else: proj_place(w,base,SC_PROJ_INDEX,ex.b,eid) }
  mk_root(w,SC_ROOT_TEMP,eid,0)
 
+pkg copy_projection(w *LowerWalk, eid,dst,src,place uint, take,returning bool) uses alloc mem:
+ is_sc=eid<w.sm.einfo.len && is_scalar_expr(w.sm,eid,w.sm.einfo[eid].ty)
+ usage=projection_use(w,eid,place,take,returning)
+ expr_op(w,SC_COPY,if is_sc: 1 else: 0,eid,dst,src,place,0,0,0,usage)
+
+// Read inline scalar storage without loading sibling fields of a copied record.
+pkg scalar_field_place(w *LowerWalk, eid uint) uint uses alloc:
+ sm=w.sm; ex=sm.ctx.exprs[eid]
+ if eid>=sm.einfo.len: return NO
+ field=sm.einfo[eid]
+ if field.rk!=RK_FIELD || field.ty>=sm.tys.len || !(sm.tys[field.ty].kind in K_BOOL,K_INT,K_FLOAT): return NO
+ parent=ex.a; depth=w.depth
+ while depth<512 && parent<sm.einfo.len && parent<sm.ctx.exprs.len:
+  base=sm.einfo[parent]; node=sm.ctx.exprs[parent]
+  if base.ty>=sm.tys.len || sm.tys[base.ty].kind!=K_STRUCT: return NO
+  if node.kind==EK_IDENT && base.rk==RK_LOCAL && local_root_kind(sm,w.cfg.fn_id,base.r1)==SC_ROOT_LOCAL && !is_move_ty(sm,base.ty):
+   w.cfg.cover_expr(EK_IDENT)
+   return lower_place(w,eid)
+  if node.kind!=EK_FIELD || base.rk!=RK_FIELD: return NO
+  parent=node.a; depth++
+ NO
+
 // Only inline projections retain the evaluated aggregate's cleanup root.
 pkg projected_owner(w *LowerWalk, eid, sp, val uint) uint uses alloc:
  if w.temp_drops.len==0 || eid>=w.sm.einfo.len || !is_owns_ty(w.sm,w.sm.einfo[eid].ty): return val

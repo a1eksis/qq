@@ -112,10 +112,10 @@ _expr(w *LowerWalk, eid uint, take bool=false, returning bool=false, callback bo
    expr_op(w,SC_COPY,0,eid,dst,src,src,0,0,0,usage)
    if eid<w.sm.einfo.len && w.sm.einfo[eid].rk==RK_FNVAL: expr_op(w,SC_CHECK_SEND,1,eid,NO,NO,NO,eid,0,0,0)
   EK_UNARY,EK_DEREF,EK_FIELD,EK_GENERIC_REF:
-   a=_expr(w,if k==EK_UNARY: ex.b else: ex.a,callback=k==EK_FIELD && (callback || callback_field(w.sm,eid))); pl=if k in EK_DEREF,EK_FIELD: lower_place(w,eid) else: NO
-   is_sc=eid<w.sm.einfo.len && is_scalar_expr(w.sm,eid,w.sm.einfo[eid].ty)
-   usage=projection_use(w,eid,pl,take,returning)
-   expr_op(w,SC_COPY,if is_sc: 1 else: 0,eid,dst,a,pl,0,0,0,usage)
+   selected=if k==EK_FIELD: scalar_field_place(w,eid) else: NO
+   a=if selected!=NO: selected else: _expr(w,if k==EK_UNARY: ex.b else: ex.a,callback=k==EK_FIELD && (callback || callback_field(w.sm,eid)))
+   pl=if selected!=NO: selected elif k in EK_DEREF,EK_FIELD: lower_place(w,eid) else: NO
+   copy_projection(w,eid,dst,a,pl,take,returning)
    if k in EK_FIELD,EK_GENERIC_REF && eid<w.sm.einfo.len && w.sm.einfo[eid].rk==RK_FNVAL: expr_op(w,SC_CHECK_SEND,1,eid,NO,NO,NO,eid,0,0,0)
   EK_BINARY:
    if ex.a in BO_LAND,BO_LOR:
@@ -142,9 +142,7 @@ _expr(w *LowerWalk, eid uint, take bool=false, returning bool=false, callback bo
   EK_CALL: dst=_call(w,eid)
   EK_INDEX:
    a=_expr(w,ex.a,callback=callback); b=_expr(w,ex.b)
-   is_sc=eid<w.sm.einfo.len && is_scalar_expr(w.sm,eid,w.sm.einfo[eid].ty)
-   usage=projection_use(w,eid,b,take,returning)
-   expr_op(w,SC_COPY,if is_sc: 1 else: 0,eid,dst,a,b,0,0,0,usage)
+   copy_projection(w,eid,dst,a,b,take,returning)
   EK_SLICE:
    a=_expr(w,ex.a); if ex.b!=NO { _= _expr(w,ex.b) }; if ex.c!=NO { _= _expr(w,ex.c) }
    sp=bind_temp(w,ex.a,a); expr_op(w,SC_BORROW,0,eid,dst,a,sp,ex.b,ex.c,0,1)

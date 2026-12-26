@@ -3,18 +3,12 @@ use super::*;
 use crate::ast::{FPart, GuardAction};
 use crate::check::stmt::IfParts;
 mod control;
+mod local_read;
 
 #[derive(Clone, Copy)]
 struct Tail { dst: u32, origin: Option<ExprId>, take: bool, returning: bool }
 
 impl<'a> Walker<'a> {
-    fn scalar(&self, id: ExprId) -> u8 {
-        (!matches!(self.c.expr_res.get(&id), Some(ExprRes::Fn(_) | ExprRes::FnVal(_)
-            | ExprRes::MethodCall { .. } | ExprRes::Builtin(_) | ExprRes::ExternFn(_)
-            | ExprRes::IfaceCall { .. } | ExprRes::Closure { .. }))
-            && matches!(self.c.types.get(self.c.ty_of(id)), Ty::Bool | Ty::Int { .. } | Ty::Float { .. } | Ty::Str | Ty::Bytes)) as u8
-    }
-
     pub(super) fn expr_value(&mut self, id: ExprId) -> u32 { self.input(id, false) }
 
     pub(super) fn input(&mut self, id: ExprId, take: bool) -> u32 { self.value(id, take, false, false) }
@@ -48,8 +42,9 @@ impl<'a> Walker<'a> {
             Expr::Unary { inner, .. } | Expr::Deref(inner) | Expr::Field { base: inner, .. }
             | Expr::GenericRef { base: inner, .. } => {
                 let recv = matches!(e, Expr::Field { .. }) && (callback || self.callback_field(id));
-                let a = self.value(inner, false, false, recv);
-                let p = if matches!(e, Expr::Deref(_) | Expr::Field { .. }) { self.place(id) } else { SC_NO };
+                let selected = if matches!(e, Expr::Field { .. }) { self.scalar_field(id, inner) } else { None };
+                let a = selected.unwrap_or_else(|| self.value(inner, false, false, recv));
+                let p = selected.unwrap_or_else(|| if matches!(e, Expr::Deref(_) | Expr::Field { .. }) { self.place(id) } else { SC_NO });
                 op(SC_COPY).sub(self.scalar(id)).data(dst, a, p)
             }
             Expr::Binary { op: bin, lhs, rhs } => {

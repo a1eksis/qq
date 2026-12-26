@@ -60,7 +60,7 @@ go_void<A>(f fn(A),arg A) sync.Thread!thread uses alloc sync:
  _start(&jb.slot) !thread { _discard(jb); fail thread }
 
 /// Submit a typed job to the pool. Rejection drops the argument and returns false.
-pool_submit<A>(p *sync.Pool,f fn(A),arg A) bool uses alloc sync:
+pool_submit<A>(p const *sync.Pool,f fn(A),arg A) bool uses alloc sync:
  jb=_void_job(f,arg)
  if trust { p.submit(_run_work,(&jb.slot) as uint) }: return true
  _discard(jb); false
@@ -72,7 +72,7 @@ pool_submit<A>(p *sync.Pool,f fn(A),arg A) bool uses alloc sync:
 /// Move a zero-argument task to a worker thread. Returns Thread for void or Future<R> for a result.
 !spawn<F>(task F) uses alloc sync: _spawn(|job| job(),task)?
 /// Submit a zero-argument task to the pool. Rejection drops the task and returns false.
-pool_spawn<F>(p *sync.Pool,task F) bool uses alloc sync: pool_submit(p,|job| job(),task)
+pool_spawn<F>(p const *sync.Pool,task F) bool uses alloc sync: pool_submit(p,|job| job(),task)
 
 /// Structured thread scope joining all spawned threads on `.wait()` or scope exit.
 struct Scope: threads vec.Vec<sync.Thread>
@@ -263,9 +263,8 @@ struct ForJob<C>: ctx C, f fn(uint,uint,const *C)
 /// Run the callback on `[lo, hi)` with a read-only pointer to the job context.
 ForJob<C>.run(lo,hi uint) uses mem sync { (f)(lo,hi,(&ctx) as const *C) }
 /// Parallel `[0, n)` loop over `p`.
-for_each<C>(p *sync.Pool,n uint,ctx C,f fn(uint,uint,const *C)) uses sync:
+for_each<C>(p const *sync.Pool,n uint,ctx C,f fn(uint,uint,const *C)) uses sync:
  if n==0: return
- if n==1||p.size()<=1 { (f)(0,n,(&ctx) as const *C); return }
  trust { jb=ForJob<C>{=ctx f}; sl=RangeSlot{w=&jb}; sync.par_for(p,n,_run_rwork,(&sl) as uint) }
 struct MapJob<T,R>: src const []T, dst []R, old []mem.Uninit<R>, f fn(T) R
 /// Compute each result and swap the old slot out before any destructor runs on the caller thread.
@@ -274,7 +273,7 @@ MapJob<T,R>.run(lo,hi uint) uses mem sync:
   v=(f)(src[i])
   if R.has_close { prev=_exchange(&dst[i],v); op=old; op[i].write(prev) }
   else: dst[i]=v
-_map_owned<T,R>(p *sync.Pool,src const []T,dst []R,f fn(T) R) uses sync:
+_map_owned<T,R>(p const *sync.Pool,src const []T,dst []R,f fn(T) R) uses sync:
  old mem.Uninit<R>[16]; off=0
  while off<dst.len:
   rem=dst.len-off; n=if rem>16: 16 else: rem
@@ -283,7 +282,7 @@ _map_owned<T,R>(p *sync.Pool,src const []T,dst []R,f fn(T) R) uses sync:
   off+=n
 
 /// Map a read-only source into an equally sized destination. Pass each input by value. Input elements must be copyable.
-map<T,R>(p *sync.Pool,src const []T,dst []R,f fn(T) R) uses sync:
+map<T,R>(p const *sync.Pool,src const []T,dst []R,f fn(T) R) uses sync:
  assert(src.len==dst.len)
  if src.len==0: return
  // Swap old values out before dropping so no slot is ever dropped in place before replacement.
@@ -306,7 +305,7 @@ RedJob<C>.run(lo,hi uint) uses mem sync:
   v=(f)(a,b,(&ctx) as const *C); slots[c].v=v
 
 /// Deterministic cache-line-padded parallel reduction over `[0, n)`.
-reduce<C>(p *sync.Pool,n uint,ctx C,chunk_fn fn(uint,uint,const *C) uint,comb fn(uint,uint) uint,init uint) uint uses sync:
+reduce<C>(p const *sync.Pool,n uint,ctx C,chunk_fn fn(uint,uint,const *C) uint,comb fn(uint,uint) uint,init uint) uint uses sync:
  if n==0: return init
  nw=p.size(); chunks=if nw>=16: 64 else: nw*4
  if chunks>n: chunks=n
@@ -327,11 +326,13 @@ JoinBox<A,R>.exec() uses alloc mem sync:
 
 _replace<R>(dst *R,val R) { if R.has_close { _old=_exchange(dst,val) } else { *dst=val } }
 
-_join_uninit<A,B,R1,R2>(p *sync.Pool,f1 fn(A) R1,a1 A,f2 fn(B) R2,a2 B,r1 *mem.Uninit<R1>,r2 *mem.Uninit<R2>) uses alloc sync:
- if p.is_closing() { r1.write(f1(a1)); r2.write(f2(a2)); return }
+_join_uninit<A,B,R1,R2>(p const *sync.Pool,f1 fn(A) R1,a1 A,f2 fn(B) R2,a2 B,r1 *mem.Uninit<R1>,r2 *mem.Uninit<R2>) uses alloc sync:
+ st,ok=p.enter_state()
+ if !ok { r1.write(f1(a1)); r2.write(f2(a2)); return }
  jb=trust { alloc(JoinBox<A,R1>.size) as *JoinBox<A,R1> }
- jb.rc=sync.atomic(2); jb.state=sync.atomic(0); jb.waiter=sync.atomic(0); trust { jb.pool=p.state }; jb.f=f1; jb.arg.write(a1); jb.slot.w=jb
- trust { p.try_submit(_run_work,(&jb.slot) as uint) } else { a=jb.arg.take_live(); trust { free(jb) }; r1.write(f1(a)); r2.write(f2(a2)); return }
+ jb.rc=sync.atomic(2); jb.state=sync.atomic(0); jb.waiter=sync.atomic(0); trust { jb.pool=st as *sync.PoolState }; jb.f=f1; jb.arg.write(a1); jb.slot.w=jb
+ queued=trust { p.try_submit(_run_work,(&jb.slot) as uint) }; p.leave_state()
+ if !queued { a=jb.arg.take_live(); trust { free(jb) }; r1.write(f1(a)); r2.write(f2(a2)); return }
  r2.write(f2(a2))
  if jb.state.cas(0,1)==0 { r1.write(f1(jb.arg.take_live())) }
  else:
@@ -341,15 +342,14 @@ _join_uninit<A,B,R1,R2>(p *sync.Pool,f1 fn(A) R1,a1 A,f2 fn(B) R2,a2 B,r1 *mem.U
  if jb.rc.sub(1)==1: trust { free(jb) }
 
 /// Deadlock-free work-stealing fork-join on `p`.
-join2<A,B,R1,R2>(p *sync.Pool,f1 fn(A) R1,a1 A,f2 fn(B) R2,a2 B,r1 *R1,r2 *R2) uses alloc sync:
+join2<A,B,R1,R2>(p const *sync.Pool,f1 fn(A) R1,a1 A,f2 fn(B) R2,a2 B,r1 *R1,r2 *R2) uses alloc sync:
  v1,v2=join(p,f1,a1,f2,a2); _replace(r1,v1); _replace(r2,v2)
 
 /// Tuple-returning deadlock-free fork-join.
-join<A,B,R1,R2>(p *sync.Pool,f1 fn(A) R1,a1 A,f2 fn(B) R2,a2 B) (R1,R2) uses alloc sync:
+join<A,B,R1,R2>(p const *sync.Pool,f1 fn(A) R1,a1 A,f2 fn(B) R2,a2 B) (R1,R2) uses alloc sync:
  r1=mem.uninit<R1>(); r2=mem.uninit<R2>()
  _join_uninit(p,f1,a1,f2,a2,&r1,&r2)
  (r1.take_live(),r2.take_live())
-
 struct AddArg: lk SharedLock<uint>, n uint
 struct SumCtx: scale uint
 struct RpcReq: x uint, reply OneShot<uint>
@@ -380,12 +380,12 @@ test "par go, Scope, Locked, Shared, SharedLock, OneShot, map, reduce, join2":
  map(&p,input,mapped[..],|x| shared(x))
  assert(old.strong_count()==1 && mapped[0].get()==1 && mapped[1].get()==2)
  tot=reduce(&p,100,SumCtx{scale=2},|lo,hi,c| { s=0; for i in lo..hi { s+=(i+1)*c.scale }; s },|a,b| a+b,0)
- r1,r2=join(&p,|x| x*x,9,|y| y*y,11); assert(tot==10100&&r1==81&&r2==121)
+ r1,r2=join(&p,|x| x*x,9,|y| y*y,11); assert(tot==10100&&r1==81&&r2==121); p.close()
 
 struct FibArg: p_raw,n uint
 _pfib(a FibArg) uint uses alloc sync:
  if a.n<=1: return a.n
- p=trust { a.p_raw as *sync.Pool }
+ p=trust { a.p_raw as const *sync.Pool }
  x,y=join(p,_pfib,FibArg{p_raw=a.p_raw n=a.n-1},_pfib,FibArg{p_raw=a.p_raw n=a.n-2})
  x+y
 _drop_os(os OneShot<uint>) uses alloc io sync { sleep_ns(2_000_000) }
@@ -395,7 +395,7 @@ _take_once(os OneShot<Shared<uint>>) uint uses sync:
  os.close(); 0
 
 test "par recursive join2, OneShot close wakeup, chunk overflow":
- p1=sync.pool_new(1)?; assert(_pfib(FibArg{p_raw=(&p1) as uint n=12})==144); p1.wait()
+ p1=sync.pool_new(1)?; assert(_pfib(FibArg{p_raw=(&p1) as uint n=12})==144); p1.wait(); p1.close()
  p2=sync.pool_new(2)?; assert(_pfib(FibArg{p_raw=(&p2) as uint n=12})==144); p2.wait()
  os1=oneshot<uint>(); t1=go_void(_drop_os,os1.clone())?
  if _=os1.recv(): assert(false)
@@ -410,7 +410,7 @@ test "par recursive join2, OneShot close wakeup, chunk overflow":
   prev=0
   for c..64 { lo,hi=_chunk_bounds(big,64,c); assert(lo==prev&&hi>lo); prev=hi }
   assert(prev==big)
- assert(reduce(&p2,1<<62,SumCtx{scale=1},|lo,hi,_c| hi-lo,|a,b| a+b,0)==(1<<62))
+ assert(reduce(&p2,1<<62,SumCtx{scale=1},|lo,hi,_c| hi-lo,|a,b| a+b,0)==(1<<62)); p2.close()
 
 _read_share(v Shared<uint>,seen SharedLock<uint>):
  move || { g=seen.lock(); g.set(g.get()+v.get()) }
@@ -452,11 +452,12 @@ test "par closes discarded owners once":
  gate=oneshot<uint>(); assert(pool_submit(&p,|g OneShot<uint>| { _=g.recv() },gate.clone()))
  if true { _w=join(&p,_echo_share,s.clone(),_echo_share,a.clone()) }
  gate.cancel(); p.wait(); assert(s.strong_count()==1&&a.strong_count()==1)
- trust { p.state.jobs.shutdown() }
+ st,ok=p.enter_state(); assert(ok); trust { st.jobs.shutdown() }; p.leave_state()
  assert(!pool_spawn(&p,_read_share(s.clone(),seen.clone())))
  assert(seen.get()==9&&seen.strong_count()==1&&s.strong_count()==1)
  if true { _k=join(&p,_echo_share,s.clone(),_echo_share,a.clone()) }
  assert(s.strong_count()==1&&a.strong_count()==1)
+ p.close()
 
 test "OneShot competing receivers transfer a sent owner once":
  for i..32:

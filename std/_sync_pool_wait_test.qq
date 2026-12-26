@@ -1,0 +1,41 @@
+import std/par
+import std/sync
+import std/time
+
+struct _RangeGate: started,gate,done,par_done sync.Atomic
+struct _RangeArg: p *sync.Pool, n uint, state *_RangeGate, early,wait_done sync.Atomic
+
+_pool_gated_range(lo,hi uint,ctx const *uint) uses mem sync:
+ s=trust { (*ctx) as *_RangeGate }
+ _=s.started.inc()
+ while s.gate.load()==0: _=0
+ _=s.done.add(hi-lo)
+
+_pool_par_call(raw uint) uses mem sync:
+ a=trust { raw as *_RangeArg }
+ par.for_each(a.p,a.n,a.state as uint,_pool_gated_range)
+ a.state.par_done.store(1)
+
+_pool_wait_call(raw uint) uses mem sync:
+ a=trust { raw as *_RangeArg }
+ a.p.wait()
+ if a.state.done.load()!=a.n: a.early.store(1)
+ a.wait_done.store(1)
+
+test "Pool.wait covers admitted par_for fast paths":
+ for mode in [0,1,2]:
+  workers=if mode==1: 1 else: 2
+  p=sync.pool_new(workers)?
+  n=if mode==0: 1 else: if mode==1: 8 else: 2
+  s=_RangeGate{started=sync.atomic(0) gate=sync.atomic(0) done=sync.atomic(0) par_done=sync.atomic(0)}
+  a=_RangeArg{p=&p n=n state=&s early=sync.atomic(0) wait_done=sync.atomic(0)}
+  tp=sync.spawn(_pool_par_call,(&a) as uint)?
+  while s.started.load()==0: _=0
+  tw=sync.spawn(_pool_wait_call,(&a) as uint) !_ { s.gate.store(1); fail thread }
+  st,ok=p.enter_state(); assert(ok); start=time.now()
+  while st.waiters.load()==0&&a.wait_done.load()==0&&start.elapsed().ns<1_000_000_000: time.sleep_ms(1)
+  registered=st.waiters.load()>0; p.leave_state()
+  s.gate.store(1)
+  _=tp.join(); _=tw.join()
+  assert(registered&&a.early.load()==0&&s.done.load()==n&&s.par_done.load()==1)
+  p.close()

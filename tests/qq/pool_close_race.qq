@@ -1,0 +1,39 @@
+import std/sync
+
+struct _PoolGate: started,gate,done sync.Atomic
+struct _CloseArg: p *sync.Pool, started,done sync.Atomic
+
+_pool_block_job(raw uint) uses mem sync:
+ g=trust { raw as *_PoolGate }
+ _=g.started.inc()
+ while g.gate.load()==0: _=0
+ _=g.done.inc()
+
+_pool_close_call(raw uint) uses mem sync:
+ a=trust { raw as *_CloseArg }
+ a.started.store(1)
+ a.p.close(); a.done.store(1)
+
+_pool_size(p const *sync.Pool) uint: p.size()
+
+test "Pool.close waits for a concurrent close caller":
+ p=sync.pool_new(1)?
+ g=_PoolGate{started=sync.atomic(0) gate=sync.atomic(0) done=sync.atomic(0)}
+ assert(p.submit(_pool_block_job,(&g) as uint))
+ while g.started.load()==0: _=0
+ owner_arg=_CloseArg{p=&p started=sync.atomic(0) done=sync.atomic(0)}
+ owner=sync.spawn(_pool_close_call,(&owner_arg) as uint) !_ { g.gate.store(1); fail thread }
+ while !p.is_closing(): _=0
+ a0=_CloseArg{p=&p started=sync.atomic(0) done=sync.atomic(0)}
+ f0=sync.spawn(_pool_close_call,(&a0) as uint) !_ { g.gate.store(1); fail thread }
+ while a0.started.load()==0: _=0
+ assert(owner_arg.done.load()==0&&a0.done.load()==0&&_pool_size(&p)==1)
+ g.gate.store(1)
+ _=owner.join(); _=f0.join()
+ assert(g.done.load()==1&&owner_arg.done.load()==1&&a0.done.load()==1&&_pool_size(&p)==1)
+
+test "Pool zero value operations are inert":
+ p=sync.Pool{}
+ assert(p.size()==0&&!p.is_closing())
+ assert(!p.submit(_pool_block_job,0)&&!p.try_submit(_pool_block_job,0))
+ p.wake_all(); p.wait(); p.close()

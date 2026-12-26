@@ -1,0 +1,82 @@
+import std/sync
+import std/time
+
+struct _PoolBlockArg: started,gate *sync.Atomic
+struct _PoolSubmitArg: p *sync.Pool,result *sync.Atomic
+struct _PoolCloseArg: p *sync.Pool,done *sync.Atomic
+struct _PoolFlagArg: p *sync.Pool,flag,wait_set,done *sync.Atomic
+_pool_close_probe_job(raw uint) uses mem sync:
+ a=trust { raw as *_PoolBlockArg }; a.started.store(1)
+ while a.gate.load()==0: _=0
+_pool_close_probe_noop(raw uint): _=raw
+_pool_close_probe_submit(raw uint) uses mem sync:
+ a=trust { raw as *_PoolSubmitArg }
+ a.result.store(if a.p.submit(_pool_close_probe_noop,0): 2 else: 1)
+_pool_close_probe_close(raw uint) uses mem sync:
+ a=trust { raw as *_PoolCloseArg }; a.p.close(); a.done.store(1)
+_pool_close_probe_wait_flag(raw uint) uses mem sync:
+ a=trust { raw as *_PoolFlagArg }; a.p.wait_flag(a.flag,1,a.wait_set)
+ a.done.store(if a.flag.load()==1: 1 else: 2)
+
+test "Pool.close wakes a submit blocked on a full queue":
+ p=sync.pool_new(1)?
+ started=sync.atomic(0); gate=sync.atomic(0)
+ submitted=sync.atomic(0); closed=sync.atomic(0)
+ ba=_PoolBlockArg{started=&started gate=&gate}
+ assert(p.submit(_pool_close_probe_job,(&ba) as uint))
+ while started.load()==0: _=0
+ for _..16: assert(p.try_submit(_pool_close_probe_noop,0))
+ sa=_PoolSubmitArg{p=&p result=&submitted}
+ ts=sync.spawn(_pool_close_probe_submit,(&sa) as uint) !_ { gate.store(1); fail thread }
+ st,ok=p.enter_state(); assert(ok); start=time.now()
+ while st.jobs.wait_full.load()==0&&start.elapsed().ns<1_000_000_000: time.sleep_ms(1)
+ blocked=st.jobs.wait_full.load()>0; p.leave_state()
+ ca=_PoolCloseArg{p=&p done=&closed}
+ tc=sync.spawn(_pool_close_probe_close,(&ca) as uint) !_ { gate.store(1); fail thread }
+ start=time.now()
+ while submitted.load()==0&&start.elapsed().ns<1_000_000_000: time.sleep_ms(1)
+ rejected_while_blocked=submitted.load()==1&&closed.load()==0
+ gate.store(1); _=ts.join(); _=tc.join()
+ assert(blocked&&rejected_while_blocked&&closed.load()==1)
+
+test "Pool.close releases wait_flag callers":
+ p=sync.pool_new(1)?; flag=sync.atomic(0); wait_set=sync.atomic(0)
+ wait_done=sync.atomic(0); close_done=sync.atomic(0)
+ wa=_PoolFlagArg{p=&p flag=&flag wait_set=&wait_set done=&wait_done}
+ wt=sync.spawn(_pool_close_probe_wait_flag,(&wa) as uint)?
+ while wait_set.load()==0: _=0
+ // Acquiring the mutex proves the waiter released it inside the condition wait.
+ st,ok=p.enter_state(); assert(ok); st.pmu.lock(); st.pmu.unlock()
+ ca=_PoolCloseArg{p=&p done=&close_done}
+ ct=sync.spawn(_pool_close_probe_close,(&ca) as uint) !_ { flag.store(1); st.wake_all(); p.leave_state(); fail thread }
+ while !p.is_closing(): _=0
+ start=time.now()
+ while st.waiters.load()>0&&start.elapsed().ns<1_000_000_000: time.sleep_ms(1)
+ detached=st.waiters.load()==0
+ if !detached { flag.store(1); st.wake_all() }
+ p.leave_state()
+ start=time.now()
+ while close_done.load()==0&&start.elapsed().ns<1_000_000_000: time.sleep_ms(1)
+ closed_before_flag=close_done.load()==1&&wait_done.load()==0
+ flag.store(1)
+ _=wt.join(); _=ct.join()
+ assert(detached&&closed_before_flag&&wait_done.load()==1)
+
+
+test "Pool rejects new references while close waits for an admitted caller":
+ p=sync.pool_new(1)?; closed=sync.atomic(0)
+ old,ok=p.enter_state(); assert(ok&&old.threads.len==1)
+ a=_PoolCloseArg{p=&p done=&closed}
+ ct=sync.spawn(_pool_close_probe_close,(&a) as uint) !_ { p.leave_state(); fail thread }
+ start=time.now()
+ while !p.is_closing()&&start.elapsed().ns<1_000_000_000: time.sleep_ms(1)
+ sealed=p.is_closing()
+ rejected,entered=p.enter_state()
+ null_result=(trust { rejected as uint })==0
+ if entered: p.leave_state()
+ start=time.now()
+ while closed.load()==0&&start.elapsed().ns<20_000_000: time.sleep_ms(1)
+ closed_on_lost_ref=closed.load()==1
+ waited=!closed_on_lost_ref
+ p.leave_state(); _=ct.join()
+ assert(sealed&&!entered&&null_result&&waited&&closed.load()==1)

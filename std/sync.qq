@@ -3,34 +3,35 @@
 import std/vec; import std/sync_pool; import std/mem; import std/cell
 
 const _CLOSED_BIT=0x8000_0000_0000_0000
+const _POOL_DONE_BIT=0x4000_0000_0000_0000
+const _POOL_VALID_BIT=0x1000_0000_0000_0000
+const _POOL_REFS=0x0fff_ffff_ffff_ffff
 const _NO_MASK=0xffff_ffff_ffff_ffff
-
 _aload(p *uint) uint uses sync: trust { atomic_load(p) }
 
-_gate_enter(g *Atomic) bool uses sync:
+_gate_enter(g const *Atomic) bool uses sync:
  while true:
   cur=g.load()
   if (cur&_CLOSED_BIT)!=0: return false
   if g.cas(cur,cur+1)==cur: return true
 
-_gate_seal(g *Atomic) uses sync:
+_gate_seal(g const *Atomic) uses sync:
  while true:
   cur=g.load()
   if (cur&_CLOSED_BIT)!=0: return
   if g.cas(cur,cur|_CLOSED_BIT)==cur: return
 
-_gate_leave_locked(g *Atomic,cv *Cond) uses sync:
+_gate_leave_locked(g const *Atomic,cv *Cond) uses sync:
  prev=g.sub(1)
  if (prev&_CLOSED_BIT)!=0&&(prev&(~_CLOSED_BIT))==1: cv.broadcast()
 
-_gate_leave(g *Atomic,mu *Mutex,cv *Cond) uses sync:
+_gate_leave(g const *Atomic,mu *Mutex,cv *Cond) uses sync:
  while true:
   cur=g.load()
   if (cur&_CLOSED_BIT)!=0 { mu.lock(); _gate_leave_locked(g,cv); mu.unlock(); return }
   if g.cas(cur,cur-1)==cur: return
 
 struct Atomic: _v cell.SyncCell<uint>
-
 /// Creates an atomic unsigned integer initialized to `v`.
 atomic(v uint) Atomic: Atomic{_v=trust { cell.sync_cell(v) }}
 /// Reads the current value atomically.
@@ -51,7 +52,6 @@ Atomic.inc() uint uses sync: add(1)
 Atomic.dec() uint uses sync: sub(1)
 
 struct SpinLock: state Atomic
-
 /// Creates an unlocked spin lock.
 spinlock() SpinLock: SpinLock{state=atomic(0)}
 /// Spins until the caller acquires the lock.
@@ -377,116 +377,122 @@ Chan<T>.close() uses alloc sync:
  mu.unlock(); not_empty.close(); not_full.close(); mu.close()
 
 struct Job: f fn(uint), arg uint
-
-/// Owning worker pool. Moving the handle leaves the worker state at a stable address.
-struct Pool: state *PoolState
-
+/// Pool calls share a stable close gate. Keep the handle alive during calls.
+struct Pool: _state *PoolState, _life Atomic, _workers uint
 struct PoolState:
  jobs Chan<Job>
  threads vec.Vec<Thread>
  pending Atomic
  _pa byte[56]
- active,waiters,closing_f Atomic
- nworkers,par_head uint
+ waiters,closing_f Atomic
+ par_head uint
  pmu Mutex
  pcv Cond
-
 pkg PoolState.wake_waiters() uses sync:
  if waiters.load()>0: wake_all()
-
-/// The thread ABI carries the live pool address in its raw integer argument.
+pkg PoolState.finish_pending() uses sync:
+ if pending.sub(1)==1: wake_waiters()
+// Count pending before publishing work so waiters cannot miss it.
+pkg PoolState.begin_work() bool uses sync:
+ if closing_f.load()!=0: return false
+ _=pending.inc()
+ true
+pkg PoolState.end_work() uses sync: finish_pending()
+PoolState._wait_cv() uses sync: trust { cond_wait(pcv.h,pmu.h) }
+PoolState._wake_locked() uses sync { pcv.broadcast() }
+PoolState._begin_close() uses sync { _=closing_f.cas(0,1); jobs.shutdown() }
 _pool_worker(raw uint) uses mem sync:
  p=trust { raw as *PoolState }
  while p.jobs.recv() as j:
-  j.f(j.arg)
-  if p.pending.sub(1)==1: p.wake_waiters()
-
-/// Owns the workers until scope exit. Pass `&p` to `par_for` and `std/par` helpers.
+  j.f(j.arg); p.finish_pending()
+/// Owns the worker threads until close. Pass `&p` to parallel helpers.
 pool_new(workers uint) Pool!thread uses alloc io sync:
  nw=if workers==0: cpu_count() else: workers
  if nw==0: nw=1
  if nw>4096: nw=4096
  qcap=1<<(64-clz(nw*16-1))
- state=PoolState{jobs=chan<Job>(qcap) threads=vec.with_cap<Thread>(nw) pending=atomic(0) active=atomic(0) waiters=atomic(0) closing_f=atomic(0) nworkers=nw pmu=mutex() pcv=cond()}
+ state=PoolState{jobs=chan<Job>(qcap) threads=vec.with_cap<Thread>(nw) pending=atomic(0) waiters=atomic(0) closing_f=atomic(0) pmu=mutex() pcv=cond()}
  p=trust { ptr=alloc(PoolState.size) as *PoolState; *ptr=state; ptr }
  for _..nw:
   th=trust { spawn(_pool_worker,p as uint) !_ { p._close(); fail thread } }
   p.threads.push(th)
- Pool{state=p}
-
-Pool._st() *PoolState { assert((state as uint)!=0); state }
-/// Returns the number of worker threads in the pool.
-Pool.size() uint: _st().nworkers
-/// Reports whether the pool has begun shutting down.
-Pool.is_closing() bool uses sync: _st().closing_f.load()!=0
-/// Wakes all threads waiting on the pool's condition variable.
+ Pool{_state=p _life=atomic(_POOL_VALID_BIT) _workers=nw}
+/// Returns the configured worker count, including after close.
+Pool.size() uint: _workers
+/// Reports whether closing has started, including after close completes.
+Pool.is_closing() bool uses sync:
+ (_life.load()&_CLOSED_BIT)!=0
+// Allow short close races to finish before sleeping.
+_pool_poll(a const *Atomic,mask,want uint) uses sync:
+ for _..64: if (a.load()&mask)==want: return
+ while (a.load()&mask)!=want: sleep_ns(1000)
 PoolState.wake_all() uses sync { pmu.lock(); pcv.broadcast(); pmu.unlock() }
 /// Wakes pool waiters so they can recheck their conditions.
-Pool.wake_all() uses sync { p=_st(); if !p.begin_submit() { return }; p.pmu.lock(); p.pcv.broadcast(); p._leave_locked(); p.pmu.unlock() }
-pkg PoolState.begin_submit() bool uses sync: _gate_enter(&active)
-pkg PoolState.end_submit() uses sync: _gate_leave(&active,&pmu,&pcv)
-PoolState._leave_locked() uses sync { if (active.sub(1)&(~_CLOSED_BIT))==1: pcv.broadcast() }
-
-/// Sets `wait_set` to 1, then waits for `flag.load() == want`. Wake waiters with `wake_all()`.
+Pool.wake_all() uses sync:
+ p,ok=enter_state(); if !ok: return
+ p.wake_all(); leave_state()
+/// Sets `wait_set` to one, then waits for `flag.load() == want`. Wake it with `wake_all()`.
+/// Once closing begins, polls the flag without retaining pool state.
 Pool.wait_flag(flag *Atomic,want uint,wait_set *Atomic) uses sync:
- assert((state as uint)!=0); p=state
- if !p.begin_submit():
-  wait_set.store(1)
-  while flag.load()!=want: _=0
-  return
- p.pmu.lock(); _=p.waiters.inc(); wait_set.store(1)
- while flag.load()!=want: p.pcv.wait(&p.pmu)
- _=p.waiters.dec(); p._leave_locked(); p.pmu.unlock()
+ p,ok=enter_state()
+ if !ok { wait_set.store(1); _pool_poll(flag,_NO_MASK,want); return }
+ p.pmu.lock(); _=p.waiters.inc(); wait_set.store(1); poll=false
+ while flag.load()!=want:
+  if (_life.load()&_CLOSED_BIT)!=0 { poll=true; break }
+  p._wait_cv()
+ _=p.waiters.dec(); p._wake_locked(); p.pmu.unlock(); leave_state()
+ if poll: _pool_poll(flag,_NO_MASK,want)
 
-PoolState._sub(f fn(uint),arg uint,blk bool) bool uses mem sync:
- if !begin_submit(): return false
- _=pending.inc()
- ok=jobs._send(Job{=f arg},blk)
- if !ok&&pending.sub(1)==1: wake_waiters()
- end_submit(); ok
 /// Queues `f(arg)`, waiting for space. Returns false if the pool is closing.
-Pool.submit(f fn(uint),arg uint) bool uses mem sync: _st()._sub(f,arg,true)
-/// Queues `f(arg)` without waiting for space. Returns false on a full queue or closing pool.
-Pool.try_submit(f fn(uint),arg uint) bool uses mem sync: _st()._sub(f,arg,false)
-
-/// Waits for all pending jobs. A worker waiting on its own pool would wait for itself.
+Pool.submit(f fn(uint),arg uint) bool uses mem sync:
+ p,ok=enter_state(); if !ok: return false
+ if !p.begin_work() { leave_state(); return false }
+ ok=p.jobs._send(Job{=f arg},true); if !ok: p.finish_pending()
+ leave_state(); ok
+/// Queues `f(arg)` without waiting. Returns false if full or closing.
+Pool.try_submit(f fn(uint),arg uint) bool uses mem sync:
+ p,ok=enter_state(); if !ok: return false
+ if !p.begin_work() { leave_state(); return false }
+ ok=p.jobs._send(Job{=f arg},false); if !ok: p.finish_pending()
+ leave_state(); ok
+/// Waits for pending work. Calling from work on the same pool can deadlock.
 Pool.wait() uses sync:
- assert((state as uint)!=0); p=state
- if !p.begin_submit(): return
- if p.pending.load()>0:
-  p.pmu.lock(); _=p.waiters.inc()
-  while p.pending.load()>0: p.pcv.wait(&p.pmu)
-  _=p.waiters.dec(); p._leave_locked(); p.pmu.unlock(); return
- p.end_submit()
+ p,ok=enter_state()
+ if !ok { if (_life.load()&_POOL_VALID_BIT)!=0: _pool_poll(&_life,_POOL_DONE_BIT,_POOL_DONE_BIT); return }
+ if p.pending.load()==0 { leave_state(); return }
+ p.pmu.lock(); _=p.waiters.inc()
+ while p.pending.load()>0: p._wait_cv()
+ _=p.waiters.dec(); p._wake_locked()
+ p.pmu.unlock(); leave_state()
 
-/// Stops submissions, waits for jobs and waiters, joins the workers and frees the pool.
+pkg Pool.enter_state() (const *PoolState,bool) uses sync:
+ while true { cur=_life.load(); if (cur&_POOL_VALID_BIT)==0||(cur&_CLOSED_BIT)!=0: return (trust { 0 as const *PoolState },false); if _life.cas(cur,cur+1)==cur: break }
+ (_state as const *PoolState,true)
+pkg Pool.leave_state() uses sync: _=_life.sub(1)
+PoolState._finish_close() uses alloc sync:
+ pmu.lock(); _=waiters.inc()
+ while pending.load()>0||waiters.load()>1: _wait_cv()
+ _=waiters.dec(); pmu.unlock(); threads.close(); jobs.close(); pcv.close(); pmu.close()
+ trust { free(self as *byte) }
+PoolState._close() uses alloc sync { _begin_close(); _finish_close() }
+
+/// Stops submissions, drains jobs, joins workers, and frees pool state.
+/// Concurrent and repeated close calls wait for the winning close.
+/// Calling from work on the same pool can deadlock.
 Pool.close() uses alloc sync:
- if state as uint==0: return
- state._close()
- trust { state=0 as *PoolState }
+ if (_life.load()&_POOL_VALID_BIT)==0: return
+ while true:
+  cur=_life.load(); if (cur&_CLOSED_BIT)!=0 { _pool_poll(&_life,_POOL_DONE_BIT,_POOL_DONE_BIT); return }
+  if _life.cas(cur,cur|_CLOSED_BIT)==cur: break
+ p=_state; p._begin_close(); p.pmu.lock(); p.pcv.broadcast(); p.pmu.unlock()
+ _pool_poll(&_life,_POOL_REFS,0)
+ p=trust { _state as *PoolState }; p._finish_close(); _state=trust { 0 as *PoolState }; _life.store(_CLOSED_BIT|_POOL_DONE_BIT)
 
-PoolState._close() uses alloc sync:
- closing_f.store(1); pmu.lock(); _gate_seal(&active); _=waiters.inc()
- while (active.load()&(~_CLOSED_BIT))>0||pending.load()>0||waiters.load()>1: pcv.wait(&pmu)
- _=waiters.dec(); pmu.unlock(); jobs.shutdown(); threads.close()
- jobs.close(); pcv.close(); pmu.close(); trust { free(self as *byte) }
-
-struct ParState:
- next Atomic
- _p byte[56]
- helpers Atomic
- n,chunk,nchunks,ctx,rem_claims,link uint
- f fn(uint,uint,uint)
-
-/// Splits `[0, n)` dynamically across `p` (zero heap allocation, nesting-safe).
-par_for(p *Pool,n uint,f fn(uint,uint,uint),ctx uint) uses mem sync:
- assert((p.state as uint)!=0)
- if n>0: sync_pool.run(p.state,n,f,ctx)
-
-struct _DropProbe: count uint
-_DropProbe.close() uses mem: trust { (count as *uint)[0]+=1 }
-test "sync Chan closes rejected and unread values once":
- n=0; p=(&n) as uint; q=chan<_DropProbe>(2)
- assert(q.send(_DropProbe{count=p})&&q.try_send(_DropProbe{count=p})&&n==0&&!q.try_send(_DropProbe{count=p})&&n==1)
- q.shutdown(); assert(!q.send(_DropProbe{count=p})&&n==2&&!q.try_send(_DropProbe{count=p})&&n==3)
- v=q.recv() else trap(); assert(n==3); v.close(); assert(n==4); q.close(); assert(n==5)
+/// Splits `[0, n)` dynamically across `p`, with synchronous fallback after close.
+par_for(p const *Pool,n uint,f fn(uint,uint,uint),ctx uint) uses mem sync:
+ if n==0: return
+ st,ok=p.enter_state()
+ if !ok { f(0,n,ctx); return }
+ if !st.begin_work() { p.leave_state(); f(0,n,ctx); return }
+ sync_pool.run(trust { st as *PoolState },n,p._workers,f,ctx)
+ p.leave_state()

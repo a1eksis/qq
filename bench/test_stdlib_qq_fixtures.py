@@ -21,6 +21,22 @@ EXPECTED = Counter({
     (FILES[0], "keyed integer maps disperse keys colliding under public fast hashing"): 1,
     (FILES[1], "SOA RNAME can point to MNAME in a questionless one-record response"): 1,
 })
+POOL_FILES = (
+    "tests/qq/pool_close_race.qq",
+    "tests/qq/pool_wait_sealed.qq",
+    "tests/qq/sync_chan_close.qq",
+)
+POOL_INTERNAL_FILES = ("std/_sync_pool_lifecycle_test.qq", "std/_sync_pool_wait_test.qq")
+POOL_EXPECTED = Counter({
+    (POOL_FILES[0], "Pool.close waits for a concurrent close caller"): 1,
+    (POOL_FILES[0], "Pool zero value operations are inert"): 1,
+    (POOL_FILES[1], "Pool.wait after close seal still waits for pending work"): 1,
+    (POOL_FILES[2], "Chan closes rejected and unread values once"): 1,
+    (POOL_INTERNAL_FILES[0], "Pool.close wakes a submit blocked on a full queue"): 1,
+    (POOL_INTERNAL_FILES[0], "Pool.close releases wait_flag callers"): 1,
+    (POOL_INTERNAL_FILES[0], "Pool rejects new references while close waits for an admitted caller"): 1,
+    (POOL_INTERNAL_FILES[1], "Pool.wait covers admitted par_for fast paths"): 1,
+})
 HTTP_FILE = "tests/qq/http_head_transfer_encoding.qq"
 HTTP_EXPECTED = Counter({
     (HTTP_FILE, "HEAD and 304 validate transfer coding without content"): 1,
@@ -61,10 +77,11 @@ def main() -> int:
     parser.add_argument("--qqc", type=Path, default=ROOT / "target" / "release" / "qqc")
     args = parser.parse_args()
     base = (FILES, EXPECTED)
-    with_http = (FILES + (HTTP_FILE,), EXPECTED + HTTP_EXPECTED)
+    pool = (FILES + POOL_FILES + POOL_INTERNAL_FILES, EXPECTED + POOL_EXPECTED)
+    with_http = (pool[0] + (HTTP_FILE,), pool[1] + HTTP_EXPECTED)
     runs = ((args.qqc, "interp", False, *base),
             (args.qqc, "native", False, *with_http),
-            (args.qq, "interp", True, *base),
+            (args.qq, "interp", True, *pool),
             (args.qq, "x86_64-linux", False, *with_http))
     for compiler, target, strict, files, expected in runs:
         check(compiler, target, strict, files, expected)

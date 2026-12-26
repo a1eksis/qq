@@ -1,0 +1,35 @@
+import std/sync
+
+struct _PoolWaitGate: started,gate,done sync.Atomic
+struct _PoolWaitArg: p *sync.Pool, started,done sync.Atomic
+
+_pool_wait_block_job(raw uint) uses mem sync:
+ g=trust { raw as *_PoolWaitGate }
+ _=g.started.inc()
+ while g.gate.load()==0: _=0
+ _=g.done.inc()
+
+_pool_wait_close(raw uint) uses mem sync:
+ a=trust { raw as *_PoolWaitArg }
+ a.p.close(); a.done.store(1)
+
+_pool_wait_after_seal(raw uint) uses mem sync:
+ a=trust { raw as *_PoolWaitArg }
+ a.started.store(1)
+ a.p.wait(); a.done.store(1)
+
+test "Pool.wait after close seal still waits for pending work":
+ p=sync.pool_new(1)?
+ g=_PoolWaitGate{started=sync.atomic(0) gate=sync.atomic(0) done=sync.atomic(0)}
+ assert(p.submit(_pool_wait_block_job,(&g) as uint))
+ while g.started.load()==0: _=0
+ c=_PoolWaitArg{p=&p started=sync.atomic(0) done=sync.atomic(0)}
+ closer=sync.spawn(_pool_wait_close,(&c) as uint) !_ { g.gate.store(1); fail thread }
+ while !p.is_closing(): _=0
+ w=_PoolWaitArg{p=&p started=sync.atomic(0) done=sync.atomic(0)}
+ waiter=sync.spawn(_pool_wait_after_seal,(&w) as uint) !_ { g.gate.store(1); fail thread }
+ while w.started.load()==0: _=0
+ assert(w.done.load()==0&&c.done.load()==0)
+ g.gate.store(1)
+ _=waiter.join(); _=closer.join()
+ assert(g.done.load()==1&&w.done.load()==1&&c.done.load()==1)

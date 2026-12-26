@@ -213,9 +213,9 @@ H2Conn.send_timeout(cfg *H2Config,r *H2Req,max_body uint,timeout_ms int) H2Resp!
  // A zero peer limit pauses new streams. Control frames still use this request's deadline and budget.
  while _paused:
   f=_next_frame(&nf,dl)?
-  _control(0,&conn_win,&stream_win,&f,&goaway,dl)?
+  _control(0,&conn_win,&stream_win,true,&f,&goaway,dl)?
   if f.ftype==FT_GOAWAY { goaway_last=goaway as word; got_goaway=true; fail badh2 }
- if _peer_has_hdr_limit&&h2_hdr.req_list_size(r.method,r.authority,r.scheme,r.path,&r.hdrs)>_peer_max_hdr_list { dead=false; fail limit }; if _resize { hpack.enc_int(&pay,5,0x20,_peer_table as uint); _resize=false }
+ if _peer_has_hdr_limit&&h2_hdr.req_list_size(r.method,r.authority,r.scheme,r.path,&r.hdrs)>_peer_max_hdr_list { peer_conn_win=conn_win as word; dead=false; fail limit }; if _resize { hpack.enc_int(&pay,5,0x20,_peer_table as uint); _resize=false }
  _emit_headers(&pay,cfg,r)
  mfu=peer_max_frame as uint; plen=pay.len-9
  next_sid=(sid as uint+2) as word
@@ -263,7 +263,7 @@ H2Conn.send_timeout(cfg *H2Config,r *H2Req,max_body uint,timeout_ms int) H2Resp!
    if f.ftype==FT_HEADERS&&got_hdr&&resp.status in 204,304: fail badh2
    _proc_hdr(sid,max_hl,r.method,&f,&hblk,&in_hdr,&hdr_es,&got_end,&got_hdr,&has_cl,&cl_val,&interim,&cont_n,&resp)?
   else:
-   _control(sid,&conn_win,&stream_win,&f,&goaway,dl)?
+   _control(sid,&conn_win,&stream_win,bo<r.body.len,&f,&goaway,dl)?
    if f.ftype==FT_GOAWAY { goaway_last=goaway as word; got_goaway=true; if (sid as uint)>goaway: fail badh2 }
    reset=f.ftype==FT_RST&&f.sid==sid
   if credit>0&&(got_end||reset||credit>=batch) { _send_winupd(&c,sid,credit,got_end||reset,dl)?; credit=0 }
@@ -281,7 +281,7 @@ H2Conn._next_frame(n *uint,dl uint) Frame!net|badh2|limit uses alloc io net:
  read_frame_deadline(&c,local_max_frame as uint,dl) !eof: fail badh2
 
 // sid is zero while waiting to open the next stream.
-H2Conn._control(sid word,conn_win,stream_win *int,f *Frame,goaway *uint,dl uint)!net|badh2 uses alloc io net:
+H2Conn._control(sid word,conn_win,stream_win *int,track_stream_window bool,f *Frame,goaway *uint,dl uint)!net|badh2 uses alloc io net:
  ps=f.payload.as_str()
  if f.ftype==FT_SETTINGS:
   f.sid==0 else badh2
@@ -294,7 +294,7 @@ H2Conn._control(sid word,conn_win,stream_win *int,f *Frame,goaway *uint,dl uint)
    while o<=ps.len&&ps.len-o>=6:
     id=((ps[o] as uint)<<8)|(ps[o+1] as uint); val=read_u32_be(ps,o+2); o+=6
     if (id==SET_PUSH&&val!=0)||(id==SET_NO_RFC7540&&val>1)||(id==SET_INIT_WIN&&val>_MAX_WIN): fail badh2
-    if id==SET_INIT_WIN { delta=(val as int)-(peer_init_win as int); if *stream_win+delta>(_MAX_WIN as int): fail badh2; *stream_win+=delta; peer_init_win=val as word }
+    if id==SET_INIT_WIN { delta=(val as int)-(peer_init_win as int); if track_stream_window { if *stream_win+delta>(_MAX_WIN as int): fail badh2; *stream_win+=delta }; peer_init_win=val as word }
     elif id==SET_MAX_STREAMS: _paused=val==0
     // This static encoder only needs to signal the smallest pending reduction.
     elif id==SET_HDR_TBL&&val<_peer_table { _peer_table=val as word; _resize=true }
@@ -306,7 +306,7 @@ H2Conn._control(sid word,conn_win,stream_win *int,f *Frame,goaway *uint,dl uint)
   ps.len==4 else badh2
   inc=read_u32_be(ps,0)&_MAX_WIN; inc!=0 else badh2
   if f.sid==0 { if (inc as int)>(_MAX_WIN as int)-*conn_win: fail badh2; *conn_win+=inc as int }
-  elif f.sid==sid { if (inc as int)>(_MAX_WIN as int)-*stream_win: fail badh2; *stream_win+=inc as int }
+  elif f.sid==sid { if track_stream_window { if (inc as int)>(_MAX_WIN as int)-*stream_win: fail badh2; *stream_win+=inc as int } }
   else { f.sid<next_sid&&(f.sid&1)!=0 else badh2 }
  elif f.ftype==FT_PRIORITY:
   f.sid!=0&&ps.len==5&&(read_u32_be(ps,0)&_MAX_WIN)!=(f.sid as uint) else badh2
@@ -435,8 +435,8 @@ test "h2 RFC 9113 adversarial framing, window overflow, and continuation flood":
  assert(_h2_reject(FT_SETTINGS,0,0,"\x00\x05\x00\x00\x3f\xff",false)&&_h2_reject(FT_SETTINGS,0,0,"\x00\x05\x01\x00\x00\x00",false))
  assert(_h2_reject(FT_PUSH_PROMISE,0,1,"\x00\x00\x00\x02",false)&&_h2_reject(FT_PING,0,1,"12345678",false)&&_h2_reject(FT_PING,0,0,"1234",false))
  assert(_h2_reject(FT_WINUPD,0,0,"\x80\x00\x00\x00",false)&&_h2_reject(FT_WINUPD,0,3,"\x00\x00\x00\x01",false)&&_h2_reject(FT_RST,0,1,"12",false)&&_h2_reject(FT_RST,0,3,"\x00\x00\x00\x00",false))
- // Connection & stream WINDOW_UPDATE overflow > 0x7fffffff.
- assert(_h2_reject(FT_WINUPD,0,0,"\x7f\xff\xff\xff",false)&&_h2_reject(FT_WINUPD,0,1,"\x7f\xff\xff\xff",false))
+ // Connection WINDOW_UPDATE overflow > 0x7fffffff.
+ assert(_h2_reject(FT_WINUPD,0,0,"\x7f\xff\xff\xff",false))
  assert(_h2_reject(FT_PRIORITY,0,0,"12345",false)&&_h2_reject(FT_PRIORITY,0,1,"\x00\x00\x00\x01\x10",false)&&_h2_reject(FT_HEADERS,FL_PRIORITY|FL_END_HEADERS,1,"\x00\x00\x00\x01\x10",false))
  assert(_h2_reject(FT_HEADERS,FL_PADDED|FL_END_HEADERS,1,"\x01",false)&&_h2_reject(FT_GOAWAY,0,1,"12345678",false)&&_h2_reject(FT_GOAWAY,0,0,"1234",false)&&_h2_reject(FT_CONT,FL_END_HEADERS,1,"",false))
  eh byte=FL_END_HEADERS|FL_END_STREAM

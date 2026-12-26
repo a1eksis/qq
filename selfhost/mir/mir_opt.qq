@@ -1,6 +1,6 @@
 /// Local value numbering, sparse liveness through edge arguments and
 /// check elimination. Both inputs and outputs pass the same verifier.
-import ast.*; import mir_ir.*; import mir_replay.*; import std/vec; import std/map
+import mir_constants; import ast.*; import mir_ir.*; import mir_replay.*; import std/vec; import std/map
 
 _same(a,b Inst) bool: a.op==b.op && a.ty==b.ty && a.x==b.x && a.y==b.y
 
@@ -72,19 +72,31 @@ _rewrite(src const *Mir,live const []bool) Mir uses alloc:
  dst=Mir{result=src.result}
  use ids=vec.zeros<uint>(src.code.len)
  use table=map.u64_new_fast()
- for b in src.blocks:
-  block=dst.start()
-  for id in b.first..b.end:
+ use flow=if live.len==0: mir_constants.solve(src) else: mir_constants.Flow{}
+ for j..(if flow.order.len==0: src.blocks.len else: flow.order.len):
+  i=if flow.order.len==0: j else: flow.order[j]
+  b=src.blocks[i]; block=dst.start()
+  for id in b.first..b.first+b.params:
+   if live.len==0 || live[id]: ids[id]=dst.param(src.code[id].ty)
+  // Rebind constant live-ins after the last parameter. Sparse liveness
+  // removes the unused parameters and their incoming edges on pass two.
+  if flow.order.len!=0:
+   for id in b.first..b.first+b.params:
+    if bits=flow.literal(id):
+     ids[id]=_number(&dst,&table,Inst{op=LIT ty=src.code[id].ty x=bits})
+  for id in b.first+b.params..b.end:
    if live.len!=0 && !live[id]: continue
    v=src.code[id]; n=arity(v.op); v.proof=CHECKED
-   if v.op==PARAM: v.x=0
    if n>0: v.x=ids[v.x]
    if n>1: v.y=ids[v.y]
    ids[id]=if live.len==0: _number(&dst,&table,v) else: dst.add(v)
-  t=b.term
+  t=flow.exit(i,b.term)
   if t.kind!=JUMP: t.value=ids[t.value]
   if t.kind!=RET: t.yes=_edge(src,&dst,t.yes,ids[..],live)
   if t.kind==BRANCH: t.no=_edge(src,&dst,t.no,ids[..],live)
+  if flow.order.len!=0:
+   if t.kind!=RET: t.yes.target=flow.rank[t.yes.target]-1
+   if t.kind==BRANCH: t.no.target=flow.rank[t.no.target]-1
   dst.blocks[block].term=t
  dst
 

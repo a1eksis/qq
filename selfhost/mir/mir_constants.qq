@@ -1,0 +1,108 @@
+/// Sparse conditional constant propagation on the closed SSA graph.
+/// A value can change twice, from unseen to constant to varying. An
+/// executable arm stays executable even if its condition later varies.
+import mir_ir.*; import std/vec
+
+_ONE=1; _MANY=2
+struct Value: state byte, bits uint
+struct Use: dst, next uint
+
+pkg struct Flow:
+ order, rank, arms Vec<uint>
+ values Vec<Value>
+
+Flow.close() uses alloc:
+ order.close(); rank.close(); arms.close(); values.close()
+
+pkg Flow.literal(id uint) ?uint:
+ if values.len!=0 && values[id].state==_ONE: return values[id].bits
+ none
+
+pkg Flow.exit(i uint,t Exit) Exit:
+ if arms.len==0 || t.kind!=BRANCH || arms[i]==3: return t
+ Exit{kind=JUMP yes=if arms[i]==1: t.yes else: t.no}
+
+struct Solver:
+ f *Flow
+ heads, work Vec<uint>
+ uses_of Vec<Use>
+
+Solver.close() uses alloc { heads.close(); work.close(); uses_of.close() }
+
+Solver._merge(id uint,new Value) uses alloc:
+ old=f.values[id]
+ if new.state==0 || old.state==_MANY: return
+ if old.state==_ONE && new.state==_ONE && old.bits==new.bits: return
+ f.values[id]=if old.state==0: new else: Value{state=_MANY}
+ work.push(id)
+
+Solver._use(id,dst uint) uses alloc:
+ if f.values[id].state==_MANY: return
+ uses_of.push(Use{=dst next=heads[id]})
+ heads[id]=uses_of.len
+
+Solver._compute(id uint,v Inst) uses alloc:
+ x=f.values[v.x]; y=f.values[v.y]
+ if x.state==0 || y.state==0: return
+ if x.state==_ONE && y.state==_ONE:
+  if bits=eval(v.op,x.bits,y.bits):
+   _merge(id,Value{state=_ONE =bits})
+   return
+ // Division by zero leaves the original trapping operation in place.
+ _merge(id,Value{state=_MANY})
+
+// Discovery order keeps a forward incoming edge for every surviving
+// block, even if its original forward predecessor became unreachable.
+Solver._enable(m const *Mir,i uint) uses alloc:
+ t=m.blocks[i].term
+ for arm..edges(t):
+  bit=1<<arm
+  if (f.arms[i]&bit)!=0: continue
+  if t.kind==BRANCH:
+   c=f.values[t.value]
+   if c.state==0 || (c.state==_ONE && c.bits==arm): continue
+  f.arms[i]|=bit
+  e=edge_at(t,arm)
+  if f.rank[e.target]==0:
+   f.order.push(e.target); f.rank[e.target]=f.order.len
+  for j..e.count:
+   arg=m.args[e.first+j]; dest=m.blocks[e.target].first+j
+   _use(arg,dest)
+   v=f.values[arg]; _merge(dest,v)
+
+Solver._enter(m const *Mir,i uint) uses alloc:
+ b=m.blocks[i]
+ for id in b.first..b.end:
+  v=m.code[id]
+  if binary(v.op):
+   _use(v.x,id); _use(v.y,id); _compute(id,v)
+  elif v.op==LIT: _merge(id,Value{state=_ONE bits=v.x})
+  elif v.op!=PARAM || i==0: _merge(id,Value{state=_MANY})
+ if b.term.kind==BRANCH: _use(b.term.value,m.code.len+i)
+ _enable(m,i)
+
+Solver._revisit(m const *Mir,id uint) uses alloc:
+ link=heads[id]
+ while link!=0:
+  u=uses_of[link-1]; link=u.next
+  if u.dst>=m.code.len: _enable(m,u.dst-m.code.len)
+  elif m.code[u.dst].op==PARAM:
+   v=f.values[id]; _merge(u.dst,v)
+  else: _compute(u.dst,m.code[u.dst])
+
+pkg solve(m const *Mir) Flow uses alloc:
+ n=m.blocks.len
+ if n<2: return Flow{}
+ f=Flow{rank=vec.zeros<uint>(n) arms=vec.zeros<uint>(n) values=vec.filled<Value>(m.code.len,Value{})}
+ f.order.push(0); f.rank[0]=1
+ use s=Solver{f=&f heads=vec.zeros<uint>(m.code.len)}
+ next=0
+ while next<f.order.len || s.work.len!=0:
+  if next<f.order.len:
+   i=f.order[next]; next++
+   s._enter(m,i)
+  elif id=s.work.pop(): s._revisit(m,id)
+ // A missing branch fact cannot justify removing either arm.
+ for i in f.order:
+  if m.blocks[i].term.kind==BRANCH && f.arms[i]==0: return Flow{}
+ f

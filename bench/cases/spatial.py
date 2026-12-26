@@ -165,6 +165,16 @@ main() uses alloc io:
  print_u(v[0])
 """,
     ),
+    *(Case(
+        "s11_vec_" + method + "_oob", "spatial", "run", "trap:0x05",
+        """import std/vec
+main() uses alloc io:
+ v=vec.with_cap<uint>(8)
+ v.push(7)
+ i=v.len+(args_len()>>30)
+ print_u(*v.""" + method + """(i))
+""", profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True,
+    ) for method in ("ref", "ref_mut")),
     Case(
         "s11_vec_get_oob", "spatial", "run", "trap:0x01",
         """import std/vec

@@ -401,21 +401,54 @@ f() uint uses alloc:
 ]
 
 CASES += [
-    Case("vec_at_" + name, "temporal", "check", expected,
+    Case("vec_" + method + "_" + name, "temporal", "check", expected,
          """import std/vec
 peek(v *vec.Vec<uint>) uint uses alloc:
- p=v.at(0) else return 4
+ p=v.""" + method + "(0)" + (" else return 4" if method == "at" else "") + """
  """ + action + """
  *p
 """, selfhost_strict=True)
-    for name, action, expected in (
-        ("read", "_=v.len", "pass"),
-        ("const", "*p=3", "err:E114"),
-        ("growth", "v.push(9)", "err:E130"),
-        ("reserve", "v.reserve(10)", "err:E130"),
-        ("pop", "_=v.pop()", "err:E130"),
-        ("retain", "v.retain(|x| *x==0)", "err:E130"),
+    for method, name, action, expected in (
+        ("at", "read", "_=v.len", "pass"),
+        ("at", "const", "*p=3", "err:E114"),
+        ("at", "growth", "v.push(9)", "err:E130"),
+        ("at", "reserve", "v.reserve(10)", "err:E130"),
+        ("at", "pop", "_=v.pop()", "err:E130"),
+        ("at", "retain", "v.retain(|x| *x==0)", "err:E130"),
+        ("ref", "const", "*p=3", "err:E114"),
+        ("ref", "growth", "v.push(9)", "err:E130"),
+        ("ref_mut", "pop", "_=v.pop()", "err:E130"),
     )
+]
+
+CASES += [
+    Case("vec_ref_owner", "temporal", "run", "pass",
+         """import std/vec
+mut counter uint
+struct Mark: n uint
+Mark.close() uses state: counter+=n
+struct Unit {}
+Unit.close() uses state: counter+=1
+
+main() uses alloc panic state:
+ v=vec.new<Mark>()
+ v.push(Mark{3})
+ assert(v.ref(0).n==3)
+ p=v.ref_mut(0)
+ p.n+=4
+ assert(v.ref(0).n==7 && counter==0)
+ v.close()
+ assert(counter==7)
+ empty=vec.new<Unit>()
+ empty.push(Unit{})
+ assert((empty.ref(0) as uint)!=0 && (empty.ref_mut(0) as uint)!=0)
+ empty.close()
+ assert(counter==8)
+""", profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True),
+    Case("vec_ref_mut_const_receiver", "temporal", "check", "err:E114",
+         """import std/vec
+bad(v const *vec.Vec<uint>) *uint: v.ref_mut(0)
+""", selfhost_strict=True),
 ]
 
 CASES += [

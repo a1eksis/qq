@@ -206,9 +206,10 @@ def check_near_guard(cmd):
 
 
 def check_probe_shape(binary, target, symbol):
+    llvm_tools = ("llvm-objdump", "llvm-objdump-20", "llvm-objdump-19", "llvm-objdump-18", "llvm-objdump-17")
     tools = {
-        "aarch64-linux": ("aarch64-linux-gnu-objdump", "llvm-objdump", "objdump"),
-        "riscv64-linux": ("riscv64-linux-gnu-objdump", "llvm-objdump", "objdump"),
+        "aarch64-linux": ("aarch64-linux-gnu-objdump", *llvm_tools, "objdump"),
+        "riscv64-linux": ("riscv64-linux-gnu-objdump", *llvm_tools, "objdump"),
     }
     tool = next((shutil.which(name) for name in tools[target] if shutil.which(name)), None)
     if tool is None:

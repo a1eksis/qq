@@ -1,7 +1,45 @@
 from . import Case, ALL_RT_INTERP_PROFILES, NAT_O3_PROFILES
 from .fields import deep_field, deep_types
 
+_BRANCH_FORMS = """choose_stmt(value uint) uint:
+ if value==0:
+  return 2
+ elif value==1:
+  return 5
+ 9
+choose_expr(value uint) uint:
+ x = if value==0: 2 elif value==1: 5 else: 9
+ x
+"""
+
 CASES = [
+    Case(
+        "else_if_diagnostic", "cap", "check", "err:E010",
+        _BRANCH_FORMS.replace("elif", "else if"),
+        min_count=2, selfhost_strict=True,
+        must_contain=(
+            ":4:7: error[E010]: write 'elif' for this branch",
+            ":8:26: error[E010]: write 'elif' for this branch",
+        ),
+        must_not_contain_re=r"(?s)(?:error\[E010\].*?){3}",
+    ),
+    Case(
+        "branch_diagnostic_repairs", "cap", "run", "pass",
+        _BRANCH_FORMS + """choose_nested(value uint) uint:
+ if value==0:
+  return 2
+ else:
+  if value==1: return 5
+  return 9
+guarded(value bool) uint:
+ if true: value else return 9
+ 7
+main():
+ for x,e in [2,5,9]:
+  assert(choose_stmt(x)==e && choose_expr(x)==e && choose_nested(x)==e)
+ assert(guarded(true)==7 && guarded(false)==9)
+""", profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True,
+    ),
     # LF at byte 255 refills the lexer. Losing the dedent silently skips n+=2.
     Case(
         "lexer_refill_dedent", "cap", "run", "pass",

@@ -128,11 +128,11 @@ _opt_ret_val(p *Parser) uint:
  if p.at_stmt_end() || (p.peek_kind(0) in TK_COMMA, TK_RPAREN, TK_RBRACK, TK_ELSE, TK_ELIF): return NO
  parse_bound_value(p)
 
+_else_if_at(p *Parser, i uint) bool: i+1<p.toks.len && p.toks[i].kind==TK_ELSE && p.toks[i+1].kind==TK_IF && p.toks[i].line==p.toks[i+1].line
 _guard_else(p *Parser) bool:
  if !p.at(TK_ELSE): return false
  k = p.peek_kind(1)
- k != TK_COLON && !(p.in_inline_if && k == TK_LBRACE) && p.eat(TK_ELSE)
-
+ k != TK_COLON && !(p.in_inline_if && (k==TK_LBRACE || _else_if_at(p,p.pos))) && p.eat(TK_ELSE)
 _if_terms(p *Parser, id uint) bool:
  d = p.ctx.ifs[id]
  if d.eb_n == 0 || !_blk_terms(p, d.th_s, d.th_n) || !_blk_terms(p, d.eb_s, d.eb_n): return false
@@ -338,8 +338,8 @@ parse_if_data(p *Parser, val_block bool = false) uint uses alloc mem io:
    while j < tl && (p.toks.ptr[j].kind == TK_NL || p.toks.ptr[j].kind == TK_SEMI): j++
   if j >= tl: break
   kj = p.toks.ptr[j].kind
-  if kj == TK_ELIF:
-   p.pos = j + 1
+  if kj == TK_ELIF || _else_if_at(p,j):
+   p.pos = j + 1; if kj==TK_ELSE { p.perr("write 'elif' for this branch", "E010"); p.pos++ }
    sub=p.enter_sub(false); ec=pcond.parse_cond(p); p.leave_sub(sub)
    if !val_block: phead.control_block_colon(p)
    bd = parse_block_in(p, val_block, true)

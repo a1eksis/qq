@@ -85,10 +85,10 @@ impl Parser<'_> {
         let stop = self.at_stmt_end() || matches!(self.cur().kind, TokKind::Comma | TokKind::RParen | TokKind::RBrack | TokKind::Else | TokKind::Elif);
         (!stop).then(|| self.parse_bound_value())
     }
-
+    fn at_else_if(&self) -> bool { self.at(&TokKind::Else) && self.peek(1).kind == TokKind::If && !self.peek(1).nl_before }
     fn eat_guard_else(&mut self) -> bool {
         self.at(&TokKind::Else) && self.peek(1).kind != TokKind::Colon
-            && !(self.in_inline_if() && self.peek(1).kind == TokKind::LBrace) && self.eat(&TokKind::Else)
+            && !(self.in_inline_if() && (self.peek(1).kind == TokKind::LBrace || self.at_else_if())) && self.eat(&TokKind::Else)
     }
 
     fn at_val_tail(&self) -> bool {
@@ -234,9 +234,9 @@ impl Parser<'_> {
         let (mut elifs, mut else_body) = (Vec::new(), Vec::new());
         loop {
             if nested && self.pos > 0 && self.tokens[self.pos - 1].kind == TokKind::Dedent { break; }
-            let saved = self.save();
-            if !nested { self.skip_nl(); }
-            if self.eat(&TokKind::Elif) {
+            let saved = self.save(); if !nested { self.skip_nl(); }
+            let typo = self.at_else_if(); if typo || self.eat(&TokKind::Elif) {
+                if typo { self.bump(); let sp = self.bump().span; self.diags.error("E010", sp, "write 'elif' for this branch"); }
                 let (b, c) = self.with_delim(false, false, Self::parse_cond_maybe_bind);
                 elifs.push((b, c, body(self, TokKind::Elif)));
             } else if self.eat(&TokKind::Else) {

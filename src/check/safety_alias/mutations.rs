@@ -24,9 +24,9 @@ impl MutationWalk<'_, '_> {
             Expr::Trust { body, .. } => self.block(body),
             Expr::Call { callee, args, .. } => {
                 let res = ck.expr_res.get(&id);
-                let is_close = args.is_empty() && matches!(arena.get_expr(*callee).0, Expr::Field { name, .. } if name == "close");
                 match res {
                     Some(ExprRes::MethodCall { recv, func }) => {
+                        let is_close = ck.is_receiver_cleanup(arena.get_expr(*callee).0, args, res);
                         let is_arena = !sum.closes_slot(*func, 0) && !sum.arena_mutates_slot(*func, 0) && !ck.in_ar_place(arena, &sum.is_ar, *recv) && (sum.fn_ret_arena[func.0 as usize] & 1 != 0);
                         if is_close || (sum.mutates_receiver(*func) && !is_arena) {
                             let scalar_cur = !is_close && sum.scalar_receiver(*func) && ck.expr_ty.get(recv.0 as usize).is_some_and(|&t| !matches!(ck.types.get(t), Ty::Ptr { .. }));

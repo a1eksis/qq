@@ -6,6 +6,16 @@ pub(super) fn borrowed_cleanup_msg(name: &str) -> String {
 }
 
 impl Checker<'_> {
+    // An omitted default argument still makes this an ordinary receiver call.
+    pub(super) fn is_receiver_cleanup(&self, callee: &Expr, args: &[CallArg], res: Option<&ExprRes>) -> bool {
+        if !args.is_empty() || !matches!(callee, Expr::Field { name, .. } if name == "close") { return false; }
+        match res {
+            Some(ExprRes::MethodCall { func, .. }) => self.fns[func.0 as usize].params.is_empty(),
+            Some(ExprRes::IfaceCall { iface, method, .. }) => self.types.ifaces[iface.0 as usize].methods[*method].params.is_empty(),
+            _ => false,
+        }
+    }
+
     // Dropping inline buffers and resetting borrowed fields never reads a stale view.
     fn shallow_close(&self, arena: &Arena, sid: StructId, sum: &SafetySummaries) -> bool {
         let Some(fid) = self.method_map[sid.0 as usize].get("close") else { return false };

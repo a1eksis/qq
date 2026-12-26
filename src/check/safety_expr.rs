@@ -234,17 +234,13 @@ impl Checker<'_> {
             self.check_shared_lock_callback(arena, id, *f, args, sum, sc);
         }
         match res.as_ref() {
-            Some(ExprRes::MethodCall { recv, func }) if args.is_empty()
-                && matches!(ce, Expr::Field { name, .. } if name == "close") =>
-            {
+            Some(ExprRes::MethodCall { recv, func }) if self.is_receiver_cleanup(ce, args, res.as_ref()) => {
                 self.close_explicit(arena, id, *recv, sum, sc, st);
                 self.invalidate_globals(sc, st, sum.globals.fn_mut_mask(*func), None, id.0 | (1 << 30), span);
-                if self.fns[func.0 as usize].params.is_empty() { self.note_param_close(*recv, sc, st); }
+                self.note_param_close(*recv, sc, st);
                 return false;
             }
-            Some(ExprRes::IfaceCall { recv, iface, method }) if args.is_empty()
-                && matches!(ce, Expr::Field { name, .. } if name == "close") =>
-            {
+            Some(ExprRes::IfaceCall { recv, iface, method }) if self.is_receiver_cleanup(ce, args, res.as_ref()) => {
                 self.close_explicit(arena, id, *recv, sum, sc, st);
                 self.invalidate_globals(sc, st, sum.globals.iface_mut_mask(*iface, *method), None, id.0 | (1 << 30), span);
                 return false;

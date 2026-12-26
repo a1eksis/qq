@@ -49,9 +49,10 @@ impl Checker<'_> {
 
     fn defer_call(&self, arena: &Arena, id: ExprId, sum: &SafetySummaries, mut add: impl FnMut(ExprId)) {
         let Expr::Call { callee, args, .. } = arena.get_expr(id).0 else { return };
-        let f = match self.expr_res.get(&id) {
+        let res = self.expr_res.get(&id);
+        let f = match res {
             Some(ExprRes::MethodCall { recv, .. } | ExprRes::IfaceCall { recv, .. })
-                if args.is_empty() && matches!(arena.get_expr(*callee).0, Expr::Field { name, .. } if name == "close")
+                if self.is_receiver_cleanup(arena.get_expr(*callee).0, args, res)
                 => return add(*recv),
             Some(ExprRes::Builtin(Builtin::Rt(RuntimeFn::Free) | Builtin::DropVal(Some(_)))) if args.len() == 1
                 => return add(peel_casts(arena, args[0].value)),

@@ -125,7 +125,7 @@ impl Checker<'_> {
     fn validation_call(&mut self, arena: &Arena, id: ExprId, callee: ExprId, args: &[CallArg], vc: &mut ValidationCtx<'_>) -> bool {
         let res = self.expr_res.get(&id).cloned();
         if matches!(res, Some(ExprRes::TypeSize(_) | ExprRes::TypeAlign(_))) { return true; }
-        let is_close = args.is_empty() && matches!(arena.get_expr(callee).0, Expr::Field { name, .. } if name == "close");
+        let is_close = self.is_receiver_cleanup(arena.get_expr(callee).0, args, res.as_ref());
         let early = is_close || matches!(res, Some(ExprRes::PushFStr { .. }));
         if early { self.validation_receiver_policy(arena, id, res.as_ref(), vc, is_close); }
         let builtin = matches!(res, Some(ExprRes::Builtin(_) | ExprRes::PushFStr { .. }));

@@ -1406,4 +1406,42 @@ main() uses alloc:
  for _..20: s.a.push("ZZZZZZZZZZZZZZZZ")
  _ = y.len
 """, selfhost_strict=True),
+
+    Case("default_close_const_read", "temporal", "check", "pass", """struct Item: n uint
+Item.close(marker uint=0) uint: n+marker
+add(a uint,b const *uint) uint: a+*b
+check(p const *Item) uint: add(p.close(),&p.n)+p.close(marker=2)
+""", selfhost_strict=True),
+
+    Case("default_close_const_write", "temporal", "check", "err:E114", """struct Item: n uint
+Item.close(marker uint=0): n=marker
+omitted(p const *Item): p.close()
+explicit(p const *Item): p.close(marker=2)
+""", min_count=2, selfhost_strict=True),
+
+    Case("default_close_preserves_cleanup", "temporal", "run", "pass", """mut dropped uint=0
+mut observed uint=0
+struct Leaf: n uint
+Leaf.close() uses state: dropped+=n
+struct Holder: leaf Leaf
+Holder.close(marker uint=0) uint: marker
+owner() uint uses state:
+ h=Holder{Leaf{17}}
+ assert(h.close()==0)
+ assert(h.close(marker=4)==4)
+ h.leaf.n
+struct Item: n uint
+Item.close(marker uint=1) uses state: observed=n+marker
+rebind() uses state:
+ a=Item{3}
+ b=Item{7}
+ p=&a
+ defer p.close()
+ p=&b
+main() int uses state:
+ if owner()!=17 || dropped!=17: return 1
+ rebind()
+ if observed!=8: return 2
+ 0
+""", profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True),
 ]

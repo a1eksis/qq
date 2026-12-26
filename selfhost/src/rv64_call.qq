@@ -41,6 +41,28 @@ _clear_sret_tmp(g *RGen, off, ty uint) uses alloc:
  if n <= inline_bytes(g): emit_zero_fp(g, off, n)
  elif n <= 64 { fp_addr(g, T3, off); o = 0; while o < n { g.a.sd(ZERO, T3, o as int); o += 8 } }
 
+_descriptor_arg_slot(g *RGen, av, pt uint) uint:
+ ei = g.sm.einfo[av]
+ if ei.ty != pt || !(g.sm.tys[pt].kind in K_STR,K_BYTES,K_SLICE): return 0
+ if g.sm.ctx.exprs[av].kind != EK_IDENT || ei.rk != RK_LOCAL || g.loc_reg[ei.r1] != 0: return 0
+ if drop_plan.expr_acts(g.sm, av).1 != 0 || drop_plan.has_temp(g.sm, av): return 0
+ off = g.loc_off[ei.r1]
+ if off == 0: 0 else: SLOT_ADDR | off
+
+_descriptor_suffix(g *RGen, ex Expr, ei ExprInfo, f FnInfo) uint:
+ i = ex.ival
+ if !g.release || g.is_raw || g.a.bt.active: return i
+ // The callee copies descriptor arguments on entry. A caller slot can stay
+ // live until then only across argument evaluations that cannot change it.
+ while i > 0:
+  ai = i - 1; av = g.sm.ctx.cargs[ex.d + ai].val
+  pt = g.sm.fparams[f.par_s + g.sm.arg_slot(ei.ord_s, ei.ord_n, ai)].ty
+  if _descriptor_arg_slot(g, av, pt) == 0:
+   k = g.sm.ctx.exprs[av].kind
+   if !(k in EK_IDENT,EK_INT,EK_CHAR,EK_BOOL,EK_FLOAT) || !rv_reg.can_simple(g, av, pt): break
+  i = ai
+ i
+
 _eval_arg_slot(g *RGen, av, pt uint) uint:
  if pt != NO && !is_scalar(g.sm, pt) { at = alloc_tmp_ty(g, pt); if g.a.rv64 && (g.sm.ty_size(pt) & 7) != 0 { _clear_sret_tmp(g, at, pt) }; rv64_expr.emit_coerce(g, av, pt, at); return SLOT_ADDR | at }
  aex = g.sm.ctx.exprs[av]
@@ -104,7 +126,12 @@ _emit_fn_call(g *RGen, ex Expr, ei, ci ExprInfo, dst uint):
    rs = alloc_tmp(g, 8, 8); ld_self(g, A0); st_w_fp(g, A0, rs); slots.push(rs)
  ab = slots.len
  for _..f.par_n: slots.push(SLOT_IMM)
- for ai..ex.ival { pi = g.sm.arg_slot(ei.ord_s, ei.ord_n, ai); slots[ab + pi] = _eval_arg_slot(g, g.sm.ctx.cargs[ex.d + ai].val, g.sm.fparams[f.par_s + pi].ty) }
+ forward = _descriptor_suffix(g, ex, ei, f)
+ for ai..ex.ival:
+  pi = g.sm.arg_slot(ei.ord_s, ei.ord_n, ai); av = g.sm.ctx.cargs[ex.d + ai].val
+  pt = g.sm.fparams[f.par_s + pi].ty
+  slot = if ai >= forward: _descriptor_arg_slot(g, av, pt) else: 0
+  slots[ab + pi] = if slot != 0: slot else: _eval_arg_slot(g, av, pt)
  dispatch_slots(g, slots.as_slice(), false, 0, FX_FN, fid)
  if hs: fp_addr(g, A0, sret_d)
 

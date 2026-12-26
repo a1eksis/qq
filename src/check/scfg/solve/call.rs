@@ -153,7 +153,7 @@ fn store_edge(c: &Checked, cfg: &Scfg, st: &mut State, edge: super::super::summa
             content.propagate(st, target, op.span);
         }
     }
-    for key in reach::store_targets(c, &old, dk, dst_expr) { content.propagate(st, key, op.span); }
+    for key in reach::store_targets(c, cfg, &old, dk, dst_expr) { content.propagate(st, key, op.span); }
 }
 pub(super) fn receiver(c: &Checked, op: ScfgOp) -> Option<ExprId> {
     if op.origin_expr == SC_NO { return None; }

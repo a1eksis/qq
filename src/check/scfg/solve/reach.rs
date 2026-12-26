@@ -43,11 +43,25 @@ pub(super) fn targets(deps: &[Dep], key: u64, edges: Edges) -> Vec<u64> {
 // A pointer returned by a helper can lose its exact address. Follow its possible
 // pointees for each typed dereference. A retained view past the last dereference
 // keeps storage alive but does not make it a destination for the store.
-pub(super) fn store_targets(c: &Checked, deps: &[Dep], key: u64, expr: Option<ExprId>) -> Vec<u64> {
+pub(super) fn store_targets(c: &Checked, cfg: &Scfg, deps: &[Dep], key: u64, expr: Option<ExprId>) -> Vec<u64> {
     let mut keys = Vec::new();
     let mut ty = expr.map(|e| c.types.get(c.ty_of(e)));
     let first = if matches!(ty, Some(Ty::Ptr { .. })) { Edges::Pointer } else { Edges::Address };
     follow(deps, &mut keys, key, first);
+    // A string retained by an earlier element store only supplies bytes.
+    // Keep explicit addresses and all possible array pointers.
+    if let Some(Ty::Ptr { inner, .. }) = ty
+        && let Ty::Array { inner, .. } = c.types.get(*inner)
+        && matches!(c.types.get(*inner), Ty::Str)
+        && let Some(f) = cfg.function(c)
+    {
+        keys.retain(|&target| {
+            if root_kind(target) != SC_ROOT_PARAM || target != root_only(target) { return true; }
+            let Some(i) = (target as u32 & 0x00ff_ffff).checked_sub(1) else { return true };
+            !f.params.get(i as usize).is_some_and(|p| matches!(c.types.get(p.1), Ty::Str))
+                || deps.iter().any(|d| d.place == key && d.target == target && (d.address || d.kind != 0))
+        });
+    }
     let mut head = 0;
     while let Some(Ty::Ptr { inner, .. }) = ty {
         ty = Some(c.types.get(*inner));

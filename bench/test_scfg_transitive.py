@@ -22,6 +22,25 @@ def cases(n, bad):
     read = "const *" * n
     other = "x" if bad else "y"
     alias = chain(n, "x")
+    if n == 3:
+        if bad:
+            yield "stored_escape", "E122", """put(out *[2]str, name, local str):
+ (*out)[0]=name
+ (*out)[1]=local
+relay(out *[2]str) *[2]str: out
+f(out *[2]str, name str):
+ a byte[2]=[65,66]
+ put(relay(out),name,a as str)
+"""
+        else:
+            yield "stored_strings", "", """put(out, src *[2]str, name str):
+ (*src)[0]="stored"
+ (*out)[0]=name
+ (*out)[1]=(*src)[0]
+f(out, src *[2]str, name str) uint:
+ put(out,src,name)
+ name.len
+"""
     yield "argument", "E132", f"""mix(a {read}uint,b *uint) uint {{ *b=2; {stars}a }}
 f(x,y uint) uint:
 {chain(n, 'x', 'uint')}

@@ -39,11 +39,25 @@ targets(deps const *Vec<ScfgDep>, key, edges uint) Vec<uint> uses alloc:
  keys
 
 // Follow possible addresses for the typed pointer chain, then explicit addresses only.
-store_targets(sm *Sema, deps const *Vec<ScfgDep>, key, expr uint) Vec<uint> uses alloc:
+store_targets(sm *Sema, cfg const *Scfg, deps const *Vec<ScfgDep>, key, expr uint) Vec<uint> uses alloc:
  keys=vec.new<uint>()
  ty=if expr<sm.einfo.len: sm.einfo[expr].ty else: NO
  first=if ty<sm.tys.len && sm.tys[ty].kind==K_PTR: POINTER else: ADDRESS
  follow(deps,&keys,key,first)
+ // A retained input string supplies bytes. Keep explicit addresses and possible array pointers.
+ arr=if first==POINTER: sm.tys[ty].a else: NO
+ if arr<sm.tys.len && sm.tys[arr].kind==K_ARRAY && sm.tys[arr].a==T_STR && cfg.fn_id<sm.fns.len:
+  f=sm.fns[cfg.fn_id]; n=0
+  for i..keys.len:
+   target=keys[i]; slot=target & 0x00ffffff
+   if key_root_kind(target)==SC_ROOT_PARAM && target==key_root_only(target) && slot>0 && slot<=f.par_n && sm.fparams[f.par_s+slot-1].ty==T_STR:
+    addr=false
+    for j..deps.len:
+     d=deps[j]
+     if d.place==key && d.target==target && ((d.flags & 1)!=0 || d.kind!=0) { addr=true; break }
+    if !addr: continue
+   keys[n]=target; n++
+  keys.truncate(n)
  head=0
  while ty<sm.tys.len && sm.tys[ty].kind==K_PTR:
   ty=sm.tys[ty].a

@@ -1,5 +1,23 @@
 from . import Case, ALL_RT_INTERP_PROFILES
 
+_GENERIC_MUTABLE_ARGS = """import std/sort as order
+import std/vec
+cmp(a,b uint) int: if a<b: -1 elif a>b: 1 else: 0
+struct Row<T>: n T
+Row<T>.fill(dst *T): *dst=n
+main() uses alloc:
+ v=vec.new<uint>()
+ v.push(3)
+ v.push(1)
+ v.push(2)
+ order.sort_by<uint>(cmp=cmp,s=v.as_slice())
+ assert(v[0]==1&&v[1]==2&&v[2]==3)
+ row=Row<uint>{7}
+ dst uint=0
+ row.fill(&dst)
+ assert(dst==7)
+"""
+
 CASES = [
     Case(
         "unpack_binding_context", "cap", "check", "err:E116",
@@ -194,6 +212,15 @@ wrong(data const []byte): put(data)
                       "parameter 'dst' of 'Row.fill' expects '*uint', got 'const *uint' (pass a pointer to a mutable value)",
                       "parameter 'data' of 'put' expects 'bytes', got 'const []byte' (pass a mutable slice)"),
     ),
+    Case(
+        "generic_argument_const_mutability", "cap", "check", "err:E116",
+        _GENERIC_MUTABLE_ARGS.replace("v.as_slice()", "v.as_const_slice()").replace("row.fill(&dst)", "row.fill(&dst as const *uint)"),
+        min_count=2, selfhost_strict=True,
+        must_contain=("parameter 's' of 'order.sort_by' expects '[]uint', got 'const []uint' (pass a mutable slice)",
+                      "parameter 'dst' of 'row.fill' expects '*uint', got 'const *uint' (pass a pointer to a mutable value)"),
+    ),
+    Case("generic_argument_mutable_repair", "cap", "run", "pass", _GENERIC_MUTABLE_ARGS,
+         profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True),
     Case(
         "checked_integer_conversion", "cap", "check", "err:E116",
         """unsigned(n uint) byte: n

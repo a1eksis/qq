@@ -52,9 +52,8 @@ impl Checker<'_> {
         }
     }
 
-    fn mutable_arg_error(&mut self, fid: FnId, index: usize, from: TyId, span: Span) -> bool {
+    fn mutable_arg_error(&mut self, fid: FnId, index: usize, from: TyId, call: &CallSite<'_>, id: ExprId) -> bool {
         let f = &self.fns[fid.0 as usize];
-        if f.is_mono { return false; }
         let (name, to, _) = &f.params[index];
         let hint = match (self.types.get(from), self.types.get(*to)) {
             (Ty::Ptr { is_const: true, inner: a }, Ty::Ptr { is_const: false, inner: b }) if a == b =>
@@ -64,8 +63,20 @@ impl Checker<'_> {
             (Ty::Slice { is_const: true, inner }, Ty::Bytes) if *inner == self.types.u8_ => "pass a mutable slice",
             _ => return false,
         };
-        self.diags.error("E116", span, format!("parameter '{name}' of '{}' expects '{}', got '{}' ({hint})",
-            f.display_name(&self.types), self.diagnostic_type(*to), self.diagnostic_type(from)));
+        let label = if f.is_mono {
+            let mut callee = call.arena.get_expr(call.callee).0;
+            if let Expr::GenericRef { base, .. } = callee { callee = call.arena.get_expr(*base).0; }
+            match callee {
+                Expr::Ident(n) => n.clone(),
+                Expr::Field { base, name } => match call.arena.get_expr(*base).0 {
+                    Expr::Ident(prefix) => format!("{prefix}.{name}"),
+                    _ => name.clone(),
+                },
+                _ => f.display_name(&self.types),
+            }
+        } else { f.display_name(&self.types) };
+        self.diags.error("E116", call.arena.get_expr(id).1, format!("parameter '{name}' of '{label}' expects '{}', got '{}' ({hint})",
+            self.diagnostic_type(*to), self.diagnostic_type(from)));
         true
     }
 
@@ -111,7 +122,7 @@ impl Checker<'_> {
                 && *views.get_or_insert_with(|| this.accepts_format_views(fid))
                 && this.borrow_format(call.arena, ctx, id, ty, pt) { return; }
             if ctx.report && ty != pt && let (ParamList::Fn(fid), Some(i)) = (pl, index)
-                && this.mutable_arg_error(fid, i, ty, call.arena.get_expr(id).1) { return; }
+                && this.mutable_arg_error(fid, i, ty, call, id) { return; }
             this.check_argument(call.arena, ctx, id, ty, pt, param);
         };
         if !call.args.iter().any(|a| a.name.is_some()) {

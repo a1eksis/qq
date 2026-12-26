@@ -29,6 +29,7 @@ def check_help(qq, work, *, seed=False):
     unknown = run("__unknown_command__", status=2)
     assert b"unknown" in unknown.stderr and top in unknown.stderr
     if seed:
+        assert b"unknown subcommand 'api'" in run("api", "std/fs", status=2).stderr
         return
     commands = ("build run test t d check c sigs s explain sym find std impact refs context x "
                 "map m verify v ownership cost safety audit doc fmt view init serve lsp update get "

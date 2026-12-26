@@ -73,7 +73,7 @@ fn dispatch(stdout: &mut Output) -> i32 {
         "test" => test::cmd_test(&args[1..], stdout),
         "c" | "d" | "m" | "s" | "t" | "v" | "x" | "serve" | "explain" | "find" | "guide" | "ownership"
         | "get" | "add" | "rm" | "sync" | "tidy" | "list" | "pkg-verify" | "cache" | "info" | "vendor" | "why"
-        | "fmt" | "api" | "doc" | "lsp" | "refactor" | "update" | "view" | "sym" | "map" | "context" | "verify" | "std" | "refs" | "impact" | "audit" | "safety" | "cost" => delegate_selfhost(&args),
+        | "fmt" | "doc" | "lsp" | "refactor" | "update" | "view" | "sym" | "map" | "context" | "verify" | "std" | "refs" | "impact" | "audit" | "safety" | "cost" => delegate_selfhost(&args),
         other => {
             eprintln!("qqc: unknown subcommand '{other}'");
             print_usage(None);

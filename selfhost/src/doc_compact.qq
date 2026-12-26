@@ -1,8 +1,7 @@
-/// Concise public API listings for `qq api` and `qq doc --compact`.
+/// Concise public API listings for `qq doc --compact`.
 import ast.*;import cli_aux.*;import doc.*;import pool.*;import source_path.*;import tys.*
 
 const USAGE="usage: qq doc --compact [--all] <mod...>"
-const API_USAGE="usage: qq api [--all] <mod...>"
 const BODY_BYTES=4500
 
 _card(sm *Sema,mi uint,show_all bool,out *Buf) uses alloc mem:
@@ -35,37 +34,28 @@ _card(sm *Sema,mi uint,show_all bool,out *Buf) uses alloc mem:
    else: omitted++
  if omitted>0:
   use tail=Buf{}
-  tail.push_byte('+');tail.push_u64(omitted);tail.push(" more. Use qq api --all ")
+  tail.push_byte('+');tail.push_u64(omitted);tail.push(" more. Use qq doc --compact --all ")
   if m.is_std: tail.push("std/")
   tail.push(m.name)
-  if m.is_std { tail.push(" or qq std "); tail.push(m.name) }
   card.push(tail.as_str())
   card.push_byte('\n')
  if out.len>0: out.push_byte('\n')
  out.push(card.as_str())
 
-_run(st,n uint,api bool) int uses io alloc mem:
- sub=if api: "api" else: "doc"
- usage=if api: API_USAGE else: USAGE
- start=st
- if api:
-  if st>=n:
-   io.eprintln(usage)
-   return 2
- else:
-  if st+1>=n||os.argv(st)!="--compact":
-   io.eprintln(usage)
-   return 2
-  start=st+1
+run(st,n uint) int uses io alloc mem:
+ if st+1>=n||os.argv(st)!="--compact":
+  io.eprintln(USAGE)
+  return 2
+ start=st+1
  show_all=false
  use fsp=pool_new();use files=vec.new<str>()
  for i in start..n:
   a=os.argv(i)
   if a=="--all": show_all=true
-  elif str.starts_with(a,"-"): return err_flag(sub,a)
+  elif str.starts_with(a,"-"): return err_flag("doc",a)
   else: files.push(a)
  if files.len==0:
-  io.eprintln(usage)
+  io.eprintln(USAGE)
   return 2
  if !resolve_cli_files(&fsp,&files): return 2
  ctx=ctx_new();defer close_ctx_srcs(&ctx)
@@ -80,6 +70,3 @@ _run(st,n uint,api bool) int uses io alloc mem:
   if m.file<ctx.files.len&&roots.has(ctx.files[m.file].path): _card(&sm,mi,show_all,&out)
  io.print(out.as_str())
  0
-
-run(st,n uint) int uses io alloc mem: _run(st,n,false)
-run_api(st,n uint) int uses io alloc mem: _run(st,n,true)

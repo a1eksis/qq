@@ -135,25 +135,31 @@ def check(qq: Path, std: Path) -> None:
     cards = [card for card in compact.stdout.strip().split("\n\n") if card]
     assert len(cards) == 2, compact.stdout
     assert "open(path str)" in cards[0] and "std/fs" in cards[0] and "struct File" in cards[0], cards[0]
-    assert "struct Req" in cards[1] and "Use qq api --all std/http" in cards[1], cards[1]
+    assert all(name in cards[0] for name in ("read_all(", "write_all(", "write_atomic(")), cards[0]
+    assert all(name in cards[1] for name in ("struct Req", "struct Server", "struct Conn")), cards[1]
+    assert all(name in cards[1] for name in ("connect_keepalive(", "get_url(", "serve_listen(")), cards[1]
+    assert "Use qq doc --compact --all std/http" in cards[1], cards[1]
     assert all(len(card.encode()) <= 4600 for card in cards), [len(c.encode()) for c in cards]
 
-    api_time = run(qq, std, "api", "std/time")
-    assert api_time.returncode == 0, (api_time.stdout, api_time.stderr)
-    for want in ("struct DateTime", "parse_rfc3339(", "DateTime.to_unix_ns_i64(", "DateTime.fmt_rfc3339("):
-        assert want in api_time.stdout, (want, api_time.stdout)
-    assert "more. Use qq api --all" not in api_time.stdout, api_time.stdout
+    compact_all = run(qq, std, "doc", "--compact", "--all", "std/http")
+    assert compact_all.returncode == 0 and "more. Use qq doc --compact --all" not in compact_all.stdout, compact_all
+    assert "Conn.write_resp(" in compact_all.stdout and "Req.body()" in compact_all.stdout
 
-    api_http_all = run(qq, std, "api", "--all", "std/http")
-    assert api_http_all.returncode == 0 and "more. Use qq api --all" not in api_http_all.stdout, api_http_all.stdout
-    assert "Conn.write_resp(" in api_http_all.stdout and "Req.body()" in api_http_all.stdout
+    module_args = tuple(f"std/{path.stem}" for path in sorted(std.glob("*.qq")))
+    compact_std = run(qq, std, "doc", "--compact", *module_args)
+    assert compact_std.returncode == 0, (compact_std.stdout[-2000:], compact_std.stderr)
+    std_cards = [card for card in compact_std.stdout.strip().split("\n\n") if card]
+    assert len(std_cards) == len(module_args), (len(std_cards), len(module_args))
+    assert all(len(card.encode()) <= 4600 for card in std_cards), [len(c.encode()) for c in std_cards]
 
-    api = run(qq, std, "api", "std/fs", "std/http")
-    assert api.returncode == 0 and api.stdout == compact.stdout, (api.stdout, api.stderr)
-    api_empty = run(qq, std, "api")
-    assert api_empty.returncode == 2 and not api_empty.stdout and "usage: qq api [--all] <mod...>" in api_empty.stderr, api_empty
+    removed_api = run(qq, std, "api", "std/time")
+    assert removed_api.returncode == 2 and not removed_api.stdout and "unknown command 'api'" in removed_api.stderr, removed_api
     api_help = run(qq, std, "help", "api")
-    assert api_help.returncode == 0 and "qq api [--all] <mod...>" in api_help.stdout, api_help
+    assert api_help.returncode == 2 and "unknown command 'api'" in api_help.stderr, api_help
+    doc_help = run(qq, std, "help", "doc")
+    assert doc_help.returncode == 0 and "qq doc --compact" in doc_help.stdout and "qq api" not in doc_help.stdout, doc_help
+    main_help = run(qq, std, "--help")
+    assert main_help.returncode == 0 and "api <mod...>" not in main_help.stdout, main_help
 
     checked = run(qq, std, "find", "checked_")
     assert checked.returncode == 0 and "... (+" not in checked.stdout, checked

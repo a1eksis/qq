@@ -1,7 +1,7 @@
 //! Fast builtin-only static trap elimination pass (Stage 0).
 
 mod check;
-mod range;
+pub(crate) mod range;
 
 pub(crate) use check::eliminate_live;
 

@@ -1,4 +1,5 @@
 //! Scalar slice interval facts shared by alias checks and dataflow joins.
+mod rel;
 use super::*;
 use super::alias::expr_key;
 
@@ -80,7 +81,8 @@ fn bound(c: &Checked, cfg: &Scfg, eid: Option<ExprId>, omitted: u64, root: u64, 
     if c.ty_of(eid) != c.types.u64_ { return None; }
     let val = match c.program.arena.get_expr(eid).0 {
         Expr::Int(n) => *n,
-        Expr::Field { base, .. } if matches!(c.expr_res.get(&eid), Some(ExprRes::SliceLen)) && expr_key(c, cfg, *base, 0) == root => limit,
+        Expr::Field { base, .. } if matches!(c.expr_res.get(&eid), Some(ExprRes::SliceLen))
+            && matches!(c.expr_res.get(base), Some(ExprRes::Local(_))) && expr_key(c, cfg, *base, 0) == root => limit,
         Expr::Ident(_) => match c.expr_res.get(&eid) {
             Some(ExprRes::Const(n)) => *n,
             Some(ExprRes::Local(_)) if dynamic => return Some(Bound { val: expr_key(c, cfg, eid, 0), variable: true }),
@@ -100,19 +102,53 @@ fn extract(c: &Checked, cfg: &Scfg, eid: ExprId, dynamic: bool) -> Option<Split>
         if matches!(c.program.arena.get_expr(*base).0, Expr::Slice { .. }) { eid = *base; } else { break; }
     }
     let Expr::Slice { base, start, end } = c.program.arena.get_expr(eid).0 else { return None };
-    if !matches!(c.expr_res.get(base), Some(ExprRes::Local(_))) { return None; }
-    let limit = match *c.types.get(c.ty_of(*base)) {
-        Ty::Array { inner, len } if is_scalar_ty(c, inner) => len,
-        Ty::Slice { inner, .. } if dynamic && is_scalar_ty(c, inner) => u64::MAX,
-        Ty::Bytes if dynamic => u64::MAX,
-        _ => return None,
-    };
-    let root = expr_key(c, cfg, *base, 0);
+    let (root, limit) = scalar_base(c, cfg, *base, dynamic)?;
     let lo = bound(c, cfg, *start, 0, root, limit, dynamic)?;
     let hi = bound(c, cfg, *end, limit, root, limit, dynamic)?;
     if (!lo.variable && !hi.variable && lo.val > hi.val) || (!lo.variable && lo.val > limit) || (!hi.variable && hi.val > limit) { return None; }
     Some(Split { place: u64::MAX, root, lo, hi })
 }
+
+fn scalar_base(c: &Checked, cfg: &Scfg, base: ExprId, dynamic: bool) -> Option<(u64, u64)> {
+    if !matches!(c.program.arena.get_expr(base).0, Expr::Ident(_))
+        || !matches!(c.expr_res.get(&base), Some(ExprRes::Local(_))) { return None; }
+    let limit = match *c.types.get(c.ty_of(base)) {
+        Ty::Array { inner, len } if is_scalar_ty(c, inner) => len,
+        Ty::Slice { inner, .. } if dynamic && is_scalar_ty(c, inner) => u64::MAX,
+        Ty::Bytes if dynamic => u64::MAX,
+        _ => return None,
+    };
+    let root = expr_key(c, cfg, base, 0);
+    (root != u64::MAX).then_some((root, limit))
+}
+
+fn indexed(c: &Checked, cfg: &Scfg, a: ExprId) -> Option<(u64, u64)> {
+    let Expr::AddrOf(inner) = *c.program.arena.get_expr(a).0 else { return None };
+    let Expr::Index { base, idx, .. } = *c.program.arena.get_expr(inner).0 else { return None };
+    let (root, limit) = scalar_base(c, cfg, base, true)?;
+    let i = bound(c, cfg, Some(idx), 0, root, limit, true)?;
+    i.variable.then_some((root, i.val))
+}
+
+// Only reconsider an isolated pair of direct, non-escaping scalar borrows.
+// Both expressions use the current descriptor and have no effects of their own.
+pub(super) fn guarded_pair(c: &Checked, cfg: &Scfg, st: &State, callee: ExprId, args: &[crate::ast::CallArg]) -> Option<u64> {
+    let [a, b] = args else { return None };
+    let Some(ExprRes::Fn(fid)) = c.expr_res.get(&callee) else { return None };
+    let sig = &c.fns[fid.0 as usize];
+    if sig.params.len() != 2 || sig.has_trust || sig.has_arena_trust
+        || sig.effective_effects().0 & crate::types::Effects::MEM.0 != 0 { return None; }
+    let (a, b) = (a.value, b.value);
+    if let Some((root, i)) = indexed(c, cfg, a) {
+        let (base, j) = indexed(c, cfg, b)?;
+        return (root == base && rel::prove(c, cfg, st, root, i, j, true)).then_some(root);
+    }
+    if ![a, b].iter().all(|&e| matches!(c.program.arena.get_expr(e).0, Expr::Slice { .. })) { return None; }
+    let (Some(x), Some(y)) = (extract(c, cfg, a, true), extract(c, cfg, b, true)) else { return None };
+    (x.root == y.root && [(x.hi, y.lo), (y.hi, x.lo)].iter().any(|&(l, r)|
+        l.variable && r.variable && rel::prove(c, cfg, st, x.root, l.val, r.val, false))).then_some(x.root)
+}
+
 fn resolve(c: &Checked, cfg: &Scfg, st: &State, eid: ExprId, dynamic: bool) -> Option<Split> {
     let mut eid = strip_casts(c, eid);
     if let Expr::Slice { base, start: None, end: None } = c.program.arena.get_expr(eid).0

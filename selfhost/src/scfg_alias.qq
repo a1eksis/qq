@@ -130,7 +130,7 @@ _disjoint_slices(sm *Sema, fn_id uint, st const *ScfgState, e1, e2 uint, dynamic
   if k1!=NO && k2!=NO && k1!=k2 && st.has_split_pair(k1, k2): return true
  s1=resolve_expr_split(sm, fn_id, st, e1, dynamic) else return false
  s2=resolve_expr_split(sm, fn_id, st, e2, dynamic) else return false
- splits_disjoint(s1, s2)
+ split_disjoint(s1, s2)
 
 _record_write(out *Vec<uint>, key, fields uint) uses alloc:
  if key==NO: return
@@ -312,11 +312,13 @@ _push_expr_borrows(sm *Sema, fn_id uint, st const *ScfgState, grp, eid uint, is_
      use more=scfg_reach.targets(&st.deps,d.target,scfg_reach.EXACT)
      for j..more.len { keys.push(more[j]); grps.push(grp); muts.push(_alias_flags(is_mut,false)); eids.push(eid) }
 
-_has_conflict(sm *Sema, fn_id uint, st const *ScfgState, dynamic, overlap_copy bool, keys, grps, eids const *Vec<uint>, muts const *Vec<byte>) bool:
+_has_conflict(sm *Sema, fn_id uint, st const *ScfgState, dynamic, overlap_copy bool, guarded uint, keys, grps, eids const *Vec<uint>, muts const *Vec<byte>) bool:
  for i..keys.len:
   for j in (i+1)..keys.len:
    if grps[i]==grps[j] || ((muts[i]&1)==0 && (muts[j]&1)==0): continue
    if eids[i]==NO && eids[j]==NO: continue
+   // A guard on s[i] and s[j] says nothing about other dependency keys.
+   if guarded!=NO && guarded==keys[i] && guarded==keys[j] && eids[i]!=NO && eids[j]!=NO: continue
    if overlap_copy && grps[i]==0 && grps[j]==1 && eids[i]!=NO && eids[j]!=NO: continue
    if (muts[i]&2)!=0 && (muts[j]&2)!=0:
     a=_indexed_slot(sm, fn_id, eids[i]); b=_indexed_slot(sm, fn_id, eids[j])
@@ -329,12 +331,8 @@ _is_const_ptr_only_arg(sm *Sema, pt uint) bool:
  if pt==NO || pt>=sm.tys.len: return false
  sm.tys[pt].kind==K_STR || ((sm.tys[pt].kind in K_PTR,K_SLICE) && sm.tys[pt].flag)
 
-_call_dynamic_split_ok(sm *Sema, sum const *ScfgSum, eid uint, ex Expr, cei ExprInfo, cs ScfgFnSum, impl_self bool) bool:
- if !(cei.rk in RK_FN,RK_METHOD): return false
+_call_dynamic_split_ok(sm *Sema, ex Expr, cei ExprInfo, impl_self bool) bool:
  fid=cei.r1
- if fid>=sm.fns.len || sm.fns[fid].par_n>=64: return false
- if (cs.ret_b | cs.ret_a | cs.glob_p)!=0: return false
- if fid<sum.store_n.len && sum.store_n[fid]>0: return false
  for i..ex.ival:
   av=sm.ctx.cargs[ex.d+i].val; aex=sm.ctx.exprs[av]
   if aex.kind<=EK_NONE || aex.kind==EK_IDENT || aex.kind==EK_SLICE || aex.kind==EK_CAST || reserve.scalar_leaf(sm, av): continue
@@ -361,7 +359,8 @@ check_call_alias_e132(sm *Sema, cfg const *Scfg, st const *ScfgState, sum const 
  impl_self=cei.rk==RK_METHOD && cei.r2==1 && op.place==NO
  total=arg_n + (if op.place!=NO || impl_self: 1 else: 0) + (if has_glob_mut: 1 else: 0)
  if total<2: return false
- dynamic=_call_dynamic_split_ok(sm, sum, eid, ex, cei, cs, impl_self)
+ contract=split_contract(sm,sum,cei,cs)
+ dynamic=contract && _call_dynamic_split_ok(sm,ex,cei,impl_self)
  use keys=vec.with_cap<uint>(total*3); use grps=vec.with_cap<uint>(total*3)
  use muts=vec.with_cap<byte>(total*3); use eids=vec.with_cap<uint>(total*3)
  use nmuts=vec.new<uint>()
@@ -430,7 +429,8 @@ check_call_alias_e132(sm *Sema, cfg const *Scfg, st const *ScfgState, sum const 
   for gi..63:
    if (cs.glob_mut & (1<<gi))!=0:
     keys.push(((SC_ROOT_GLOBAL as uint)<<56) | gi); grps.push(g); muts.push(1); eids.push(NO)
- _has_conflict(sm, cfg.fn_id, st, dynamic, cei.rk==RK_BUILTIN && cei.r1==BI_MEMCPY && ex.ival==3, &keys, &grps, &eids, &muts)
+ guarded=if contract && !has_glob_mut && op.place==NO && !impl_self && op.block!=cfg.entry: guarded_pair(sm,cfg,st,cei,ex) else: NO
+ _has_conflict(sm, cfg.fn_id, st, dynamic, cei.rk==RK_BUILTIN && cei.r1==BI_MEMCPY && ex.ival==3, guarded, &keys, &grps, &eids, &muts)
 
 check_lit_alias_e132(sm *Sema, cfg const *Scfg, st const *ScfgState, sum const *ScfgSum, eid uint) bool uses alloc:
  if eid==NO || eid>=sm.ctx.exprs.len: return false
@@ -452,7 +452,7 @@ check_lit_alias_e132(sm *Sema, cfg const *Scfg, st const *ScfgState, sum const *
   eff_t=if ft!=NO && ft<sm.tys.len: ft else: et
   is_m=eff_t<sm.tys.len && (((sm.tys[eff_t].kind in K_PTR,K_SLICE) && !sm.tys[eff_t].flag) || sm.tys[eff_t].kind==K_BYTES)
   _push_expr_borrows(sm, cfg.fn_id, st, i, e, is_m, &keys, &grps, &eids, &muts, 0)
- _has_conflict(sm, cfg.fn_id, st, false, false, &keys, &grps, &eids, &muts)
+ _has_conflict(sm, cfg.fn_id, st, false, false, NO, &keys, &grps, &eids, &muts)
 
 check_lhs_rhs_alias_e132(sm *Sema, cfg const *Scfg, st const *ScfgState, sum const *ScfgSum, dst_pid, rhs_eid uint) bool uses alloc:
  if dst_pid==NO || dst_pid>=cfg.places.len || rhs_eid==NO: return false

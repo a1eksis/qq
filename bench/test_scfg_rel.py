@@ -1,0 +1,114 @@
+#!/usr/bin/env python3
+"""Check when a scalar guard justifies disjoint borrows at a call."""
+import argparse
+import json
+import os
+from pathlib import Path
+import subprocess
+import tempfile
+
+from safety_cfg_cutover import check_report
+from safety_cfg_parity import ROOT, compare, run
+
+HEADER = """swap(a,b *uint):
+ t=*a
+ *a=*b
+ *b=t
+merge(a,b []uint):
+ if a.len>0: a[0]=7
+ if b.len>0: b[0]=9
+pick(a,b *uint) *uint: a
+three(a,b,c *uint): *a=*b+*c
+set(a *uint, b uint) uint:
+ *a=b
+ b
+"""
+SWAP = "swap(&s[i],&s[j])"
+MERGE = "merge(s[..i],s[j..])"
+ACCEPT = (
+    f"if i<j: {SWAP}",
+    "if i<j: swap(b=&s[j],a=&s[i])",
+    f"if i!=j: {SWAP}",
+    f"i<j else return\n {SWAP}",
+    f"if i<k<=j<s.len: {SWAP}",
+    f"if i==k || j<=k: return\n if i<k: {SWAP}",
+    f"if i<=j: {MERGE}",
+    f"if i==j: {MERGE}",
+    "if j>=i: merge(s[j..],s[..i])",
+    # Taking the address of a slot previously disabled every later dynamic split.
+    f"if j>i: {SWAP}\n if i<=s.len: merge(s[..i],s[i..])",
+    f"if i<k && k<=j && j<s.len: {SWAP}",
+    f"if i<=k && k!=i && k<=j: {SWAP}",
+    f"if i!=k && k>=i && k<=j: {SWAP}",
+    f"if i<=k:\n  if k<=j: {MERGE}",
+    f"if i>=j: return\n {SWAP}",
+    f"if i==k: return\n elif j<i: {SWAP}",
+    f"while i<j:\n  {SWAP}\n  i++",
+    "for t in 0..s.len if t<j: swap(&s[t],&s[j])",
+)
+REJECT = (
+    f"if i<=j: {SWAP}",
+    f"if i!=k && k<=j: {SWAP}",
+    f"i<=j else return\n {SWAP}",
+    f"if i<=k<=j: {SWAP}",
+    f"if i<k<=j: return\n {SWAP}",
+    f"if i<k<set(&i,j): {SWAP}",
+    "if i<j: swap(&s[i],&s[i])",
+    "t=s\n if i<j: swap(&s[i],&t[i])",
+    f"if i<j:\n  i uint=j\n  {SWAP}",
+    f"if i<j:\n  s=s[..i]\n  {SWAP}",
+    "if i<j: merge(s[..j],s[i..])",
+    f"if i!=j: {MERGE}",
+    f"if i<j:\n  i=j\n  {SWAP}",
+    f"if i<=j:\n  i++\n  {MERGE}",
+    f"p=&i\n if i<j:\n  *p=j\n  {SWAP}",
+    f"if i<j && set(&i,j)==j: {SWAP}",
+    "if i<j: swap(&s[i],&s[set(&i,j)])",
+    "if i<=j: merge(s[set(&j,k)..i],s[j..])",
+    f"if i<j || k<j: {SWAP}",
+    f"if i<j: _=i\n {SWAP}",
+    f"if i<j:\n  if k==j: i=j\n  {SWAP}",
+    f"while i<j:\n  i++\n  {SWAP}",
+    f"if i<j: return\n elif i==j: {SWAP}",
+    "if i<j: _=pick(&s[i],&s[j])",
+    "if i<j: three(&s[i],&s[j],&s[j])",
+)
+
+
+def check(binary, path, expected):
+    proc = subprocess.run([binary, "check", "--json", "--safety-cfg-cutover", path],
+                          cwd=ROOT, capture_output=True, text=True, timeout=60)
+    rows = check_report(json.loads(proc.stdout), proc.returncode, require_solver_work=True)
+    actual = sorted((d["code"], d["line"]) for d in rows)
+    assert actual == expected, (binary, path.name, actual, expected)
+    # Shadow mode must preserve the old result and report the same CFG decisions.
+    report, _ = run(binary, path.relative_to(ROOT), expected_ok=False)
+    assert sorted((d["code"], d["primary"]["line"]) for d in report["findings"]) == expected
+    return report
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--stage0", required=True, type=Path)
+    parser.add_argument("--selfhost", required=True, type=Path)
+    args = parser.parse_args()
+    bins = args.stage0.resolve(), args.selfhost.resolve()
+    if os.path.samefile(*bins):
+        parser.error("Stage 0 and Selfhost must be distinct executables")
+    (ROOT / "target").mkdir(exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix="scfg_rel_", dir=ROOT / "target") as folder:
+        for name, cases in (("accept", ACCEPT), ("reject", REJECT)):
+            path = Path(folder) / f"{name}.qq"
+            source = HEADER
+            expected = []
+            for i, body in enumerate(cases):
+                source += f"probe{i}(s []uint,i,j,k uint):\n {body}\n"
+                if name == "reject":
+                    expected.append(("E132", source.count("\n")))
+            path.write_text(source)
+            compare(*(check(binary, path, expected) for binary in bins))
+    print(f"SCFG scalar guards passed {len(ACCEPT)} positive and {len(REJECT)} negative paired cases")
+
+
+if __name__ == "__main__":
+    main()

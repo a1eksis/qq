@@ -15,6 +15,9 @@ SC_COPY_ADDRESS=2
 SC_TAKE_PLACE=1; SC_TAKE_FIELD=2; SC_RETURN_FIELD=3; SC_CONST_PAYLOAD=4; SC_ENUM_PAYLOAD=5; SC_BIND_INTERIOR=6; SC_BIND_PAYLOAD=7; SC_TAKE_GLOBAL=8; SC_TAKE_CAPTURE=10
 SC_RETURN=1; SC_BRANCH=2; SC_TRUST_ENTER=3; SC_TRUST_EXIT=4
 SC_UNINIT_WRITE=5; SC_UNINIT_TAKE=6
+// A boolean branch carries its own condition expression in aux. Other branches
+// include pattern tests and short-circuit probes with different edge meanings.
+SC_PROPAGATE=1; SC_GUARD=2
 SC_ROOT_LOCAL=1; SC_ROOT_PARAM=2; SC_ROOT_GLOBAL=3; SC_ROOT_TEMP=4; SC_ROOT_CONST=5; SC_CAPTURE_BASE=100000
 SC_PROJ_FIELD=1; SC_PROJ_INDEX=2; SC_PROJ_DEREF=3
 
@@ -59,7 +62,8 @@ struct ScfgOp:
  span ScfgSpan
  dst, src, place, aux, target, target2 uint
  flags byte
-struct ScfgBlock: id, op_count, terminator_op uint, closed bool
+// Incoming is a one-based branch op, zero before the first edge, NO at joins.
+struct ScfgBlock: id, op_count, terminator_op, incoming uint, closed bool
 // Rebased bindings of callbacks inherited from an enclosing function.
 pkg struct ScfgBinding: origin_expr uint, span ScfgSpan, key uint
 struct Scfg:
@@ -103,7 +107,15 @@ Scfg.new_block() uint uses alloc:
  blocks.push(ScfgBlock{id=id terminator_op=~0})
  id
 
+Scfg._edge(target uint):
+ if target>=blocks.len: return
+ b=&blocks[target]
+ b.incoming=if b.incoming==0: ops.len+1 else: NO
+
 Scfg.record(op ScfgOp) uses alloc:
+ if op.kind==SC_EXIT && op.subkind==SC_BRANCH:
+  _edge(op.target)
+  if op.target2!=op.target: _edge(op.target2)
  if op.block<blocks.len:
   b=&blocks[op.block]
   b.op_count++

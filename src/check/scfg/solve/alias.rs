@@ -123,7 +123,7 @@ fn mutable_ref_ty(c: &Checked, ty: crate::types::TyId) -> bool {
     matches!(c.types.get(ty), Ty::Ptr { is_const: false, .. } | Ty::Slice { is_const: false, .. } | Ty::Bytes)
 }
 
-fn conflicts(c: &Checked, cfg: &Scfg, st: &State, vals: &[AliasPlace], dynamic: bool, overlap_copy: bool) -> bool {
+fn conflicts(c: &Checked, cfg: &Scfg, st: &State, vals: &[AliasPlace], dynamic: bool, overlap_copy: bool, guarded: Option<u64>) -> bool {
     vals.iter().enumerate().any(|(i, a)| vals.iter().skip(i + 1).any(|b| {
         // Records follow argument order. Nested writes have no expression ID.
         let direct_copy_pair = overlap_copy && a.group == 0 && b.group == 1 && a.expr.is_some() && b.expr.is_some();
@@ -131,6 +131,8 @@ fn conflicts(c: &Checked, cfg: &Scfg, st: &State, vals: &[AliasPlace], dynamic: 
             && (a.expr.is_some() || b.expr.is_some())
             && !direct_copy_pair
             && overlap(a.key, b.key)
+            // A guard on s[i] and s[j] says nothing about other dependency keys.
+            && !(guarded == Some(a.key) && a.key == b.key && a.expr.is_some() && b.expr.is_some())
             && !(a.slot_address && b.slot_address && distinct_slots(c, cfg, a.expr, b.expr))
             && !split::disjoint_exprs(c, cfg, st, a.expr, b.expr, dynamic)
     }))
@@ -301,17 +303,21 @@ fn scalar_leaf(c: &Checked, mut id: ExprId) -> bool {
     matches!(c.program.arena.get_expr(id).0, Expr::Ident(_) | Expr::Int(_) | Expr::Float(_) | Expr::Bool(_))
 }
 
-fn dynamic_split_ok(c: &Checked, facts: &Facts, sum: &Summary, eid: ExprId, implicit_self: bool) -> bool {
+fn split_contract(c: &Checked, sum: &Summary, eid: ExprId, callee: ExprId, cs: super::super::summary::FnSummary) -> bool {
+    if !matches!(c.expr_res.get(&callee), Some(ExprRes::Fn(_) | ExprRes::MethodCall { .. })) { return false; }
+    let Some(sig) = call_sig(c, callee) else { return false };
+    sum.converged && sum.indexed_stores == sum.stores.len() && (sig.id.0 as usize) < sum.fns.len()
+        && sig.params.len() < 64 && (cs.ret_b | cs.ret_a | cs.glob_p) == 0
+        && super::super::summary::call_store_edges(c, sum, eid.0).is_empty()
+}
+
+fn dynamic_split_ok(c: &Checked, facts: &Facts, eid: ExprId, implicit_self: bool) -> bool {
     let Expr::Call { callee, .. } = c.program.arena.get_expr(eid).0 else { return false };
-    let Some(res @ (ExprRes::Fn(_) | ExprRes::MethodCall { .. })) = c.expr_res.get(callee) else { return false };
-    let Some(sig) = call_sig(c, *callee) else { return false };
-    let cs = call_summary(c, sum, eid.0);
-    if sig.params.len() >= 64 || (cs.ret_b | cs.ret_a | cs.glob_p) != 0
-        || !super::super::summary::call_store_edges(c, sum, eid.0).is_empty() { return false; }
     if actual_args(c, eid.0).any(|a| !matches!(c.program.arena.get_expr(a.expr).0,
         Expr::Int(_) | Expr::Float(_) | Expr::Bool(_) | Expr::Char(_) | Expr::Str(_)
         | Expr::None | Expr::Ident(_) | Expr::Slice { .. } | Expr::Cast { .. }) && !scalar_leaf(c, a.expr)) { return false; }
-    if matches!(res, ExprRes::MethodCall { .. }) {
+    if matches!(c.expr_res.get(callee), Some(ExprRes::MethodCall { .. })) {
+        let Some(sig) = call_sig(c, *callee) else { return false };
         if implicit_self { return false; }
         let Expr::Field { base, .. } = c.program.arena.get_expr(*callee).0 else { return false };
         if !matches!(c.expr_res.get(base), Some(ExprRes::Local(_))) { return false; }
@@ -354,7 +360,7 @@ pub(super) fn literal_alias(c: &Checked, cfg: &Scfg, st: &State, facts: &Facts, 
         if field_ty != c.types.error && !facts.escape(field_ty) && !facts.owns(field_ty) { continue; }
         push_expr_borrows(c, cfg, st, group, value, mutable_ref_ty(c, if field_ty != c.types.error { field_ty } else { ty }), &mut places, 0);
     }
-    conflicts(c, cfg, st, &places, false, false)
+    conflicts(c, cfg, st, &places, false, false, None)
 }
 
 pub(super) fn lhs_alias(c: &Checked, cfg: &Scfg, st: &State, sum: &Summary, dst: u32, rhs: ExprId) -> bool {
@@ -382,7 +388,8 @@ pub(super) fn check_alias(c: &Checked, cfg: &Scfg, st: &State, facts: &Facts, su
     let implicit_self = op.place == SC_NO && implicit_receiver(c, *callee);
     let total = op.target as usize + usize::from(op.place != SC_NO || implicit_self) + usize::from(cs.glob_mut != 0);
     if total < 2 { return false; }
-    let dynamic = dynamic_split_ok(c, facts, sum, eid, implicit_self);
+    let contract = split_contract(c, sum, eid, *callee, cs);
+    let dynamic = contract && dynamic_split_ok(c, facts, eid, implicit_self);
     let mut vals = Vec::with_capacity(total * 3);
     let mut group = 0;
     if implicit_self {
@@ -459,7 +466,10 @@ pub(super) fn check_alias(c: &Checked, cfg: &Scfg, st: &State, facts: &Facts, su
     }
     for gi in 0..63 { if cs.glob_mut & (1 << gi) != 0 { vals.push(AliasPlace { key: (SC_ROOT_GLOBAL as u64) << 56 | gi, group, mutable: true, expr: None, slot_address: false }); } }
     let overlap_copy = matches!(resolved, Some(ExprRes::Builtin(Builtin::MemCopy))) && args.len() == 3;
-    conflicts(c, cfg, st, &vals, dynamic, overlap_copy)
+    let guarded = if contract && cs.glob_mut == 0 && op.place == SC_NO && !implicit_self && op.block != cfg.entry {
+        split::guarded_pair(c, cfg, st, *callee, args)
+    } else { None };
+    conflicts(c, cfg, st, &vals, dynamic, overlap_copy, guarded)
 }
 
 pub(super) fn index_alias(c: &Checked, cfg: &Scfg, st: &State, sum: &Summary, base: u32, base_eid: ExprId, index: ExprId) -> bool {

@@ -68,7 +68,10 @@ fn dynamic_split_accepts_scalar_field_leaves_and_rejects_view_fields() {
     for (ty, expected) in [("uint", true), ("[]uint", false)] {
         let source = format!("struct Options: gain {ty}\nblend(x,y []uint,k {ty}): x[0]=y[0]\nf(a []uint,m uint,opt Options) {{ l=a[..m]; r=a[m..]; blend(k=opt.gain,y=r,x=l) }}\n");
         with_call(&source, |c, _, facts, sum, op| {
-            assert_eq!(dynamic_split_ok(c, facts, sum, ExprId(op.origin_expr), false), expected, "{source}");
+            let id = ExprId(op.origin_expr);
+            let Expr::Call { callee, .. } = *c.program.arena.get_expr(id).0 else { unreachable!() };
+            assert!(split_contract(c, sum, id, callee, call_summary(c, sum, id.0)));
+            assert_eq!(dynamic_split_ok(c, facts, id, false), expected, "{source}");
         });
     }
 }

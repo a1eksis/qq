@@ -17,9 +17,9 @@ _mask(slot,base,tracked uint) uint:
 // after the final match arm. Only count exits allowed by the typed source.
 _impossible_exit(sm *Sema,cfg const *Scfg,o ScfgOp,sources const *Vec<uint>,matches *map.U64Map) bool uses alloc:
  id=o.origin_expr
- if o.target==o.target2 || o.src>=sources.len || id>=sm.ctx.exprs.len: return false
+ if o.flags==SC_GUARD || o.target==o.target2 || o.src>=sources.len || id>=sm.ctx.exprs.len: return false
  e=sm.ctx.exprs[id]
- if o.flags!=0: return e.kind==EK_TRY && !drop_live.try_can_exit(sm,id,e.a)
+ if o.flags==SC_PROPAGATE: return e.kind==EK_TRY && !drop_live.try_can_exit(sm,id,e.a)
  scrut=NO; start=0; n=0
  if e.kind==EK_MATCH && sources[o.src]==e.a:
   scrut=e.a; start=e.b; n=e.c
@@ -142,7 +142,7 @@ _Operands.events(sm *Sema,cfg const *Scfg,j uint,o ScfgOp,sources const *Vec<uin
    arg=cfg.values[o.aux+k]
    if arg<completed.len && completed[arg]!=0 && completed[arg]<last_exit:
     _cleanup(sm,cfg,events,sources[arg],NO,completed[arg])
- elif o.kind==SC_EXIT && o.subkind==SC_BRANCH && o.flags!=0 && o.target!=o.target2 && id<sm.ctx.exprs.len:
+ elif o.kind==SC_EXIT && o.subkind==SC_BRANCH && o.flags==SC_PROPAGATE && o.target!=o.target2 && id<sm.ctx.exprs.len:
   kind=sm.ctx.exprs[id].kind
   if kind==EK_TRY: last_exit=j+1
   elif kind==EK_CATCH && sm.einfo[id].r3!=0:
@@ -243,7 +243,7 @@ _collect_fn(sm *Sema,cfg *Scfg,lc *drop_live.LiveCtx,matches *map.U64Map) uses a
  if !lc.active:
   possible=false
   for o in cfg.ops:
-   if (o.kind==SC_DROP && o.subkind==2) || o.kind==SC_MOVE || (o.kind==SC_EXIT && o.subkind==SC_BRANCH && o.flags!=0):
+   if (o.kind==SC_DROP && o.subkind==2) || o.kind==SC_MOVE || (o.kind==SC_EXIT && o.subkind==SC_BRANCH && o.flags==SC_PROPAGATE):
     possible=true
     break
   if !possible: return

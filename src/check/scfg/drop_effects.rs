@@ -49,10 +49,10 @@ impl Paths<'_> {
     // Lowering retains a failure edge for every try and a fallthrough edge
     // after the final match arm. Only count exits allowed by the typed source.
     fn impossible_exit(&self, cfg: &Scfg, op: ScfgOp, sources: &[u32]) -> bool {
-        if op.target == op.target2 || op.src == SC_NO || op.origin_expr == SC_NO { return false; }
+        if op.flags == SC_GUARD || op.target == op.target2 || op.src == SC_NO || op.origin_expr == SC_NO { return false; }
         let id = ExprId(op.origin_expr);
         let expr = self.c.program.arena.get_expr(id).0;
-        if op.flags != 0 {
+        if op.flags == SC_PROPAGATE {
             return matches!(*expr, Expr::Try(inner) if !self.fallible[inner.0 as usize])
                 && !matches!(self.c.expr_res.get(&id), Some(ExprRes::OptTry));
         }
@@ -227,7 +227,7 @@ impl Operands {
                     }
                 }
             }
-            SC_EXIT if o.subkind == SC_BRANCH && o.flags != 0 && o.target != o.target2 && o.origin_expr != SC_NO => {
+            SC_EXIT if o.subkind == SC_BRANCH && o.flags == SC_PROPAGATE && o.target != o.target2 && o.origin_expr != SC_NO => {
                 match arena.get_expr(ExprId(o.origin_expr)).0 {
                     Expr::Try(_) => self.last_exit = index + 1,
                     Expr::Catch { inner, arms, propagate: true, .. } => {
@@ -264,7 +264,7 @@ fn collect_fn(paths: &Paths<'_>, cfg: &Scfg, facts: &Facts, f: &FnSig, out: &mut
         if facts.owns(ty) { owners[dst] = Some(Owner::new(f.id, site(op), ty)); }
     }
     if owners.iter().all(Option::is_none) && !cfg.ops.iter().any(|o| o.kind == SC_DROP && o.subkind == 2
-        || o.kind == SC_MOVE || o.kind == SC_EXIT && o.subkind == SC_BRANCH && o.flags != 0) { return; }
+        || o.kind == SC_MOVE || o.kind == SC_EXIT && o.subkind == SC_BRANCH && o.flags == SC_PROPAGATE) { return; }
     let mut writes = vec![0; size];
     writes[..n].fill(1);
     let mut operands = Operands::new(cfg);

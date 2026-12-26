@@ -1,0 +1,82 @@
+/// Replay dominating scalar guards in the verifier's relational domain.
+import ast.*; import tys.*; import scfg_ir.*; import scfg_state.*
+import verify_rel; import verify_smt.*
+
+struct Proof:
+ keys uint[8]
+ facts Env
+
+Proof._slot(key uint) uint uses alloc:
+ n=facts.vals.len
+ for i..n: if keys[i]==key: return i
+ if n==8: return NO
+ keys[n]=key; facts.vals.push(v_top()); n
+
+struct Guard:
+ sm *Sema
+ cfg const *Scfg
+ st const *ScfgState
+ root uint
+
+Guard._operand(id uint) uint:
+ if id>=sm.einfo.len || sm.einfo[id].ty!=T_U64: return NO
+ e=sm.ctx.exprs[id]; ei=sm.einfo[id]
+ if e.kind==EK_IDENT && ei.rk==RK_LOCAL:
+  k=local_root_key(sm,cfg.fn_id,ei.r1)
+  return if !st.is_addressed(k): k else: NO
+ if e.kind==EK_FIELD && ei.rk==RK_SLICE_LEN && e.a<sm.einfo.len:
+  b=sm.einfo[e.a]
+  if b.rk==RK_LOCAL && local_root_key(sm,cfg.fn_id,b.r1)==root: return root
+ NO
+
+// Require every leaf to be pure, even on the right of a short circuit.
+Guard._assume(p *Proof, id uint, truth bool, depth uint) bool uses alloc:
+ if depth==0 || id>=sm.ctx.exprs.len: return false
+ e=sm.ctx.exprs[id]
+ if e.kind==EK_CHAINED:
+  if !truth || e.d>6 || e.b!=e.d+1: return false
+  for i..e.d:
+   if !_compare(p,sm.ctx.ids[e.c+i],sm.ctx.ids[e.a+i],sm.ctx.ids[e.a+i+1],true): return false
+  return true
+ if e.kind!=EK_BINARY: return false
+ if (e.a==BO_LAND && truth) || (e.a==BO_LOR && !truth):
+  return _assume(p,e.b,truth,depth-1) && _assume(p,e.c,truth,depth-1)
+ _compare(p,e.a,e.b,e.c,truth)
+
+Guard._compare(p *Proof, cmp, lhs, rhs uint, truth bool) bool uses alloc:
+ if !is_cmp(cmp): return false
+ x=_operand(lhs); y=_operand(rhs)
+ if x==NO || y==NO: return false
+ a=p._slot(x); b=p._slot(y)
+ if a==NO || b==NO: return false
+ op=if truth: cmp else: verify_rel.inv_bo(cmp)
+ if op in BO_GT,BO_GE: return verify_rel.env_add_rel(&p.facts,b,if op==BO_GT: R_LTU else: R_LEU,a)
+ verify_rel.env_add_rel(&p.facts,a,verify_rel.bo_rel(op,false),b)
+
+pkg prove(sm *Sema, cfg const *Scfg, st const *ScfgState, root, a, b uint, indices bool) bool uses alloc:
+ if st.current_op==0 || st.current_op>cfg.ops.len || st.is_addressed(a) || st.is_addressed(b) || (indices && a==b): return false
+ end=st.current_op-1; stop=end; block=cfg.ops[end].block
+ use p=Proof{}
+ g=Guard{=sm cfg st root}
+ // Only unique predecessors can contribute. Joins, back edges, possible
+ // writes and exhausted work budgets all leave the original conflict intact.
+ for _..8:
+  if block==cfg.entry || block>=cfg.blocks.len: break
+  incoming=cfg.blocks[block].incoming
+  if incoming==0 || incoming>stop || end-incoming>256: break
+  for i in incoming..stop:
+   op=cfg.ops[i]
+   if op.block!=block || op.kind==SC_CHECK_SEND: continue
+   if !(op.kind in SC_COPY,SC_ASSIGN,SC_BORROW) || op.dst>=cfg.places.len: return false
+   d=cfg.places[op.dst]
+   if d.root_kind!=SC_ROOT_TEMP || d.projection_n!=0: return false
+  stop=incoming-1; edge=cfg.ops[stop]
+  if edge.kind!=SC_EXIT || edge.subkind!=SC_BRANCH || (block!=edge.target && block!=edge.target2): break
+  if edge.block>=cfg.blocks.len || cfg.blocks[edge.block].terminator_op!=stop: break
+  if edge.target!=edge.target2:
+   if edge.flags!=SC_GUARD || !g._assume(&p,edge.aux,block==edge.target,6): break
+   x=p._slot(a); y=p._slot(if a==b: root else: b)
+   if x==NO || y==NO: break
+   if verify_rel.env_check_rel(&p.facts,x,if indices: R_NE else: R_LEU,y)==CM_TRUE: return true
+  block=edge.block
+ false

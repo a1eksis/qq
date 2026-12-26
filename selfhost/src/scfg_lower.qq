@@ -83,7 +83,7 @@ _catch_expr(w *LowerWalk, eid,res uint, take bool) uses alloc mem io:
  ex=w.sm.ctx.exprs[eid]; val=_expr(w,ex.a,take); join=new_block(w); probe_blk=w.block
  for i..ex.c:
   ar=w.sm.ctx.carms[ex.b+i]; body=new_block(w); next=new_block(w)
-  w.block=probe_blk; expr_op(w,SC_EXIT,SC_BRANCH,eid,NO,val,NO,ar.tag_s,body,next,1)
+  w.block=probe_blk; expr_op(w,SC_EXIT,SC_BRANCH,eid,NO,val,NO,ar.tag_s,body,next,SC_PROPAGATE)
   w.block=body; _tail_copy(w,ar.b_s,ar.b_n,res,eid,take)
   if !w.cfg.blocks[w.block].closed: expr_goto(w,join,eid)
   probe_blk=next
@@ -166,7 +166,7 @@ _expr(w *LowerWalk, eid uint, take bool=false, returning bool=false, callback bo
   EK_MATCH: _match(w,ex.a,ex.b,ex.c,dst,eid,NO,take,returning)
   EK_TRY:
    a=_operand(w,ex.a,take); yes=new_block(w); no=new_block(w); join=new_block(w)
-   expr_op(w,SC_EXIT,SC_BRANCH,eid,NO,a,NO,0,yes,no,1)
+   expr_op(w,SC_EXIT,SC_BRANCH,eid,NO,a,NO,0,yes,no,SC_PROPAGATE)
    w.block=no; pending_drops(w,ex.file,ex.line,ex.col,a); _cleanup(w,0,0,eid,ex.file,ex.line,ex.col,NO,false)
    expr_op(w,SC_EXIT,SC_RETURN,eid,NO,a,NO,0,NO,0,1)
    w.block=yes; branch_value(w,eid,ex.a,a,dst,false); expr_goto(w,join,eid); w.block=join
@@ -244,7 +244,7 @@ _optional_value(w *LowerWalk, eid uint, bind bool) uint uses alloc mem io:
 _if(w *LowerWalk, id, origin, dst, eid uint, take bool, returning bool=false) uses alloc mem io:
  d=w.sm.ctx.ifs[id]; cond=_optional_value(w,d.cond,d.has_bind)
  yes=new_block(w); no=new_block(w); join=new_block(w)
- expr_op(w,SC_EXIT,SC_BRANCH,if d.has_bind: d.cond else: origin,NO,cond,NO,0,yes,no,0)
+ expr_op(w,SC_EXIT,SC_BRANCH,if d.has_bind: d.cond else: origin,NO,cond,NO,d.cond,yes,no,SC_GUARD)
  w.block=yes; dm=w.defers.len; lm=w.locals.len
  if d.has_bind && id<w.sm.if_var.len: bind_opt(w,w.sm.if_var[id],w.sm.if_ty[id],d.cond,cond)
  _tail_copy(w,d.th_s,d.th_n,dst,eid,take,returning); _leave_scope(w,dm,lm,cond=d.cond)
@@ -254,7 +254,7 @@ _if(w *LowerWalk, id, origin, dst, eid uint, take bool, returning bool=false) us
   el=w.sm.ctx.elifs[d.el_s+i]; w.block=probe_blk
   nxt=if i+1<d.el_n || d.eb_n>0: new_block(w) else: join
   ec=_optional_value(w,el.cond,el.has_bind); body=new_block(w)
-  expr_op(w,SC_EXIT,SC_BRANCH,if el.has_bind: el.cond else: origin,NO,ec,NO,0,body,nxt,0)
+  expr_op(w,SC_EXIT,SC_BRANCH,if el.has_bind: el.cond else: origin,NO,ec,NO,el.cond,body,nxt,SC_GUARD)
   w.block=body; dm=w.defers.len; lm=w.locals.len
   if el.has_bind && d.el_s+i<w.sm.elif_var.len: bind_opt(w,w.sm.elif_var[d.el_s+i],w.sm.elif_ty[d.el_s+i],el.cond,ec)
   _tail_copy(w,el.b_s,el.b_n,dst,eid,take,returning); _leave_scope(w,dm,lm,cond=el.cond)
@@ -294,7 +294,7 @@ _loop(w *LowerWalk, sid uint, cond_e, seed, range_hi, body_s, body_n, filter_e, 
  dm=w.defers.len; lm=w.locals.len; w.block=head; cond=NO
  if mode==0: cond=_optional_value(w,cond_e,st.flag)
  else { cond=mk_temp(w); stmt_op(w,SC_CALL,if mode==1: 5 else: 4,sid,cond,seed,NO,range_hi,0,0,0) }
- stmt_op(w,SC_EXIT,SC_BRANCH,sid,NO,cond,NO,0,body,done,0)
+ stmt_op(w,SC_EXIT,SC_BRANCH,sid,NO,cond,NO,if mode==0: cond_e else: 0,body,done,if mode==0: SC_GUARD else: 0)
  w.loops.push(LoopEntry{brk=done cont=head defer_mark=dm local_mark=lm})
  w.block=body
  if mode==0 && st.flag && sid<w.sm.sinfo.len:
@@ -310,7 +310,7 @@ _loop(w *LowerWalk, sid uint, cond_e, seed, range_hi, body_s, body_n, filter_e, 
  if filter_e!=NO:
   fv=_expr(w,filter_e); pass=new_block(w); skip=new_block(w)
   if w.temp_drops.len>0: flush_temp_drops(w,st.file,st.line,st.col,NO)
-  stmt_op(w,SC_EXIT,SC_BRANCH,sid,NO,fv,NO,0,pass,skip,0)
+  stmt_op(w,SC_EXIT,SC_BRANCH,sid,NO,fv,NO,filter_e,pass,skip,SC_GUARD)
   w.block=skip; goto_blk(w,head,NO,st.file,st.line,st.col); w.block=pass
  _stmts(w,body_s,body_n)
  if !w.cfg.blocks[w.block].closed:
@@ -396,7 +396,7 @@ _stmt(w *LowerWalk, sid uint, dst_out uint=NO, eid uint=NO, take bool=false, ret
   SK_FAIL: _return(w,sid,st.a,1)
   SK_GUARD:
    v=_expr(w,st.a); pass=new_block(w); exit=new_block(w)
-   stmt_op(w,SC_EXIT,SC_BRANCH,sid,NO,v,NO,0,pass,exit,0); w.block=exit
+   stmt_op(w,SC_EXIT,SC_BRANCH,sid,NO,v,NO,st.a,pass,exit,SC_GUARD); w.block=exit
    if st.b==GK_RETURN: _return(w,sid,st.c,0)
    elif st.b in GK_BREAK,GK_CONT: _loop_jump(w,sid,st.b==GK_BREAK)
    else: _return(w,sid,st.c,1)

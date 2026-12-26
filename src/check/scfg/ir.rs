@@ -1,5 +1,5 @@
 //! Flat records and stable operation codes shared with selfhost/src/scfg_ir.qq.
-use crate::ast::{AssignOp, BinOp, Expr, Stmt};
+use crate::ast::{AssignOp, BinOp, Expr, ExprId, Stmt};
 use crate::span::Span;
 use super::super::fx::FxMap;
 
@@ -32,6 +32,10 @@ pub const SC_TAKE_CAPTURE: u8 = 10;
 
 pub const SC_RETURN: u8 = 1;
 pub const SC_BRANCH: u8 = 2;
+pub const SC_PROPAGATE: u8 = 1;
+// Boolean branches use aux for the condition. Match tests and short-circuit
+// probes have different edge meanings and never carry this flag.
+pub const SC_GUARD: u8 = 2;
 pub const SC_TRUST_ENTER: u8 = 3;
 pub const SC_TRUST_EXIT: u8 = 4;
 pub const SC_UNINIT_WRITE: u8 = 5;
@@ -105,6 +109,8 @@ pub struct ScfgBlock {
     pub id: u32,
     pub op_count: u32,
     pub terminator_op: u32,
+    // One-based predecessor op, zero before the first edge, SC_NO at joins.
+    pub incoming: u32,
     pub closed: bool,
 }
 
@@ -153,6 +159,15 @@ impl Scfg {
 
     pub fn record(&mut self, op: ScfgOp) {
         let index = self.ops.len() as u32;
+        if op.kind == SC_EXIT && op.subkind == SC_BRANCH {
+            let mut edge = |target: u32| {
+                if let Some(block) = self.blocks.get_mut(target as usize) {
+                    block.incoming = if block.incoming == 0 { index + 1 } else { SC_NO };
+                }
+            };
+            edge(op.target);
+            if op.target2 != op.target { edge(op.target2); }
+        }
         if let Some(block) = self.blocks.get_mut(op.block as usize) {
             block.op_count += 1;
             if op.kind == SC_EXIT && matches!(op.subkind, SC_RETURN | SC_BRANCH) {
@@ -195,6 +210,7 @@ impl ScfgOp {
         self.place = place;
         self
     }
+    pub fn guard(mut self, id: ExprId) -> Self { self.flags = SC_GUARD; self.aux = id.0; self }
     pub fn aux(mut self, n: u32) -> Self { self.aux = n; self }
     pub fn targets(mut self, first: u32, second: u32) -> Self {
         self.target = first;

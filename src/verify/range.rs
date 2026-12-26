@@ -219,7 +219,11 @@ fn eval_un_val(op: MUnOp, a: Val) -> Val {
     }
 }
 fn trans_ord((x, rel, y): RelFact, (p, pr, q): RelFact, lt: Rel, le: Rel, out: &mut [RelFact], len: &mut usize) {
-    if (rel == lt && (pr == lt || pr == le)) || (rel == le && pr == lt) {
+    // A known inequality makes a weak ordering of the same two values strict.
+    if ((rel == le && pr == Rel::Ne) || (rel == Rel::Ne && pr == le))
+        && ((x == p && y == q) || (x == q && y == p)) {
+        push_fact(out, len, if rel == le { (x, lt, y) } else { (p, lt, q) });
+    } else if (rel == lt && (pr == lt || pr == le)) || (rel == le && pr == lt) {
         if y == p { push_fact(out, len, (x, lt, q)); }
         if q == x { push_fact(out, len, (p, lt, y)); }
     }

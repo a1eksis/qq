@@ -204,7 +204,7 @@ impl<'a> Walker<'a> {
         let yes = self.cfg.new_block();
         let mut no = self.cfg.new_block();
         let join = self.cfg.new_block();
-        self.expr_op(if parts.cond_bind.is_some() { parts.cond } else { origin }, jump(yes, no).data(SC_NO, cond, SC_NO));
+        self.expr_op(if parts.cond_bind.is_some() { parts.cond } else { origin }, jump(yes, no).guard(parts.cond).data(SC_NO, cond, SC_NO));
         self.block = yes;
         let mark = self.mark();
         self.bind_opt(parts.cond_bind.as_deref(), parts.cond, cond);
@@ -216,7 +216,7 @@ impl<'a> Walker<'a> {
             no = if i + 1 < parts.elifs.len() || !parts.else_body.is_empty() { self.cfg.new_block() } else { join };
             let val = self.optional_value(*c, bind.is_some());
             let yes = self.cfg.new_block();
-            self.expr_op(if bind.is_some() { *c } else { origin }, jump(yes, no).data(SC_NO, val, SC_NO));
+            self.expr_op(if bind.is_some() { *c } else { origin }, jump(yes, no).guard(*c).data(SC_NO, val, SC_NO));
             self.block = yes;
             let mark = self.mark();
             self.bind_opt(bind.as_deref(), *c, val);
@@ -336,7 +336,8 @@ impl<'a> Walker<'a> {
                 dst
             }
         };
-        self.stmt_op(sid, jump(body_bb, done).data(SC_NO, cond, SC_NO));
+        let branch = jump(body_bb, done).data(SC_NO, cond, SC_NO);
+        self.stmt_op(sid, if let Loop::While(e, _) = kind { branch.guard(e) } else { branch });
         self.loops.push(LoopMark { brk: done, cont: head, mark });
         self.block = body_bb;
         if let Loop::Range(_, _, name) = kind { self.bind(name); }
@@ -355,7 +356,7 @@ impl<'a> Walker<'a> {
             let pass = self.cfg.new_block();
             let skip = self.cfg.new_block();
             self.flush(span, SC_NO);
-            self.stmt_op(sid, jump(pass, skip).data(SC_NO, v, SC_NO));
+            self.stmt_op(sid, jump(pass, skip).guard(f).data(SC_NO, v, SC_NO));
             self.block = skip;
             self.goto(head, None, span);
             self.block = pass;
@@ -415,7 +416,7 @@ impl<'a> Walker<'a> {
                 let v = self.expr_value(cond);
                 let pass = self.cfg.new_block();
                 let exit = self.cfg.new_block();
-                self.stmt_op(id, jump(pass, exit).data(SC_NO, v, SC_NO));
+                self.stmt_op(id, jump(pass, exit).guard(cond).data(SC_NO, v, SC_NO));
                 self.block = exit;
                 match *action {
                     GuardAction::Return(e) => self.finish(Some(id), e, false),

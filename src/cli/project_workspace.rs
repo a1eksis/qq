@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -36,11 +36,49 @@ fn workspace_key(s: &str) -> bool {
     })
 }
 
+fn workspace_hint(text: &str) -> bool {
+    let (mut top, mut quote, mut multiline) = (true, 0, false);
+    for line in text.lines() {
+        if !multiline {
+            quote = 0;
+            let line = line.trim_start();
+            let table = line.starts_with('[');
+            if (top || table) && workspace_key(line) { return true; }
+            if table { top = false; continue; }
+        }
+        let mut bytes = line.as_bytes();
+        while let Some((&b, rest)) = bytes.split_first() {
+            bytes = rest;
+            if quote != 0 {
+                if quote == b'"' && b == b'\\' && !bytes.is_empty() {
+                    bytes = &bytes[1..];
+                } else if b == quote {
+                    if !multiline {
+                        quote = 0;
+                    } else if bytes.starts_with(&[quote; 2]) {
+                        bytes = &bytes[2..];
+                        while bytes.first() == Some(&quote) { bytes = &bytes[1..]; }
+                        quote = 0;
+                        multiline = false;
+                    }
+                }
+            } else if b == b'#' {
+                break;
+            } else if matches!(b, b'"' | b'\'') {
+                quote = b;
+                multiline = bytes.starts_with(&[b; 2]);
+                if multiline { bytes = &bytes[2..]; }
+            }
+        }
+    }
+    false
+}
+
 fn parse_members(text: &str) -> Result<Option<Vec<String>>, String> {
     if !text.contains("workspace") && !text.contains("\\u") && !text.contains("\\U") { return Ok(None); }
     let (mut top, mut inside, mut workspace) = (true, false, false);
     let mut members = None;
-    let hinted = || text.lines().any(|s| workspace_key(s.trim_start()));
+    let hinted = || workspace_hint(text);
     let mut lines = fields(text);
     while let Some(line) = lines.next() {
         if line.is_empty() {
@@ -96,15 +134,34 @@ fn parse_members(text: &str) -> Result<Option<Vec<String>>, String> {
 
 fn member_dirs(root: &Path, members: &[String]) -> Result<Vec<PathBuf>, String> {
     let mut dirs = Vec::with_capacity(members.len());
+    let mut seen = BTreeMap::<PathBuf, bool>::new();
     for member in members {
         let path = super::safe_manifest_path(root, member)
             .ok_or_else(|| format!("workspace_unsafe_member:{member}"))?;
         if !path.is_dir() { return Err(format!("workspace_missing_member:{member}")); }
-        let manifest = path.join("qq.toml");
-        let meta = fs::symlink_metadata(&manifest)
-            .map_err(|_| format!("workspace_missing_member:{member}"))?;
-        if meta.file_type().is_symlink() { return Err(format!("symlinked manifest: {}", manifest.display())); }
-        if !meta.is_file() { return Err(format!("workspace_missing_member:{member}")); }
+        // A listed member must discover this root from its own directory.
+        for dir in path.ancestors().take_while(|dir| *dir != root) {
+            if let Some(&present) = seen.get(dir) {
+                if dir == path && !present { return Err(format!("workspace_missing_member:{member}")); }
+                break;
+            }
+            let manifest = dir.join("qq.toml");
+            let text = metadata(&manifest).map_err(|err| {
+                if let Ok(meta) = fs::symlink_metadata(&manifest) {
+                    if meta.file_type().is_symlink() { return format!("symlinked manifest: {}", manifest.display()); }
+                    if dir == path && !meta.is_file() { return format!("workspace_missing_member:{member}"); }
+                }
+                err
+            })?;
+            seen.insert(dir.to_owned(), text.is_some());
+            if let Some(text) = text {
+                if !matches!(parse_members(&text), Ok(None)) {
+                    return Err(format!("workspace_nested_member:{member}"));
+                }
+            } else if dir == path {
+                return Err(format!("workspace_missing_member:{member}"));
+            }
+        }
         dirs.push(fs::canonicalize(path).map_err(|e| e.to_string())?);
     }
     Ok(dirs)
@@ -112,7 +169,8 @@ fn member_dirs(root: &Path, members: &[String]) -> Result<Vec<PathBuf>, String> 
 
 pub(super) fn lock_root(project: &Path) -> Result<(PathBuf, Vec<PathBuf>), String> {
     let project_canon = fs::canonicalize(project).map_err(|e| format!("canonicalize {}: {e}", project.display()))?;
-    for dir in project_canon.ancestors().take(64) {
+    // Count the project itself as well as the 64 allowed member path components.
+    for dir in project_canon.ancestors().take(65) {
         if let Some(text) = metadata(&dir.join("qq.toml"))?
             && let Some(members) = parse_members(&text)?
         {

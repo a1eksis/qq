@@ -102,8 +102,10 @@ def check(qq: Path, qqc: Path, root: Path):
 
     # An incomplete sibling edit cannot affect an active route. Classifying
     # a lock-only snapshot still requires every sibling declaration.
-    (other / "qq.toml").write_text('name="other"\n[deps]\nfixture = { path =\n')
-    expect("active child during a sibling edit", app, "helper", 9)
+    for delimiter in ("", '"' * 3, "'" * 3):
+        prefix = f"description={delimiter}\n[workspace]\n{delimiter}\n" if delimiter else ""
+        (other / "qq.toml").write_text(prefix + 'name="other"\n[deps]\nworkspace="1.0.0"\nfixture = "\n')
+        expect("active child during a sibling edit", app, "helper", 9)
     manifest(app, dev=["fixture"])
     local.write_text("value() int: 11\n")
     expect("local shadows an inactive dev pin during a sibling edit", app, "fixture", 11)
@@ -126,6 +128,58 @@ def check(qq: Path, qqc: Path, root: Path):
         p = run(tool, app, "run", "-t", "interp")
         assert p.returncode == 1 and "bad_workspace_manifest" in p.stderr, p
     root_doc.write_text(clean)
+
+    outer = root / "overlap"
+    normal, nested = outer / "normal", outer / "nested"
+    inner = nested / "inner"
+    for project in normal, nested, inner:
+        manifest(project, dev=["fixture"] if project == nested else ())
+        (project / "src/main.qq").write_text('main() int: 0\ntest "member": assert(true)\n')
+    with (nested / "qq.toml").open("a") as file:
+        file.write('[workspace]\nmembers = ["inner"]\n')
+    outer_doc = outer / "qq.toml"
+    outer_doc.write_text('[workspace]\nmembers = ["normal"]\n')
+    for project in outer, nested:
+        p = run(qq, project, "sync", "--json")
+        assert p.returncode == 0 and json.loads(p.stdout)["ok"], p
+    p = run(qq, nested, "why", "fixture", "--json")
+    assert p.returncode == 0 and json.loads(p.stdout)["path"] == ["fixture"], p
+    outer_lock = (outer / "qq.lock").read_bytes()
+    for member in "nested", "nested/inner":
+        outer_doc.write_text(f'[workspace]\nmembers = ["normal", "{member}"]\n')
+        reason = f"workspace_nested_member:{member}"
+        for args in (("sync",), ("why", "fixture")):
+            p = run(qq, outer, *args, "--json")
+            assert p.returncode == 1 and json.loads(p.stdout) == {"ok": False, "err": reason}, p
+        p = run(qq, outer, "test", "--workspace", "-t", "interp", "--json")
+        assert p.returncode == 2 and reason in p.stderr, p
+        for tool in qq, qqc:
+            p = run(tool, normal, "run", "-t", "interp")
+            assert p.returncode == 1 and reason in p.stderr, p
+        assert (outer / "qq.lock").read_bytes() == outer_lock
+
+    deep_root = root / "deep"
+    relative = "/".join(["d"] * 64)
+    deep = deep_root / relative
+    deep_fixture = deep.with_name("fixture")
+    manifest(deep_fixture)
+    manifest(deep)
+    (deep / "qq.toml").write_text('[deps]\nfixture = { path = "../fixture" }\n')
+    (deep / "src/main.qq").write_text(
+        'import fixture\nmain() int: fixture.value()\ntest "deep member": assert(fixture.value() == 7)\n'
+    )
+    (deep_fixture / "src/lib.qq").write_text("value() int: 7\n")
+    (deep_root / "qq.toml").write_text(f'[workspace]\nmembers = ["{relative}"]\n')
+    p = run(qq, deep_root, "sync", "--json")
+    assert p.returncode == 0 and json.loads(p.stdout)["n"] == 1, p
+    p = run(qq, deep / "src", "why", "fixture", "--json")
+    assert p.returncode == 0 and json.loads(p.stdout)["path"] == ["fixture"], p
+    for tool in qq, qqc:
+        p = run(tool, deep, "run", "-t", "interp")
+        assert p.returncode == 7 and not p.stderr, p
+    p = run(qq, deep / "src", "test", "--workspace", "-t", "interp", "--json")
+    require_cases(p, [deep / "src/main.qq"], "deep member")
+    assert not (deep / "qq.lock").exists()
 
     # Removing the final declaration leaves the verified snapshot available offline.
     for path in (plain, app, other):

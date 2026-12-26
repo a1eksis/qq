@@ -13,11 +13,29 @@ read_members(sp *Pool, root str, out *Vec<str>, err *str, check_root bool=false)
   if !pkg_manifest.parse_deps_str(sp,text,&deps,err,none):
    *err="bad_workspace_manifest"
    return false
+ use seen=map.str_new()
  for member in out:
   dir = pkg_cache.require_under(sp,root,member,true,err)
   if dir.len==0: return false
-  manifest = pkg_cache.join_raw(sp, dir, "qq.toml")
-  if !pkg_cache.require_real_file(sp, manifest, err): return false
+  first=true
+  // A listed member must discover this root from its own directory.
+  while dir!=root:
+   if present=seen.get(dir):
+    if first&&present==0 { *err=join3(sp,"missing:",dir,"/qq.toml"); return false }
+    break
+   manifest=pkg_cache.join_raw(sp,dir,"qq.toml")
+   if fs.path_kind(manifest)==fs.PK_MISSING:
+    if first { *err=join2(sp,"missing:",manifest); return false }
+    seen.set(dir,0)
+   else:
+    use scratch=pool_new()
+    read_err=""
+    body=pkg_manifest.read_text(&scratch,manifest,&read_err)
+    if read_err.len>0 { *err=sp.dup(read_err); return false }
+    if has_workspace(body) { *err=join2(sp,"workspace_nested_member:",member); return false }
+    seen.set(dir,1)
+   first=false
+   dir=str.path_dir(dir)
  true
 
 // On malformed input only, distinguish a broken workspace from an unrelated ancestor.
@@ -33,12 +51,36 @@ _workspace_line_hint(line str) bool uses alloc:
   s=s[1..]
  str.starts_with(s,"workspace")&&(s.len==9||s[9] in '.',']','=',' ','\t','\r')
 
+_workspace_hint(text str) bool uses alloc:
+ top=true; quote=0 as byte; multiline=false
+ for line in str.lines(text):
+  if !multiline:
+   quote=0
+   table=str.starts_with(str.trim_left(line),"[")
+   if (top||table)&&_workspace_line_hint(line): return true
+   if table { top=false; continue }
+  i=0
+  while i<line.len:
+   b=line[i]; i++
+   if quote!=0:
+    if quote=='"'&&b=='\\':
+     if i<line.len: i++
+    elif b==quote:
+     if !multiline: quote=0
+     elif i+1<line.len&&line[i]==quote&&line[i+1]==quote:
+      i+=2
+      while i<line.len&&line[i]==quote: i++
+      quote=0; multiline=false
+   elif b=='#': break
+   elif b in '"','\'':
+    quote=b
+    multiline=i+1<line.len&&line[i]==b&&line[i+1]==b
+    if multiline: i+=2
+ false
+
 pkg has_workspace(text str) bool uses alloc:
  if !str.contains(text,"workspace")&&!str.contains(text,"\\u")&&!str.contains(text,"\\U"): return false
- doc=toml.parse(text) !_ {
-  for line in str.lines(text): if _workspace_line_hint(line): return true
-  return false
- }
+ doc=toml.parse(text) !_ { return _workspace_hint(text) }
  for i..doc.len():
   section=doc.section(i)
   if section=="workspace"||str.starts_with(section,"workspace."): return true
@@ -197,7 +239,8 @@ pkg discover_workspace(sp *Pool, start str, err *str) str uses io alloc mem:
   cwd=os.cwd() !_ { *err="cwd_fail"; return "" }
   norm_path(sp,sp.dup(cwd.as_str()))
  else: norm_path(sp,start)
- for _..64:
+ // The caller can be 63 levels below a member with a 64-component path.
+ for _..128:
   path=pkg_cache.join_raw(sp,dir,"qq.toml")
   kind=fs.path_kind(path)
   if kind==fs.PK_LINK { *err=join2(sp,"symlink:",path); return "" }

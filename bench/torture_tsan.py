@@ -963,7 +963,7 @@ main() uses alloc io mem sync panic:
     ),
     TsanCase(
         name="issue41_pool_close_late_waiters",
-        description="Pool.close coordinates waiters that observed pending work before teardown",
+        description="Late Pool.wait callers stay blocked until close drains work",
         code="""import std/sync
 import std/time
 import std/vec
@@ -1000,14 +1000,13 @@ main() uses alloc io mem sync panic:
   job = PoolCloseJob{gate=&gate entered=&job_entered}
   assert(trust { pool.submit(pool_close_job, (&job) as uint) })
   while job_entered.load() == 0: _ = 0
-  pool.state.pmu.lock()
   entered = sync.atomic(0)
   finished = sync.atomic(0)
   arg = PoolCloseArg{pool=&pool entered=&entered finished=&finished}
   ct = sync.spawn(pool_close_pool, (&arg) as uint) !_: trap()
   closing = false
   for _..1000:
-   closing = pool.state.closing_f.load() != 0
+   closing = pool.is_closing()
    if closing: break
    time.sleep_ms(1)
   assert(closing)
@@ -1019,14 +1018,17 @@ main() uses alloc io mem sync panic:
    if registered: break
    time.sleep_ms(1)
   assert(registered)
-  time.sleep_ms(2)
+  early_finish = false
+  for _..100:
+   if finished.load() != 0:
+    early_finish = true
+    break
+   time.sleep_ms(1)
   gate.store(1)
-  while pool.state.pending.load() != 0: _ = 0
-  pool.state.pmu.unlock()
   for i..waits.len: _ = waits[i].join()
   waits.close()
   _ = ct.join()
-  assert(finished.load() == 9)
+  assert(!early_finish && finished.load() == 9)
  puts("OK")
 """,
     ),

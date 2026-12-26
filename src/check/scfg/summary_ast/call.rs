@@ -252,6 +252,10 @@ impl Walk<'_> {
             if recv.7 != NONE && let Some(base) = recv_expr {
                 returned.7 = self.returned_fields(recv.7, c.ty_of(base), cs.ret_self_fmask);
             }
+            if recv.0 & 2 != 0 && cs.ret_self_anchor == 0
+                && recv_expr.is_some_and(|base| self.param0_strings(base, cs.ret_self_fmask)) {
+                returned.4 = cs.ret_self_fmask;
+            }
             if recv.2 & (1 << 63) != 0 && cs.ret_self_fmask != 0 {
                 returned.2 = cs.ret_self_fmask;
                 returned.3 = cs.ret_self_anchor;

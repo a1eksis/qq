@@ -19,6 +19,20 @@ impl Walk<'_> {
                 && self.locals.iter().rev().find(|(n, ..)| n == name).is_some_and(|(_, _, param)| *param))
     }
 
+    // A direct receiver call can forward bytes selected from the first parameter.
+    pub(super) fn param0_strings(&self, id: ExprId, fields: u64) -> bool {
+        if fields == 0 || fields >> 31 != 0 || !self.param0_ident(id) { return false; }
+        let Some((sid, true)) = self.c.types.struct_id_of(self.c.ty_of(id)) else { return false };
+        let record = &self.c.types.structs[sid.0 as usize];
+        let mut bits = fields;
+        while bits != 0 {
+            let i = bits.trailing_zeros() as usize;
+            if record.fields.get(i).is_none_or(|f| f.ty != self.c.types.str_) { return false; }
+            bits &= bits - 1;
+        }
+        true
+    }
+
     pub(super) fn mark_param0_mut(&mut self, mut id: ExprId) {
         for _ in 0..16 {
             if let Expr::Call { callee, .. } = self.c.program.arena.get_expr(id).0

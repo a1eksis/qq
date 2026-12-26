@@ -240,6 +240,33 @@ Payload.close() uses alloc: owner.close()
         rewrite = write.replace("b.view()", "spare.view()") + f" use second={slot}.take()\n"
         yield case + "_rewrite", source + rewrite + " spare.close()\n *out.saved\n", []
 
+    # Returned bytes follow each possible record, including a constructor with no field loans.
+    row = """import std/str
+struct Row: first,other str
+Row.get() str: first
+wrap(p *Row) str: p.get()
+make(s str) Row: Row{first=s}
+f(flag bool) uint uses alloc:
+ a=str.buf_from("x")
+ b=str.buf_from("y")
+"""
+    pair = "x=Row{first=a.as_str() other=b.as_str()}"
+    choice = "x=Row{first=a.as_str()}; y=Row{first=b.as_str()}"
+    for name, source, mutate, binding in (
+        ("selected", pair, "a", 14), ("sibling", pair, "b", 0),
+        ("literal", 'x=Row{first="x" other=b.as_str()}', "b", 0),
+        ("constructor", "s=a.as_str(); x=make(s); x.other=s", "a", 4),
+        ("either_a", choice, "a", 14), ("either_b", choice, "b", 39),
+    ):
+        choose = "; if flag: p=&y" if source == choice else ""
+        expected = [("E130", (13, 2), (9, binding), (12, 2))] if binding else []
+        yield "returned_string_" + name, row + f""" {source}
+ p=&x{choose}
+ v=wrap(p)
+ {mutate}.clear()
+ v.len
+""", expected
+
     # The address refers to the pointer slot. Replacing it must leave the old pointee live.
     yield "replace_field", header + """run(o,m *Pair):
  h=Holder{&o.left}; q=&h; p=&q

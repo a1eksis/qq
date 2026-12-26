@@ -203,7 +203,7 @@ impl Walk<'_> {
                 }
                 if value.0 & 2 != 0 && let Some(fields) = self.param0_fields(id) {
                     let ty = self.c.ty_of(id);
-                    if !self.facts.escape(ty) || self.c.vec_buf_elem(ty)
+                    if ty == c.types.str_ || !self.facts.escape(ty) || self.c.vec_buf_elem(ty)
                         .is_some_and(|(_, pointer, element)| !pointer && !self.facts.escape(element)) {
                         value.4 = fields;
                     }

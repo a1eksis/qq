@@ -81,6 +81,30 @@ pub(super) fn precise(c: &Checked, cfg: &Scfg, st: &State, src: u32, expression:
     seen
 }
 
+// Literal fields also contribute to the whole record. A call result can
+// carry unprojected backing even when a sibling later copies the same loan.
+fn sibling_backing(cfg: &Scfg, st: &State, field: u64) -> bool {
+    let root = root_only(field);
+    if root_kind(root) != SC_ROOT_LOCAL || field & (1 << 52) != 0 { return false; }
+    let mut found = false;
+    for &d in &st.deps {
+        if root_only(d.place) != root { continue; }
+        if d.place != root {
+            if overlap(d.place, field) { return false; }
+            continue;
+        }
+        if d.generation != 0 || d.conditional || !st.deps.iter().any(|p| p.place != root && root_only(p.place) == root
+            && *p == Dep { place: p.place, ..d }) { return false; }
+        found = true;
+    }
+    if !found { return false; }
+    let mut writes = cfg.ops.iter().enumerate().filter(|(_, op)| place_key(cfg, op.dst) == root);
+    let Some((i, bind)) = writes.next() else { return false };
+    if i == 0 || bind.kind != SC_ASSIGN || writes.next().is_some() { return false; }
+    let value = cfg.ops[i - 1];
+    value.kind == SC_ASSIGN && value.dst == bind.src && value.src == SC_NO && value.target != 0
+}
+
 pub(super) fn returned(cfg: &Scfg, st: &mut State, dst: u64, src: u32, fields: u64, kind: u8, span: ScfgSpan) {
     let key = place_key(cfg, src);
     let deps: Vec<_> = st.source_deps(key).copied().filter(|d| d.physical()).collect();
@@ -90,7 +114,11 @@ pub(super) fn returned(cfg: &Scfg, st: &mut State, dst: u64, src: u32, fields: u
             let _ = add_dep(st, Dep { place: dst, target: compose_field(key, i), origin: span, kind, ..Dep::default() });
         }
         for d in &deps {
-            let _ = add_dep(st, Dep { place: dst, target: compose_field(d.target, i), origin: span, kind, address: false, ..*d });
+            let field = compose_field(d.target, i);
+            if d.address && kind == 0 && !sibling_backing(cfg, st, field) {
+                projection::copy_elements(st, dst, field, false);
+            }
+            let _ = add_dep(st, Dep { place: dst, target: field, origin: span, kind, address: false, ..*d });
         }
     }
 }

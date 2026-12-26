@@ -1,6 +1,6 @@
 /// Field-mask, receiver-storage, param-0, and bounded store-path helpers for Safety CFG summaries.
 import ast.*; import tys.*; import scfg_ir.*; import scfg_sum_util.*
-import scfg_sum_storage; import owned; import safety_util; import std/vec; import scfg_slots.*
+import scfg_sum_storage; import owned; import safety_util; import std/vec; import scfg_slots.*; import scfg_string_fields
 
 pkg struct SumMask:
  b, a, sf, sa, p0f uint
@@ -254,9 +254,11 @@ _inline_param0_path(w *SumWalk, eid uint) bool:
 
 pkg param0_fields(w *SumWalk, eid uint) uint:
  pb=decode_path(store_path(w, eid, 1))
- if pb.ok && pb.len>0 && _inline_param0_path(w, eid):
-  f0=pb.fields[0]; if f0<63: 1<<f0 else: 1<<63
- else: 0
+ if pb.ok && pb.len>0 && _inline_param0_path(w,eid): slot_bit(pb.fields[0]) else: 0
+
+pkg param0_receiver(w *SumWalk, m SumMask, eid, fields, anchor uint) SumMask:
+ if (m.b&2)!=0 && anchor==0 && is_param0_ident(w,eid) && scfg_string_fields.selected(w.sm,w.sm.einfo[eid].ty,fields): m.p0f=fields
+ m
 
 pkg mark_param0_mut(w *SumWalk, eid uint):
  cur=eid
@@ -274,8 +276,7 @@ pkg param0_address(w *SumWalk, eid uint) uint:
  ex=sm.ctx.exprs[eid]
  if !is_param0_ident(w, ex.a) || ex.a>=sm.einfo.len || sm.einfo[ex.a].ty>=sm.tys.len || sm.tys[sm.einfo[ex.a].ty].kind!=K_PTR:
   return 1<<63
- f=sm.einfo[eid].r2
- if f<63: 1<<f else: 1<<63
+ slot_bit(sm.einfo[eid].r2)
 
 _source_path(w *SumWalk, eid, slot, suffix uint) uint:
  sm=w.sm; cur=eid

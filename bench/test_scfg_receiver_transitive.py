@@ -52,6 +52,16 @@ interface_field() uint uses alloc:
  forward(&a as Getter)
  n=y.len
  x.len+n
+struct Word: n uint
+Word.as_ptr() *uint: &n
+struct Slot: val Word
+struct Table: slots *Slot
+Table.entry(i uint) *uint: trust { sp=slots+i*Slot.size; sp.val.as_ptr() }
+choose(p *Slot,b bool) *uint:
+ local Slot
+ sp=p
+ if b: sp=&local
+ sp.val.as_ptr()
 '''
 
 
@@ -86,10 +96,10 @@ def main() -> int:
     with tempfile.TemporaryDirectory(prefix="scfg_receiver_transitive_", dir=ROOT / "target") as directory:
         source = Path(directory) / "receiver_transitive.qq"
         source.write_text(SOURCE)
-        expected = (("E130", 8), ("E130", 15), ("E130", 23), ("E130", 31), ("E130", 44))
+        expected = (("E122", 50), ("E130", 8), ("E130", 15), ("E130", 23), ("E130", 31), ("E130", 44))
         reports = tuple(run(binary.resolve(), source) for binary in (args.stage0, args.selfhost))
         assert reports == (expected, expected), reports
-    print("Transitive receiver aliases 5/5 paired cases passed")
+    print("Transitive receiver aliases 7/7 paired cases passed")
     return 0
 
 

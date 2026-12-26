@@ -124,8 +124,25 @@ pub(super) fn returned(c: &Checked, cfg: &Scfg, st: &mut State, facts: &Facts, s
         }
         return false;
     }
+    let roots = receiver_keys(c, cfg, st, op);
+    let handle = place_key(cfg, op.place);
+    // A copied pointer is a local slot, but its projected fields live in the caller.
+    // Keep the slot's mutation epoch only when a definite backing is also tracked.
+    let borrowed = summary.ret_self_anchor != 0 && root_kind(handle) == SC_ROOT_LOCAL
+        && roots.len() > 1 && handle & (1 << 52) == 0
+        && matches!(c.program.arena.get_expr(expression).0, Expr::Ident(_) | Expr::Field { .. })
+        && assign::selection(c, cfg, &st.deps, op.place, false, matches!(c.types.get(recv), Ty::Ptr { .. }))
+            .is_some_and(|(keys, first, definite)| {
+                if !definite || first != 1 || keys.len() != 2 { return false; }
+                let target = keys[1];
+                if root_kind(target) != SC_ROOT_PARAM || !roots.contains(&target) { return false; }
+                let slot = (target & 0x00ff_ffff) as usize;
+                cfg.function(c).is_some_and(|f| if slot == 0 { f.recv.is_some() } else {
+                    f.params.get(slot - 1).is_some_and(|p| matches!(c.types.get(p.1), Ty::Ptr { .. }))
+                })
+            });
     let mut pending = Vec::new();
-    for root in receiver_keys(c, cfg, st, op) {
+    for root in roots {
         for i in 0..63 {
             if summary.ret_self_fmask & (1 << i) == 0 || i >= fields.len() { continue; }
             let key = compose_field(root, i as u64);
@@ -141,7 +158,7 @@ pub(super) fn returned(c: &Checked, cfg: &Scfg, st: &mut State, facts: &Facts, s
                 pending.extend(st.deps.iter().copied().filter(|d| d.place == root && !d.address && d.target != dst)
                     .map(|d| Dep { place: dst, address: false, ..d }));
             }
-            let lifetime = summary.ret_self_anchor & (1 << i) != 0;
+            let lifetime = summary.ret_self_anchor & (1 << i) != 0 && !(borrowed && root == handle);
             pending.push(Dep { place: dst, target: key, origin: op.span, epoch: !lifetime, ..Dep::default() });
         }
     }

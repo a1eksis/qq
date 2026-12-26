@@ -1,6 +1,6 @@
 /// Receiver, parameter-0, and retained-store helpers for `SC_CALL` transfer in Safety CFG.
 import ast.*; import tys.*; import scfg_ir.*; import scfg_state.*; import scfg_sum_util.*
-import scfg_alias.*; import scfg_ops.*
+import scfg_alias.*; import scfg_ops.*; import scfg_assign
 import safety_flags; import safety_util; import std/vec
 
 _is_owning_ty(sm *Sema, ty uint) bool: ty!=NO && ty<sm.ty_flags.len && (sm.ty_flags[ty] & safety_flags.OWN)!=0
@@ -118,6 +118,14 @@ pkg receiver_returned(sm *Sema, cfg const *Scfg, st *ScfgState, cs ScfgFnSum, op
     ft=sm.sfields[si.f_s+fi].ty
     if ft>=T_BOOL && ft<=T_F64: _=st.add_dep(dst,compose_field_key(key,fi),0,op.span,0,4)
   return false
+ // Only a definite pointer into a tracked caller keeps the local slot as an epoch alone.
+ handle=place_key(cfg,op.place); borrowed=false
+ if cs.ret_self_anchor!=0 && key_root_kind(handle)==SC_ROOT_LOCAL && rks.len>1 && (handle & (1<<52))==0 && (sm.ctx.exprs[re].kind in EK_IDENT,EK_FIELD) && cfg.fn_id<sm.fns.len:
+  use keys=vec.new<uint>(); definite=false
+  first=scfg_assign.selection(sm,cfg,&st.deps,op.place,&keys,&definite,false,sm.is_ptr(sm.einfo[re].ty))
+  if definite && first==1 && keys.len==2 && key_root_kind(keys[1])==SC_ROOT_PARAM && safety_util.has_u(&rks,keys[1]):
+   slot=keys[1] & 0x00ffffff; f=sm.fns[cfg.fn_id]
+   borrowed=if slot==0: f.recv!=NO else: slot<=f.par_n && sm.is_ptr(sm.fparams[f.par_s+slot-1].ty)
  use pend=vec.new<ScfgDep>()
  for ri..rks.len:
   root=rks[ri]
@@ -134,7 +142,7 @@ pkg receiver_returned(sm *Sema, cfg const *Scfg, st *ScfgState, cs ScfgFnSum, op
      d=st.deps[di]
      if d.place==root && (d.flags & 1)==0 && d.target!=dst:
       pend.push(ScfgDep{place=dst target=d.target gen=d.gen origin=d.origin kind=d.kind flags=d.flags & (~1) storage_place=d.storage_place storage_tail=d.storage_tail})
-   is_lt=(cs.ret_self_anchor & (1<<fi))!=0
+   is_lt=(cs.ret_self_anchor & (1<<fi))!=0 && !(borrowed && root==handle)
    efl=if is_lt: 0 as byte else: 4 as byte
    pend.push(ScfgDep{place=dst target=fk gen=0 origin=op.span kind=0 flags=efl})
  for pi..pend.len { d=pend[pi]; _=st.add_dep(d.place, d.target, d.gen, d.origin, d.kind, d.flags, d.storage_place, d.storage_tail) }

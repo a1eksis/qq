@@ -210,6 +210,28 @@ impl Checker<'_> {
         self.emit_result_error(site, at, format!("owning expression must yield a value on all paths ({hint})"), "owning expression starts here");
     }
 
+    pub(super) fn catch_none_condition(&self, arena: &Arena, id: ExprId, ty: TyId, before: usize) -> bool {
+        self.diags.items.len() > before && matches!(arena.get_expr(id).0, Expr::Catch { arms, .. }
+            if arms.iter().any(|a| self.catch_none_tail(arena, &a.body, ty) && !self.stmts_diverge(arena, &a.body)))
+    }
+
+    fn catch_none_tail(&self, arena: &Arena, body: &[StmtId], ty: TyId) -> bool {
+        ty != self.types.void && ty != self.types.error && !self.types.is_opt(ty) && body.last().is_some_and(|&s| {
+            matches!(arena.get_stmt(s).0, Stmt::Expr(e) if matches!(arena.get_expr(*e).0, Expr::None))
+        })
+    }
+
+    pub(super) fn check_catch_tail(&mut self, arena: &Arena, ctx: &FnCtx, body: &[StmtId], inner: ExprId, (from, to): (TyId, TyId), site: Span) {
+        if !self.catch_none_tail(arena, body, to) {
+            self.check_tail_compat(arena, ctx, body, from, to, site);
+            return;
+        }
+        let (source, at) = arena.get_expr(inner);
+        let reason = if matches!(source, Expr::Call { .. }) { "success type comes from this call" } else { "success type comes from this expression" };
+        let msg = format!("catch arm must yield '{}' or exit (use 'return none' in a function returning an optional)", self.types.display(to));
+        self.emit_result_error(site, at, msg, reason);
+    }
+
     fn emit_result_error(&mut self, site: Span, at: Span, msg: String, reason: &str) {
         self.diags.error("E116", site, msg);
         if (site.file, site.start) != (at.file, at.start) {

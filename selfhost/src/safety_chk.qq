@@ -134,16 +134,17 @@ record_catch_cands(sm *Sema, ai uint, ca CatchArm, ii ExprInfo, handled uint) us
    if ok: sm.strs.push(tg)
  sm.carm_es[ai] = s; sm.carm_en[ai] = sm.strs.len - s
 
-check_catch_arm(fc *chk.FnCtx, it, at, bs, bn uint, need_val bool, fi, ln, col uint) byte uses alloc mem io:
+check_catch_arm(fc *chk.FnCtx, it, at, bs, bn uint, need_val bool, inner uint, fallback SourceLoc) byte uses alloc mem io:
  sm = fc.sm
  is_sl = sm.is_slice_like(sm.unwrap_opts(it))
  if fc.report && need_val && it != T_VOID && it != T_ERR && !block_exits(sm, bs, bn):
-  ef = fi; el = ln; ec = col
-  if bn > 0 { ls = sm.ctx.stmts[sm.ctx.ids[bs + bn - 1]]; ef = ls.file; el = ls.line; ec = ls.col }
+  loc = fallback
+  if bn > 0 { ls = sm.ctx.stmts[sm.ctx.ids[bs + bn - 1]]; loc = SourceLoc{ls.file ls.line ls.col} }
   if at == T_VOID:
    msg = trust { pool.join3(&sm.ctx.sp, "catch arm must yield a value of type '", sm.fmt_ty(it), "' or diverge") }
-   err_code(sm.ctx, "E116", ef, el, ec, msg)
-  else: check_tail_compat(fc, bs, bn, at, it, ef, el, ec)
+   err_code(sm.ctx, "E116", loc.file, loc.line, loc.col, msg)
+  elif result_diag.catch_none_tail(sm, bs, bn, it): result_diag.catch_none_result(sm, loc, inner, it)
+  else: check_tail_compat(fc, bs, bn, at, it, loc.file, loc.line, loc.col)
  af = block_arr_flags(sm, bs, bn, fc.report && need_val && is_sl)
  if is_sl: af & (~ARR_PACKED) else: af
 

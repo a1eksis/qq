@@ -239,7 +239,7 @@ impl Checker<'_> {
                         if at == self.types.void {
                             self.diags.error("E116", aspan, format!("catch arm must yield a value of type '{}' or diverge", self.types.display(it)));
                         } else {
-                            self.check_tail_compat(arena, ctx, &arm.body, at, it, aspan);
+                            self.check_catch_tail(arena, ctx, &arm.body, *inner, (at, it), aspan);
                         }
                     }
                 }

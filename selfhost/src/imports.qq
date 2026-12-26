@@ -25,14 +25,29 @@ const _SYM_MASK uint[14] = [NO, NO, SYM_GLOBAL|SYM_CONST|SYM_CONST_ARR|SYM_FN,
  SYM_CONST, SYM_CONST_ARR, SYM_GLOBAL, SYM_GFN, SYM_ERRALIAS,
  SYM_GLOBAL|SYM_CONST|SYM_CONST_ARR, SYM_GENUM]
 
-struct SymbolIndex: mods Vec<map.StrMap>
+struct SymbolIndex:
+ mods Vec<map.StrMap>
+ first Vec<half>
 
 // Retain table storage across editor revisions, including modules no longer loaded.
 SymbolIndex.clear():
+ first.clear()
  for i..mods.len: mods[i].clear()
-SymbolIndex.close() uses alloc: mods.close()
+SymbolIndex.close() uses alloc { first.close(); mods.close() }
 SymbolIndex.prepare(n uint) uses alloc:
  while mods.len < n: mods.push(map.str_new())
+ first.grow_zeros(n * 64)
+
+// Collisions only add possible kinds. The maps still decide every match.
+_bucket(mi uint, name str) uint: mi * 64 + ((name[0] as uint) & 63)
+
+_possible_kinds(sm const *Sema, mi uint, name str) uint:
+ if name.len == 0 || mi >= sm.import_syms.first.len / 64: return NO
+ sm.import_syms.first[_bucket(mi, name)] as uint
+
+pkg possible_values(sm const *Sema, mi uint, name str, call bool) uint:
+ mask = if call: SYM_GLOBAL | SYM_FN else: _SYM_MASK[PK_VALUE]
+ _possible_kinds(sm, mi, name) & mask
 
 // Names borrow stable declaration keys. Reset clears tables before the pool rewinds.
 record_sym(sm *Sema, mi uint, key str, kind uint) uses alloc mem:
@@ -40,6 +55,7 @@ record_sym(sm *Sema, mi uint, key str, kind uint) uses alloc mem:
  tab = &sm.import_syms.mods[mi]
  old = tab.get(name) ?? 0
  tab.set(name, old | kind)
+ if name.len != 0: sm.import_syms.first[_bucket(mi, name)] |= kind as half
 
 outside(ctx const *Ctx, from, target uint) bool:
  if from==target: return false
@@ -94,7 +110,7 @@ reg_imports(sm *Sema) uses alloc mem:
    sm.alias_map.set(key_mi(&sm.ctx.sp, mi, al), tmi)
    if imp.kind == IK_ALL:
     nh = _push_node(sm, sm.glob_head[mi], tmi); sm.glob_head[mi] = nh
-    sm.has_imp[mi] = 1
+    sm.has_imp[mi] |= IK_ALL
    elif imp.kind == IK_LIST:
     for j..imp.item_n:
      it = sm.ctx.imp_items[imp.item_s + j]
@@ -102,12 +118,16 @@ reg_imports(sm *Sema) uses alloc mem:
      sk = key_mi(&sm.ctx.sp, mi, it.name)
      cur = sm.sel_head.get(sk) ?? NO
      nh = _push_node(sm, cur, tmi); sm.sel_head.set(sk, nh)
-    sm.has_imp[mi] = 1
+    sm.has_imp[mi] |= IK_LIST
 
 has_sym(sm const *Sema, tmi uint, nm str, pk uint) bool:
- if tmi >= sm.import_syms.mods.len: return false
- kinds = sm.import_syms.mods[tmi].get(nm) ?? 0
  mask = if pk < _SYM_MASK.len: _SYM_MASK[pk] else: NO
+ _has_kind(sm, tmi, nm, mask)
+
+_has_kind(sm const *Sema, tmi uint, nm str, mask uint) bool:
+ if tmi >= sm.import_syms.mods.len: return false
+ if (_possible_kinds(sm, tmi, nm) & mask) == 0: return false
+ kinds = sm.import_syms.mods[tmi].get(nm) ?? 0
  (kinds & mask) != 0
 
 /// Validates explicit imports after all declarations are registered.
@@ -163,7 +183,7 @@ _scan_list(sm *Sema, mi, head uint, nm str, pk uint, fi, ln, col uint, rep bool)
 /// Returns target module index, `ast.NO` if not found, or `IMP_AMBIG` if ambiguous (`E118` emitted).
 resolve_imported(sm *Sema, mi uint, nm str, pk uint, fi, ln, col uint, rep bool) uint uses alloc mem io:
  if mi >= sm.has_imp.len || sm.has_imp[mi] == 0 || is_priv(nm): return NO
- if sm.sel_head.len > 0:
+ if (sm.has_imp[mi] & IK_LIST) != 0:
   kbuf byte[128]
   sk = key_mi_buf(kbuf, mi, nm, &sm.ctx.sp)
   if sh = sm.sel_head.get(sk):
@@ -216,7 +236,7 @@ lookup_const_arr(sm *Sema, mi uint, nm str, fi, ln, col uint, rep bool) uint use
 pkg imported(sm const *Sema, mi uint, nm, k0 str, pk uint) uint:
  if mi >= sm.has_imp.len || sm.has_imp[mi] == 0 || is_priv(nm): return NO
  h1 = NO; itmi = NO
- if sm.sel_head.len > 0:
+ if (sm.has_imp[mi] & IK_LIST) != 0:
   if sh = sm.sel_head.get(k0): itmi = _scan_ro(sm, mi, sh, nm, pk, &h1)
  if itmi == NO && h1 == NO && sm.glob_head[mi] != NO: itmi = _scan_ro(sm, mi, sm.glob_head[mi], nm, pk, &h1)
  if h1 != NO || itmi == NO: return NO
@@ -254,15 +274,14 @@ lookup_err_alias(sm *Sema, mi uint, nm str, fi, ln, col uint, rep bool) uint use
 /// Sets `*out_ty` to target type if assignable global, else `tys.T_ERR` if handled as error.
 check_assign_sym(fc *chk.FnCtx, st Stmt, nm str, out_ty *uint) bool uses alloc mem io:
  sm = fc.sm
- kbuf byte[128]
- lk = key_mi_buf(kbuf, fc.module, nm, &sm.ctx.sp)
- if sm.const_map.has(lk) || sm.const_arr_map.has(lk):
+ if _has_kind(sm, fc.module, nm, SYM_CONST | SYM_CONST_ARR):
   if fc.report: err_code(sm.ctx, "E114", st.file, st.line, st.col, join3(&sm.ctx.sp, "cannot assign to constant '", nm, "'"))
   *out_ty = T_ERR
   return true
  itmi = resolve_imported(sm, fc.module, nm, PK_ASSIGN, st.file, st.line, st.col, fc.report)
  if itmi == NO: return false
  if itmi == IMP_AMBIG { *out_ty = T_ERR; return true }
+ kbuf byte[128]
  rk = key_mi_buf(kbuf, itmi, nm, &sm.ctx.sp)
  if gid = sm.glob_map.get(rk):
   fc.eff |= EFF_STATE

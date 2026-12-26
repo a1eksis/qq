@@ -1,4 +1,4 @@
-/// Read-only aggregate locals. Use a stable pointer when possible, otherwise snapshot the fields that are read.
+/// Read-only aggregate locals. Track a stable pointer or keep the fields that are read.
 import a64_expr.*; import a64_gen.*; import ast.*
 
 _stable_addr(sm *tys.Sema, eid uint) uint uses mem:
@@ -31,8 +31,23 @@ pkg plan_iter(g *AGen, lid, start, end, w uint, indexed, pair bool) uses alloc:
   g.iter_locals[lid].index = g.loc_ty.len
   _slot(g, tys.T_U64, w * 2, start, end)
 
-/// Track a read-only local initialized from a stable address.
-pkg try_loc_ref(g *AGen, lid, ty, rhs, pt, w uint) uses alloc mem:
+/// Return the first initialized field plus one for a complete scalar record.
+pkg scalar_literal_first(g *AGen, lid, ty, rhs uint) uint:
+ sm = g.sm; ex = sm.ctx.exprs[rhs]
+ if ex.kind != EK_STRUCT || ex.c != 2 || ty == NO || lid >= g.sp_ptr.len || g.sroa.len >= 64: return 0
+ ei = sm.einfo[rhs]; t = sm.tys[ty]
+ if ei.ty != ty || t.kind != tys.K_STRUCT || sm.vec_buf_elem(ty) != NO || drop_plan.has_temp(sm, rhs): return 0
+ s = sm.structs[t.a]
+ if s.f_n != 2 || ei.ord_n != 2: return 0
+ a = sm.tids[ei.ord_s]; b = sm.tids[ei.ord_s + 1]
+ if a >= 2 || b >= 2 || a == b: return 0
+ for i..2:
+  ft = sm.sfields[s.f_s + i].ty; k = sm.tys[ft].kind
+  if !(k in tys.K_INT,tys.K_FLOAT,tys.K_BOOL): return 0
+ a + 1
+
+/// Track a read-only local initialized from a stable address or a scalar literal.
+pkg try_loc_ref(g *AGen, lid, ty, rhs, pt, w, first, start uint) uses alloc mem:
  if g.cur_fn == NO || lid >= g.sp_ptr.len: return
  f = g.sm.fns[g.cur_fn]
  if lid < f.par_n || lid == f.ret_lid: return
@@ -44,7 +59,10 @@ pkg try_loc_ref(g *AGen, lid, ty, rhs, pt, w uint) uses alloc mem:
   rt = g.sm.einfo[rhs].ty
   if !is_addr(g, rhs) || (rt != ty && !(g.sm.is_str_like(ty) && g.sm.is_str_like(rt))): return
   _view(g, lid, pt); return
- if is_sc(g, ty) || tk != tys.K_STRUCT || g.sm.vec_buf_elem(ty) != NO || ty_size_c(g, ty) <= 8 || g.sm.einfo[rhs].ty != ty: return
+ if is_sc(g, ty) || tk != tys.K_STRUCT || g.sm.vec_buf_elem(ty) != NO || g.sm.einfo[rhs].ty != ty: return
+ if first != 0 && g.sroa.len < 64:
+  _track_fields(g, lid, pt, w, first, start); return
+ if ty_size_c(g, ty) <= 8: return
  sk = _stable_addr(g.sm, rhs)
  if sk == 0: return
  if sk == 2: g.sc_spb[lid] |= 4
@@ -71,11 +89,11 @@ pkg track_item(g *AGen, lid, ty, pt, w uint) bool uses alloc mem:
  _track_fields(g, lid, pt, w)
  true
 
-_track_fields(g *AGen, lid, pt, w uint):
+_track_fields(g *AGen, lid, pt, w uint, first_field uint=0, first_start uint=0):
  pl = g.loc_ty.len
  _slot(g, tys.T_U64, w, pt, pt)
  g.sp_ptr[lid] = pl; g.sp_len[lid] = NO
- if g.sroa.len < 64: g.sroa.push(SroaLoc{=lid =pt =w}) else: g.sc_spb[lid] |= 8
+ if g.sroa.len < 64: g.sroa.push(SroaLoc{=lid =pt =w =first_field =first_start}) else: g.sc_spb[lid] |= 8
 
 _find_sroa(g *AGen, lid uint) uint:
  i = g.sroa.len
@@ -98,7 +116,7 @@ pkg touch_field(g *AGen, lid, fidx, foff, fty, pt, w uint, in_defer bool) uses a
  if n >= 12 || (!pair && (!scalar || !(sz in 1,2,4,8) || foff > sz * 4095 || (foff & (sz - 1)) != 0)):
   g.sc_spb[lid] |= 8
   return
- fl = g.loc_ty.len; sp = g.sroa[idx].pt; sw = g.sroa[idx].w
+ fl = g.loc_ty.len; sp = if g.sroa[idx].first_field == fidx + 1: g.sroa[idx].first_start else: g.sroa[idx].pt; sw = g.sroa[idx].w
  _slot(g, fty, sw + w, sp, pt, pair as byte)
  sl = &g.sroa[idx]; sl.fidx_off[n] = (fidx << 32) | foff; sl.ty_flid[n] = (fty << 32) | fl; sl.n = n + 1
 
@@ -123,6 +141,21 @@ pkg emit_fields(g *AGen, lid uint, base uint=0) uses alloc mem:
   g.a.ldr_uoff(rd, base, sz, foff)
   if g.sm.is_signed(fty) { if sz == 1: g.a.sxtb(rd, rd) elif sz == 2: g.a.sxth(rd, rd) elif sz == 4: g.a.sxtw(rd, rd) }
   if fr == 0: st_fp_scalar(g, 1, g.loc_off[fl], fty)
+
+pkg emit_init(g *AGen, lid, rhs uint) uses alloc mem:
+ if g.sroa[g.sp_len[lid]].first_field == 0:
+  emit_addr(g, rhs); emit_fields(g, lid); emit_expr_acts(g, rhs); return
+ sm = g.sm; ex = sm.ctx.exprs[rhs]; ei = sm.einfo[rhs]; fields = sm.structs[sm.tys[ei.ty].a].f_s
+ if !a64_div_pair.try_locals(g, ex, ei, field_local(g, lid, 0), field_local(g, lid, 1)):
+  cb = g.clean.len
+  for i..ex.c:
+   fi = sm.tids[ei.ord_s + i]; ft = sm.sfields[fields + fi].ty; fl = field_local(g, lid, fi)
+   ve = sm.ctx.lfields[ex.b + i].val; m = g.tcur; p = g.a.pos()
+   emit_coerce(g, ve, ft, 0)
+   if fl != NO: a64_opt3.st_loc_from_x0(g, fl, ft, p)
+   reset_tmp(g, m)
+  g.clean.len = cb
+ emit_expr_acts(g, rhs)
 
 _kill_slot(g *AGen, lid uint) { g.loc_wt[lid] = 0; g.loc_nopin[lid] |= 1 }
 
@@ -162,10 +195,12 @@ pkg finalize(g *AGen, par_n uint, has_ptr bool) uses mem:
    continue
   sidx = _find_sroa(g, i)
   snap = (flags & _SNAPSHOT) != 0
-  if can_use && !snap && g.sc_s[pl] != NO && g.sc_e[pl] > g.sc_s[pl]:
+  literal = sidx != NO && g.sroa[sidx].first_field != 0
+  if can_use && !snap && !literal && g.sc_s[pl] != NO && g.sc_e[pl] > g.sc_s[pl]:
    if (flags & 4) != 0 || !_crosses_wr(g, g.sc_s[pl], g.sc_e[pl]) { _kill_sroa(g, sidx); continue }
   g.sp_ptr[i] = NO; _kill_slot(g, pl)
   if can_use && sidx != NO && (flags & 8) == 0 && g.sroa[sidx].n > 0:
+   if literal { g.sp_len[i] = sidx; continue }
    size = ty_size_c(g, g.loc_ty[i])
    bytes_used = 0
    for k..g.sroa[sidx].n:

@@ -35,17 +35,21 @@ pkg try_emit(g *AGen, ex Expr, ei ExprInfo, d uint) bool uses alloc:
   st64_fp(g, low, d); st64_fp(g, high, d + 8)
  true
 
-/// Called after the direct unpack check has required fresh local destinations.
-pkg try_unpack(g *AGen, ex Expr, ei ExprInfo, si StmtInfo) bool uses alloc:
+/// Both destinations are fresh unsigned scalar locals or discarded fields.
+pkg try_locals(g *AGen, ex Expr, ei ExprInfo, a, b uint) bool uses alloc:
  sm = g.sm
  f = bk_arith_pair.fields(sm, ex, ei) else return false
  p = bk_arith_pair.division(sm, f) else return false
- qfield = sm.tids[ei.ord_s + (if p.high_first: 1 else: 0)]; rfield = qfield ^ 1
- ql = sm.tids[si.var_id + qfield]; rl = sm.tids[si.var_id + rfield]
- if (ql != NO && sm.unpack_ty(si, qfield) != T_U64) || (rl != NO && sm.unpack_ty(si, rfield) != T_U64): return false
+ qfirst = sm.tids[ei.ord_s + (if p.high_first: 1 else: 0)] == 0
+ ql = if qfirst: a else: b; rl = if qfirst: b else: a
  qr = if ql == NO: 0 else: g.loc_reg[ql]; rr = if rl == NO: 0 else: g.loc_reg[rl]
  if qr != 0 && qr == rr: return false
  q, r = _emit(g, f, p, qr, rr)
  if ql != NO: st_loc(g, q, ql, T_U64)
  if rl != NO: st_loc(g, r, rl, T_U64)
  true
+
+pkg try_unpack(g *AGen, ex Expr, ei ExprInfo, si StmtInfo) bool uses alloc:
+ sm = g.sm; a = sm.tids[si.var_id]; b = if ex.c == 2: sm.tids[si.var_id + 1] else: NO
+ if ex.c != 2 || (a != NO && sm.unpack_ty(si, 0) != T_U64) || (b != NO && sm.unpack_ty(si, 1) != T_U64): return false
+ try_locals(g, ex, ei, a, b)

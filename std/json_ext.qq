@@ -297,19 +297,24 @@ _pair_key_sig(key str) (uint,uint):
  if ((str_marks(w)|w)&(mask>>16)&_SWAR_HIGH)!=0: return (1,0)
  (w|(0x3a22<<(n<<3)),mask)
 
-/// Scans compact ASCII objects with simple values and returns raw value spans.
-pkg pair_spans(s,a,b str) ?(uint,uint,uint,uint):
+_key_result<R>(a,b,c,d uint) R: if R.size==16: (a,b) else: (a,b,c,d)
+
+// Scan a compact ASCII object and return one or two raw value spans.
+pkg key_spans<R>(s,a,b str) ?R:
+ // Long keys need the complete iterator, which can scan the full key.
+ if R.size==16&&a.len>6: return none
  n=s.len
- if n==2&&s[0]=='{'&&s[1]=='}': return (0,0,0,0)
+ if n==2&&s[0]=='{'&&s[1]=='}': return _key_result<R>(0,0,0,0)
  if n<8||s[0]!='{'||s[1]!='"'||s[n-1]!='}': return none
- aw,am=_pair_key_sig(a); bw,bm=_pair_key_sig(b)
+ aw,am=_pair_key_sig(a)
+ bw,bm=if R.size==16: (0 as uint,0 as uint) else: _pair_key_sig(b)
  ks=2; al=0; ah=0; bl=0; bh=0
  // A key that fits this scan is plain ASCII with room for both delimiters.
  while n-ks>=3:
   w=pair_window(s,ks); vs=0; hit=0
   if (w&am)==aw:
    vs=ks+a.len+2; hit=1
-  elif (w&bm)==bw:
+  elif R.size!=16&&(w&bm)==bw:
    vs=ks+b.len+2; hit=2
   else:
    m=(str_marks(w)|w)&_SWAR_HIGH
@@ -320,10 +325,10 @@ pkg pair_spans(s,a,b str) ?(uint,uint,uint,uint):
   if ve==0||ve>=n: return none
   if hit==1&&ah==0:
    al=vs; ah=ve
-   if aw==bw { bl=al; bh=ah }
-  elif hit==2&&bh==0:
+   if R.size!=16&&aw==bw { bl=al; bh=ah }
+  elif R.size!=16&&hit==2&&bh==0:
    bl=vs; bh=ve
-  if ve==n-1: return if s[ve]=='}': (al,ah,bl,bh) else: none
+  if ve==n-1: return if s[ve]=='}': _key_result<R>(al,ah,bl,bh) else: none
   if s[ve]!=','||s[ve+1]!='"': return none
   ks=ve+2
  none

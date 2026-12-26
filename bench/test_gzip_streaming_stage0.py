@@ -10,8 +10,15 @@ import sys
 from test_stdlib_inline import check
 
 ROOT = Path(__file__).resolve().parents[1]
-SOURCES = ("tests/qq/gzip_dynamic.qq", "tests/qq/gzip_verify.qq")
+SOURCES = ("tests/qq/gzip_dynamic.qq", "tests/qq/gzip_verify.qq", "std/_gzip_dynamic.qq")
 EXPECTED = Counter({
+    ("std/_gzip_dynamic.qq", "length-limited canonical Huffman code construction"): 1,
+    ("std/_gzip_dynamic.qq", "RFC 1951 maps lengths 257 and 258 to symbols 284 and 285"): 1,
+    ("std/_gzip_dynamic.qq", "full-window suffix lookup finds runs hidden by repeated prefixes"): 1,
+    ("std/_gzip_dynamic.qq", "gzip rare position rebase keeps active and stale hash references valid"): 1,
+    ("std/_gzip_dynamic.qq", "gzip rebase keeps a live hash-chain link searchable"): 1,
+    ("std/_gzip_dynamic.qq", "gzip table growth rebuilds a live upper-bucket chain across ring wrap"): 1,
+    ("std/_gzip_dynamic.qq", "gzip table growth follows collisions only before the final block"): 1,
     ("tests/qq/gzip_dynamic.qq", "dynamic Huffman level profiles pass the independent decoder"): 1,
     ("tests/qq/gzip_dynamic.qq", "dynamic one-shot and streaming gzip both accept multi-block inputs"): 1,
     ("tests/qq/gzip_dynamic.qq", "streaming gzip retains history at level 1"): 1,

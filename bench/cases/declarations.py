@@ -337,6 +337,24 @@ b() bool { x E = .Red; x == Green }
         selfhost_strict=True,
     ),
     Case(
+        "opt_else_multiline", "cap", "run", "pass",
+        """read(v ?uint) uint:
+ x=v else:
+  return 1
+ (x+2)
+pick(v ?uint,b bool) uint:
+ x uint=v else:
+  n=3
+  n+1
+ if b: x+=1 else:
+  x+=2
+ x
+main() uses panic:
+ assert(read(7)==9 && read(none)==1)
+ assert(pick(none,true)==5 && pick(7,false)==9)
+""", profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True,
+    ),
+    Case(
         "d4_opt_try_in_test", "cap", "run", "pass",
         """opt_val(ok bool) ?uint: if ok: 42 else: none
 test "opt? works in test blocks":

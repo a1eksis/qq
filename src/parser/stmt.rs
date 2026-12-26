@@ -132,14 +132,14 @@ impl Parser<'_> {
         self.expr(Expr::IfExpr { cond_bind: Some("$v".into()), cond, then_body, elifs: vec![], else_body }, start)
     }
 
-    // x = opt else tag / { ... } / trap()  =>  x = if $v = opt: $v else: ...
     pub(super) fn parse_bound_value(&mut self) -> ExprId {
         let start = self.cur().span;
         let cond = self.parse_expr();
-        if !self.eat_guard_else() { self.check_stmt_trailing_habit(); return cond; }
-        let else_body = if self.at(&TokKind::LBrace) {
-            let esp = self.cur().span;
-            let body = self.parse_block();
+        let indented = self.at(&TokKind::Else) && !self.in_inline_if() && self.peek(1).kind == TokKind::Colon
+            && self.peek(2).kind == TokKind::Newline && self.peek(3).kind == TokKind::Indent;
+        if indented { self.bump(); } else if !self.eat_guard_else() { self.check_stmt_trailing_habit(); return cond; }
+        let else_body = if indented || self.at(&TokKind::LBrace) {
+            let esp = self.cur().span; let body = self.parse_block();
             if body.is_empty() { self.diags.error("E018", esp, "guard 'else' block cannot be empty"); }
             body
         } else if let Some(exit) = self.try_parse_else_trap() { vec![exit] } else {

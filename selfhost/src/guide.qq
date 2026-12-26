@@ -3,45 +3,14 @@ import ast.*;import cli_aux.*;import pool.*
 
 struct _Group: name,keys str
 
-_edit_distance(a,b str) uint uses alloc:
- if a.len>64||b.len>64: return 65
- cols=b.len+1
- use d=vec.zeros<uint>((a.len+1)*cols)
- for i..a.len+1: d[i*cols]=i
- for j..cols: d[j]=j
- for i in 1..a.len+1:
-  for j in 1..cols:
-   cost=if (a[i-1]|32)==(b[j-1]|32): 0 else: 1
-   x=d[(i-1)*cols+j]+1
-   y=d[i*cols+j-1]+1
-   z=d[(i-1)*cols+j-1]+cost
-   best=if x<y: x else: y
-   d[i*cols+j]=if z<best: z else: best
- d[a.len*cols+b.len]
-
 _miss(rows []_Group,arg,name str) int uses io alloc:
- d0,d1,d2=(65,65,65)
- b0,b1,b2=(NO,NO,NO)
- limit=if name.len<=4: 1 else: 2
- for j..rows.len:
-  dist=_edit_distance(name,rows[j].name)
-  if dist>limit: continue
-  if dist<d0:
-   d2=d1;b2=b1;d1=d0;b1=b0;d0=dist;b0=j
-  elif dist<d1:
-   d2=d1;b2=b1;d1=dist;b1=j
-  elif dist<d2:
-   d2=dist;b2=j
+ hints=cli_sdk_hint.Hints{}
+ for i..rows.len: hints.offer(name,rows[i].name,i)
+ names str[cli_sdk_hint.LIMIT]
+ for i..hints.len: names[i]=rows[hints.ids[i]].name
  use msg=Buf{}
  msg.push(f"qq guide std: no selection for '{arg}'.")
- if b0!=NO:
-  msg.push(" Did you mean ")
-  msg.push("std/");msg.push(rows[b0].name)
-  if b1!=NO:
-   msg.push(", std/");msg.push(rows[b1].name)
-  if b2!=NO:
-   msg.push(", std/");msg.push(rows[b2].name)
-  msg.push("?")
+ cli_sdk_hint.append(&msg,names[..hints.len])
  msg.push(" Use qq std <mod> for the full API.")
  io.eprintln(msg.as_str())
  2

@@ -275,7 +275,7 @@ render(hits const *Vec<Hit>,total uint,json bool,sb *Buf) uses alloc:
   sb.push(f"... (+{total-hits.len} more of {total}, use --all or narrow query)\n")
 
 // Both commands stream the same public declarations. Only serve keeps an SDK snapshot.
-Index.scan(paths,terms const *Vec<str>,sp *Pool,sb *Buf,as_json,keep bool,load_only bool=false,show_all bool=false) (str,str) uses io alloc mem:
+Index.scan(paths,terms const *Vec<str>,sp *Pool,sb *Buf,as_json,keep bool,load_only bool=false,show_all bool=false,hit_count ?*uint=none) (str,str) uses io alloc mem:
  finding=load_only || terms.len!=0; hits=vec.new<Hit>(); total=0; cnt=0
  limit=if show_all: NO else: LIMIT
  use li=LineIdx{}
@@ -314,7 +314,9 @@ Index.scan(paths,terms const *Vec<str>,sp *Pool,sb *Buf,as_json,keep bool,load_o
   cnt++
  if load_only: return ("","")
  if keep: _=search_to(terms,sp,as_json,sb,show_all)
- elif finding: render(&hits,total,as_json,sb)
+ elif finding:
+  if count_out=hit_count: *count_out=total
+  render(&hits,total,as_json,sb)
  elif as_json: sb.push_byte(']')
  ("","")
 
@@ -386,10 +388,13 @@ scan_find(sp *Pool,sdir str,as_json,show_all bool,raw_args const *Vec<str>,st,n 
  use idx=new_index()
  // Single query: stream directly without retaining the index.
  if !multi_hint && queries.len==1:
-  name,err=idx.scan(&paths,&all_terms,sp,&sb,as_json,false,false,show_all)
+  count=0
+  name,err=idx.scan(&paths,&all_terms,sp,&sb,as_json,false,false,show_all,&count)
   if err.len>0: return query_error(name,err,as_json)
   if as_json: sb.push_byte('\n')
-  io.print(sb.as_str()); return 0
+  io.print(sb.as_str())
+  if !as_json&&count==0&&raw_args.len==1: cli_sdk_hint.from_search((*raw_args)[0],&paths)
+  return 0
  // Multi-arg or comma-separated batch: parse std once and score all queries.
  use no_terms=vec.new<str>()
  name,err=idx.scan(&paths,&no_terms,sp,&sb,as_json,true,true)
@@ -436,7 +441,11 @@ cmd_std(st, n uint) int uses io alloc mem:
    if str.ends_with(sub, ".qq"): sub = sub[..sub.len - 3]
    if sub.len == 0 || !pkg_cache.is_safe_rel_path(sub) { _=query_error(mod_arg,"qq std: invalid module",as_json); return 2 }
    fp = join2(&sp, pkg_cache.join_raw(&sp, sdir, sub), ".qq")
-   if fs.path_kind(fp) != fs.PK_FILE: return query_error(mod_arg,"qq std: module not found",as_json)
+   kind=fs.path_kind(fp)
+   if kind!=fs.PK_FILE:
+    status=query_error(mod_arg,"qq std: module not found",as_json)
+    if !as_json&&kind==fs.PK_MISSING: cli_sdk_hint.from_dir(&sp,sdir,sub)
+    return status
    if seen.has(sub): continue
    seen.set(sub, 1); fv.push(fp)
   ctx = ctx_new(); defer close_ctx_srcs(&ctx)

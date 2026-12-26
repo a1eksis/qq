@@ -85,6 +85,13 @@ def check(qq: Path, sdk: Path, work: Path) -> None:
     (custom / "collections.qq").mkdir()
     result(run("std", "collectons", std=custom), 1)
 
+    syntax = run("guide", "lang")
+    result(syntax, 2)
+    assert not syntax.stdout and syntax.stderr.splitlines() == [
+        "usage: qq guide std [mod...]",
+        "See SPEC.md in the SDK for language syntax.",
+    ], syntax
+
 
 if __name__ == "__main__":
     p = argparse.ArgumentParser()

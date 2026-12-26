@@ -271,7 +271,7 @@ assert.equal(api.mag64(0x8000000000000000n),0n);
 assert.equal(api.mag64(0xfff0000000000123n),0x7ff0000000000123n);
 assert.equal(api.mag32(0x80000000),0);
 assert.equal(api.mag32(0xff800000),0x7f800000);
-assert.equal(api.mag32(0xff800123),0x7fc00123);
+assert.equal(api.mag32(0xff800123),0x7f800123);
 assert.equal(api.mag32(0x80000001),1);
 assert.equal(api.set_seed(99n),undefined);assert.equal(api.seed(),99n);
 assert.throws(()=>api.as_wide(),TypeError);assert.throws(()=>api.as_wide(1n,2n),TypeError);

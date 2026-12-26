@@ -1,4 +1,4 @@
-/// Enum variant and interface method signatures shared by exact and module documentation.
+/// Member visibility and signatures shared by exact and module documentation.
 import ast.*; import pool.*; import sigs.*
 
 pkg variant_to(ctx const *Ctx,v Variant,sb *Buf) uses alloc:
@@ -16,16 +16,28 @@ pkg iface_method_to(ctx const *Ctx,im IfaceMethod,keep_uint bool,sb *Buf) uses a
  if !is_void_te(ctx,im.ret) { sb.push_byte(' '); doc.ast_result(ctx,im.ret,sb) }
  if im.eff_n>0 { sb.push(" uses"); for i..im.eff_n { sb.push_byte(' '); sb.push(ctx.strs[im.eff_s+i]) } }
 
-pkg find(ctx const *Ctx,m Mod,owner,name str) ?(uint,uint):
+pkg span(dl Decl) (uint,uint):
+ if dl.kind in DK_STRUCT,DK_ENUM: return (dl.c,dl.d)
+ if dl.kind==DK_IFACE: return (dl.a,dl.b)
+ (0,0)
+
+pkg public_name(ctx const *Ctx,kind,i uint) str:
+ if kind==DK_STRUCT:
+  field=ctx.fields[i]
+  return if field.is_public(): field.name else: ""
+ // Enum variants inherit the visibility of their type.
+ if kind==DK_ENUM: return ctx.variants[i].name
+ if kind==DK_IFACE:
+  name=ctx.imethods[i].name
+  return if is_priv(name): "" else: name
+ ""
+
+pkg find(ctx const *Ctx,m Mod,owner,name str,kind uint=NO) ?(uint,uint):
  if owner.len==0 || name.len==0: return none
  for di in m.decl_s..m.decl_s+m.decl_n:
   dl=ctx.decls[di]
-  if dl.name!=owner || !doc.pub_decl(dl): continue
-  if dl.kind==DK_ENUM:
-   // Enum variants inherit the visibility of their type.
-   for vi in dl.c..dl.c+dl.d:
-    if ctx.variants[vi].name==name: return (di,vi)
-  elif dl.kind==DK_IFACE && !is_priv(name):
-   for ii in dl.a..dl.a+dl.b:
-    if ctx.imethods[ii].name==name: return (di,ii)
+  if dl.name!=owner || !doc.pub_decl(dl) || (kind!=NO && dl.kind!=kind): continue
+  first,count=span(dl)
+  for i in first..first+count:
+   if public_name(ctx,dl.kind,i)==name: return (di,i)
  none

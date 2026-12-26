@@ -97,21 +97,35 @@ _public_receiver(ctx const *Ctx,m Mod,dl Decl) ?str:
   return none
  if doc.pub_decl(dl): "" else: none
 
+struct _DocHint:
+ recv,symbol str
+ distance uint
+ tie bool
+
+_DocHint._offer(q Selector,owner,name str) uses alloc:
+ score=(if owner==q.recv: cli_sdk_hint.score(q.symbol,name)
+ elif owner.len>0 && q.recv.len>0 && name==q.symbol: cli_sdk_hint.score(q.recv,owner)
+ else: none) else return
+ if score==distance: tie=true
+ if score>=distance: return
+ recv=owner; symbol=name; distance=score; tie=false
+
 _report_missing(sm *tys.Sema,q Selector,mi uint) uses io alloc:
  io.eprintln(f"qq doc: public symbol not found: {q.arg}")
  if mi>=sm.ctx.mods.len: return
- ctx=sm.ctx; m=ctx.mods[mi]; hints=cli_sdk_hint.Hints{}
+ ctx=sm.ctx; m=ctx.mods[mi]; hint=_DocHint{distance=NO}
  for di in m.decl_s..m.decl_s+m.decl_n:
   dl=ctx.decls[di]
-  recv=_public_receiver(ctx,m,dl) else continue
-  if recv==q.recv: hints.offer(q.symbol,dl.name,di)
-  elif recv.len>0 && q.recv.len>0 && dl.name==q.symbol: hints.offer(q.recv,recv,di)
- if hints.len==0 || (hints.len>1 && hints.scores[0]==hints.scores[1]): return
+  if recv=_public_receiver(ctx,m,dl): hint._offer(q,recv,dl.name)
+  if q.recv.len==0 || !doc.pub_decl(dl): continue
+  first,count=doc_members.span(dl)
+  for i in first..first+count:
+   name=doc_members.public_name(ctx,dl.kind,i)
+   if name.len>0: hint._offer(q,dl.name,name)
+ if hint.symbol.len==0 || hint.tie: return
  modpath,_=str.split_once(q.arg,".") else return
- dl=ctx.decls[hints.ids[0]]
- recv=_public_receiver(ctx,m,dl) else return
- if recv.len==0: io.eprintln(f"Did you mean {modpath}.{dl.name}?")
- else: io.eprintln(f"Did you mean {modpath}.{recv}.{dl.name}?")
+ if hint.recv.len==0: io.eprintln(f"Did you mean {modpath}.{hint.symbol}?")
+ else: io.eprintln(f"Did you mean {modpath}.{hint.recv}.{hint.symbol}?")
 
 _select(sm *tys.Sema, q Selector, mi uint) ?Selected uses io alloc:
  selected=NO
@@ -125,7 +139,6 @@ _select(sm *tys.Sema, q Selector, mi uint) ?Selected uses io alloc:
    if selected!=NO { io.eprintln(f"qq doc: ambiguous symbol '{q.arg}'"); return none }
    selected=di
   if selected!=NO: return Selected{decl=selected member=NO}
-  if field=doc_fields.find(sm.ctx,m,q.recv,q.symbol): return Selected{decl=field.0 member=field.1}
   if member=doc_members.find(sm.ctx,m,q.recv,q.symbol): return Selected{decl=member.0 member=member.1}
  _report_missing(sm,q,mi)
  none

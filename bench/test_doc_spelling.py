@@ -26,6 +26,7 @@ def check(qq, std, root):
     miss('doc', 'std/fs.wrtie_atomic', hint='Did you mean std/fs.write_atomic?')
     miss('doc', 'std/sync.Chan.sned', hint='Did you mean std/sync.Chan.send?')
     miss('doc', 'std/sync.Cahn.send', hint='Did you mean std/sync.Chan.send?')
+    miss('doc', '--compact', 'std/regex.Match.strat', hint='Did you mean std/regex.Match.start?')
     miss('doc', 'std/fs.write_atomic', 'std/sync.Chan.sned', hint='Did you mean std/sync.Chan.send?')
     miss('doc', 'std/jsno.parse', hint='Did you mean std/json?', code=1)
     assert 'qq doc --compact <mod>' in miss('guide', 'std', 'jsno', hint='Did you mean std/json?')
@@ -40,13 +41,35 @@ def check(qq, std, root):
 read_fill() uint: 2
 pkg label_secret() uint: 3
 _label_private() uint: 4
-struct Device: n uint
-Device._hidden() uint: 5
+struct Device:
+ level uint
+ read_fill uint
+ pkg serial uint
+ _secret uint
+Device.read_file() uint: 5
+Device._hidden() uint: 6
+enum State: Ready, Busy
+iface Reader:
+ write(n uint) bool
+ _reset() uint
+pkg struct PackageOwner: token uint
+struct _PrivateOwner: token uint
 ''', encoding='utf-8')
     miss('doc', 'std/spelling.read_fily', sdk=sdk)
     miss('doc', 'std/spelling.label_secert', sdk=sdk)
     miss('doc', 'std/spelling.label_priavte', sdk=sdk)
     miss('doc', 'std/spelling.Device.hidden', sdk=sdk)
+    for wrong, right in (
+        ('Device.levle', 'Device.level'),
+        ('Deviec.level', 'Device.level'),
+        ('State.Raedy', 'State.Ready'),
+        ('Reader.wirte', 'Reader.write'),
+        ('Raeder.write', 'Reader.write'),
+    ):
+        miss('doc', 'std/spelling.' + wrong, sdk=sdk, hint=f'Did you mean std/spelling.{right}?')
+    for wrong in ('Device.read_fily', 'Device.serail', 'Device._sceret', 'Reader._rset',
+                  'PackageOnwer.token', '_PrivateOnwer.token', 'Wrong.level'):
+        miss('doc', 'std/spelling.' + wrong, sdk=sdk)
 
 
 def sdk_guide_roundtrip(qq, root):

@@ -2,7 +2,7 @@
 
 ## Results
 
-The [HTML catalogue benchmark](https://qq-lang.com/benchmarks/#links) reads a generated file with 8,192 links and 16,384 form controls. The [runner](../apps/README.md) checks the same input in qq, Rust, Go and Python. It builds the qq program with `qq build --release`.
+The HTML catalogue benchmark reads a generated file with 8,192 links and 16,384 form controls. The [runner](../apps/README.md) checks the same input in qq, Rust, Go and Python. It builds the qq program with `qq build --release`.
 
 Run this from the repository root on Linux (x86-64 or ARM64) or macOS (Apple Silicon) with the self-hosted compiler in `bin/qq`, Clang, Rust 2024, Go 1.24+ and Python 3.9+.
 

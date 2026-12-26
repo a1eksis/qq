@@ -24,7 +24,7 @@ main() uses io alloc:
 
 This prints `read the docs -> /docs`. The URL borrows the original HTML. One buffer collects the text across nested tags. The compiler checks ownership, borrows and effects. No garbage collector or lifetime annotations.
 
-The [full program](bench/links/links.qq) reads a file or an HTTPS URL and writes links and form fields as JSON. qq uses `std/http` for HTTPS input. The [HTML catalogue benchmark](https://qq-lang.com/benchmarks/#links) checks 8,192 links and 16,384 form controls. qq uses [std/html](std/html.qq), Python uses `html.parser` and Rust and Go scan the tags themselves. The benchmark compares parsed JSON because implementations can serialize it differently.
+[Walk through the example](https://qq-lang.com/tour/) or try the [full program](bench/links/links.qq). It reads a file or an HTTPS URL and writes links and form fields as JSON.
 
 ## How fast is qq?
 
@@ -41,7 +41,7 @@ We built qq at [`7edf94e`](https://github.com/qq-core/qq/tree/7edf94e51828426922
 
 We counted production code with `o200k_base`, excluding tests and libraries. We used `qq fmt --pretty` for qq and the checked-in formatting for the others.
 
-[Build flags and raw samples](https://qq-lang.com/benchmarks/#method) · [Run it yourself](bench/apps/README.md)
+[Raw samples](https://qq-lang.com/results.json) · [Run it yourself](bench/apps/README.md)
 
 The [qq-data benchmark](bench/apps/data/) streams seven million synthetic requests from CSV and NDJSON, then checks every output byte against a reference. Try it alongside [qq-http](bench/apps/http/) over loopback, [qq-rg](bench/apps/rg/) on a Linux source tree, [qq-gzip](bench/apps/gzip/) on a 200 MiB file or [qq-hash](bench/apps/hash/) across 1 GiB of file data.
 

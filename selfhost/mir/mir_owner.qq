@@ -1,0 +1,148 @@
+/// Lower one-field by-value owners for the trace interpreter. DROP records
+/// the slot and its final word. The destructor body runs only in the source
+/// oracle. No raw address or reference leaves a single field operation.
+import ast.*; import tys.*; import drop_plan; import mir_ir.*; import std/vec
+
+pkg struct Shape: ty, close_fn, fid uint
+
+pkg shape(sm *Sema,fid uint) ?Shape uses alloc mem:
+ f=sm.fns[fid]
+ if f.is_mono || f.decl==0 || f.has_trust || f.is_test: return none
+ ty=NO
+ for i..f.par_n:
+  t=sm.fparams[f.par_s+i].ty
+  if sm.tys[t].kind!=K_STRUCT: continue
+  if ty!=NO && t!=ty: return none
+  ty=t
+ if ty==NO: return none
+ sid=sm.tys[ty].a; s=sm.structs[sid]
+ if s.is_mono || s.is_packed || s.f_n!=1 || sm.sfields[s.f_s].ty!=T_U64: return none
+ cf=drop_plan.known_close_fn(sm,ty)
+ if cf>=sm.fns.len: return none
+ c=sm.fns[cf]
+ if c.recv!=sid || c.name!="close" || c.par_n!=0 || c.ret!=T_VOID || c.fallible: return none
+ Shape{=ty close_fn=cf =fid}
+
+pkg local(sm const *Sema,s Shape,id uint) uint:
+ if id>=sm.einfo.len: return ABSENT
+ e=sm.einfo[id]
+ if e.ty==s.ty && e.rk==RK_LOCAL && sm.ctx.exprs[id].kind==EK_IDENT: e.r1 else: ABSENT
+
+pkg field(sm const *Sema,s Shape,id uint) uint:
+ ex=sm.ctx.exprs[id]; e=sm.einfo[id]
+ if ex.kind!=EK_FIELD || e.rk!=RK_FIELD || e.ty!=T_U64 || e.r2!=0: return ABSENT
+ local(sm,s,ex.a)
+
+pkg access(m *Mir,x uint,value uint=ABSENT) uint uses alloc:
+ if x==ABSENT || m.code[x].ty!=OWN: return ABSENT
+ read=value==ABSENT
+ loan=m.add(Inst{op=BORROW ty=(if read: SHARED else: EXCLUSIVE) =x})
+ result=if read: m.add(Inst{op=READ ty=NUM x=loan}) else: m.add(Inst{op=WRITE ty=UNIT x=loan y=value})
+ _=m.add(Inst{op=END_BORROW ty=UNIT x=loan})
+ result
+
+// Releasing a local or moving it out clears exactly that place. A cleared
+// token can cross edges and be replaced, but it cannot be read or moved.
+_take(m *Mir,slots *Vec<uint>,lid uint) uint uses alloc:
+ if lid>=slots.len: return ABSENT
+ x=slots[lid]
+ if x==ABSENT || m.code[x].ty!=OWN: return ABSENT
+ empty=m.add(Inst{op=DISARMED ty=PENDING})
+ slots[lid]=empty
+ x
+
+pkg release(m *Mir,x uint) uses alloc:
+ _=m.add(Inst{op=(if m.code[x].ty==PENDING: PEND_DROP else: DROP) ty=UNIT =x})
+
+pkg explicit(sm const *Sema,s Shape,m *Mir,slots *Vec<uint>,id uint) bool uses alloc:
+ ex=sm.ctx.exprs[id]
+ if ex.kind!=EK_CALL || sm.einfo[id].ty!=T_VOID: return false
+ fnid=sm.einfo[ex.a]; ce=sm.ctx.exprs[ex.a]
+ src=ABSENT
+ if fnid.rk==RK_METHOD && fnid.r1==s.close_fn && ce.kind==EK_FIELD && ex.ival==0: src=ce.a
+ elif fnid.rk==RK_BUILTIN && fnid.r1==BI_DROP_VAL && ex.ival==1:
+  arg=sm.ctx.exprs[sm.ctx.cargs[ex.d].val]
+  if arg.kind==EK_ADDROF: src=arg.a
+ x=_take(m,slots,local(sm,s,src))
+ if x==ABSENT: return false
+ release(m,x)
+ true
+
+// The checked replacement plan distinguishes unconditional and flagged
+// drops. Reconcile it with the live token before installing the new owner.
+pkg assign(sm const *Sema,s Shape,m *Mir,slots *Vec<uint>,sid uint,choice uint=NO) bool uses alloc:
+ st=sm.ctx.stmts[sid]; si=sm.sinfo[sid]
+ decl=st.kind in SK_DECL,SK_USE
+ if st.kind==SK_USE && (si.flag || si.extra!=s.close_fn): return false
+ if !decl && st.b!=AO_SET: return false
+ rhs=if st.kind==SK_USE: st.a elif decl: st.b else: st.c
+ if rhs==NO:
+  if st.kind!=SK_DECL || si.var_id>=slots.len || slots[si.var_id]!=ABSENT: return false
+  empty=m.add(Inst{op=DISARMED ty=PENDING})
+  slots[si.var_id]=empty
+  return true
+ from=local(sm,s,if choice==NO: rhs else: choice)
+ if from>=slots.len: return false
+ dst=if decl || si.is_new: si.var_id else: local(sm,s,st.a)
+ if dst==from: return choice==NO && slots[from]!=ABSENT && m.code[slots[from]].ty==OWN
+ src=_take(m,slots,from)
+ if src==ABSENT: return false
+ if dst==ABSENT:
+  if decl || si.is_new || sm.ctx.exprs[st.a].s!="_": return false
+  action=sm.drops.pend_map.get(rhs) ?? drop_plan.TEMP_NO_SKIP
+  if action!=(drop_plan.TEMP_DISCARD|s.close_fn): return false
+  release(m,src)
+  return true
+ if dst>=slots.len: return false
+ old=slots[dst]
+ if decl || si.is_new:
+  if old!=ABSENT: return false
+ else:
+  if old==ABSENT: return false
+  kind=drop_plan.REP_NONE
+  if i=sm.drops.rep_map.get(sid<<16):
+   plan=sm.drops.rep_acts[i]
+   if plan.fid!=s.fid || plan.lid!=dst || plan.target!=NO || plan.in_trust: return false
+   kind=plan.kind
+  if m.code[old].ty==OWN:
+   if !(kind in drop_plan.REP_STATIC,drop_plan.REP_FLAG): return false
+   live=m.add(Inst{op=REPLACE ty=OWN x=old y=src})
+   slots[dst]=live
+   return true
+  if m.code[old].ty!=PENDING || kind==drop_plan.REP_STATIC: return false
+  release(m,old)
+ next=m.add(Inst{op=MOVE ty=OWN x=src})
+ slots[dst]=next
+ true
+
+// Scope exit is in reverse declaration order. Bindings from the parent
+// are left to the join or to the caller's own cleanup.
+pkg finish(m *Mir,slots *Vec<uint>,outer const []uint) uses alloc:
+ i=slots.len
+ while i>0:
+  i--
+  if i<outer.len && outer[i]!=ABSENT: continue
+  x=slots[i]
+  if x!=ABSENT && linear(m.code[x].ty): release(m,x)
+  slots[i]=ABSENT
+
+// Use an incoming ID as the type witness for each destination parameter.
+// A pending input sets the type for all other paths to this destination.
+pkg unify(m const *Mir,first uint,shape *Vec<uint>) bool:
+ at=first
+ while at!=ABSENT:
+  e=edge_at(m.blocks[at>>1].term,at&1)
+  j=e.first
+  for i..shape.len:
+   x=shape[i]
+   if x==ABSENT: continue
+   if j>=e.first+e.count: return false
+   y=m.args[j]; j++
+   if y==ABSENT: return false
+   if at==first: shape[i]=y
+   elif m.code[x].ty!=m.code[y].ty:
+    if !linear(m.code[x].ty) || !linear(m.code[y].ty): return false
+    if m.code[y].ty==PENDING: shape[i]=y
+  if j!=e.first+e.count: return false
+  at=e.target
+ true

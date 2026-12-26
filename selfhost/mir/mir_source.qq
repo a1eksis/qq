@@ -1,8 +1,17 @@
 /// Use the production parser and type checker for a standalone scalar module.
 import ast; import lex; import tok; import prs; import chk; import tys
-import mir_ir.*; import mir_lower; import std/vec
+import mir_ir.*; import mir_lower; import mir_owner; import std/vec
 
-parse(src str) ?Vec<Mir> uses alloc mem io:
+parse(src str) ?Vec<Mir> uses alloc mem io: _parse(src,"")
+
+// Select one function for abstract cleanup traces. Neither native emitter
+// accepts owner programs through the scalar module entry point.
+owned(src,name str) ?Mir uses alloc mem io:
+ if name.len==0: return none
+ selected=_parse(src,name) else return none
+ selected.pop()
+
+_parse(src,name str) ?Vec<Mir> uses alloc mem io:
  use ctx=ast.ctx_new()
  ctx.files.push(ast.File{path="scalar.qq" =src})
  tokens=vec.new<tok.Tok>()
@@ -11,7 +20,16 @@ parse(src str) ?Vec<Mir> uses alloc mem io:
  lexer.scan()
  _=prs.parse_module(&ctx,"scalar",0,tokens)
  if ctx.errs!=0 || ctx.imports.len!=0: return none
- _lower(chk.check(&ctx))
+ sm=chk.check(&ctx)
+ if name.len==0: return _lower(sm)
+ if sm.ctx.errs!=0: return none
+ for id..sm.fns.len:
+  if sm.fns[id].recv!=ast.NO || sm.fns[id].name!=name: continue
+  profile=mir_owner.shape(&sm,id) else return none
+  m=mir_lower.lower(&sm,id,profile) else return none
+  out=vec.new<Mir>(); out.push(m)
+  return out
+ none
 
 _lower(sm tys.Sema) ?Vec<Mir> uses alloc:
  // Semantic collection can omit templates and synthesize functions.
@@ -21,6 +39,6 @@ _lower(sm tys.Sema) ?Vec<Mir> uses alloc:
  for fid..sm.fns.len:
   d=sm.ctx.decls[fid]
   if d.kind!=ast.DK_FN || d.a!=fid || sm.fns[fid].decl!=fid+1 || sm.fns[fid].is_mono: return none
-  m=mir_lower.lower(&sm,fid) else return none
+  m=mir_lower.lower(&sm,fid,mir_owner.Shape{}) else return none
   functions.push(m)
  functions

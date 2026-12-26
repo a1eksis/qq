@@ -1,0 +1,59 @@
+import mir_ir.*; import mir_source; import mir_replay; import mir_alloc; import mir_opt; import mir_run.*; import std/vec
+
+// Keep the slot identity independent of the payload, including a live zero.
+_check(m const *Mir,p,result uint,order,values const []uint) uses alloc:
+ for regs in [0,1,4]:
+  plan=mir_alloc.allocate(m,regs) else { assert(false); return }
+  use events=vec.new<Event>()
+  r=trace(m,&plan,[7,0,8,p],[],64,&events)
+  assert(r.status==DONE && r.value==result && events.len==3)
+  for i,e in events: assert(e.op==DROP && e.slot==order[i] && e.value==values[i])
+
+test "a flagged replacement drops the displaced owner before writing its successor":
+ src="struct V: n uint\nV.close(): n=0\nf(a,b,c V,p bool) uint:\n if p: b.close()\n else: _=a\n a=c\n a.n+=if p: 1 else: 2\n y=a\n y.n\n"
+ assert(mir_source.parse(src)==none)
+ m=mir_source.owned(src,"f") else { assert(false); return }
+ o=mir_opt.optimize(&m) else { assert(false); return }
+ for g in [&m,&o]:
+  _check(g,1,9,[1,0,2],[0,7,9])
+  _check(g,0,10,[0,2,1],[7,10,0])
+ // Neither a shared write nor an unconditional drop of a flagged value
+ // may enter allocation, even on a path that the current input skips.
+ changed=0
+ for i..m.code.len:
+  v=m.code[i]
+  if v.op==BORROW && v.ty==EXCLUSIVE: m.code[i].ty=SHARED
+  elif v.op==PEND_DROP: m.code[i].op=DROP
+  else: continue
+  assert(mir_replay.verify(&m)==none && mir_alloc.allocate(&m,1)==none)
+  m.code[i]=v
+  changed|=if v.op==BORROW: 1 else: 2
+ assert(changed==3)
+
+test "branch locals precede outer cleanup and explicit drops clear the source":
+ src="struct V: n uint\nV.close(): n=0\nf(a,b,c V,p bool) uint:\n x=a\n if p { z=b; z.n++; return z.n }\n drop_val(&x)\n c=b\n c.n\n"
+ m=mir_source.owned(src,"f") else { assert(false); return }
+ o=mir_opt.optimize(&m) else { assert(false); return }
+ _check(&o,1,1,[1,0,2],[1,7,8])
+ _check(&o,0,0,[0,2,1],[7,8,0])
+
+test "an unsupported call or a fresh owner declines the entire trace":
+ src="struct V: n uint\nV.close(): n=0\nread(v V) uint: v.n\ncall(v V) uint: read(v)\nnew_value(v V) uint { v=V{n=1}; v.n }\n"
+ assert(mir_source.owned(src,"read")!=none)
+ assert(mir_source.owned(src,"call")==none)
+ assert(mir_source.owned(src,"new_value")==none)
+
+test "a loop break closes its inner use and merges a delayed replacement":
+ src="struct V: n uint\nV.close(): n=0\nf(a,b,c V,p bool) uint:\n x V\n for i..3:\n  if p&&i==1:\n   use t=a\n   t.n+=2\n   x=b\n   break\n  c.n++\n x=c\n x.n\n"
+ m=mir_source.owned(src,"f") else { assert(false); return }
+ o=mir_opt.optimize(&m) else { assert(false); return }
+ for g in [&m,&o]:
+  _check(g,1,9,[0,1,2],[9,0,9])
+  _check(g,0,11,[2,1,0],[11,0,7])
+
+test "an owner expression clears only the selected source":
+ src="struct V: n uint\nV.close(): n=0\nf(a,b,c V,p bool) uint:\n x=if p: a else: b\n if x.n==0: return 5\n elif p: x.n++\n x.n\n"
+ m=mir_source.owned(src,"f") else { assert(false); return }
+ o=mir_opt.optimize(&m) else { assert(false); return }
+ _check(&o,1,8,[0,2,1],[8,8,0])
+ _check(&o,0,5,[1,2,0],[0,8,7])

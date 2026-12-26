@@ -2,7 +2,7 @@
 import ast.*; import cli_aux.*; import doc.*; import doc_receiver; import validate_facts; import doc_record; import mono; import pool.*; import sigs.*
 
 struct Selector: arg, recv, symbol str, root uint
-struct Selected: decl, field uint
+struct Selected: decl, member uint
 
 is_query(a str) bool:
  if !str.starts_with(a,"std/")||str.ends_with(a,".qq"): return false
@@ -124,8 +124,9 @@ _select(sm *tys.Sema, q Selector, mi uint) ?Selected uses io alloc:
    if recv!=q.recv: continue
    if selected!=NO { io.eprintln(f"qq doc: ambiguous symbol '{q.arg}'"); return none }
    selected=di
-  if selected!=NO: return Selected{decl=selected field=NO}
-  if field=doc_fields.find(sm.ctx,m,q.recv,q.symbol): return Selected{decl=field.0 field=field.1}
+  if selected!=NO: return Selected{decl=selected member=NO}
+  if field=doc_fields.find(sm.ctx,m,q.recv,q.symbol): return Selected{decl=field.0 member=field.1}
+  if member=doc_members.find(sm.ctx,m,q.recv,q.symbol): return Selected{decl=member.0 member=member.1}
  _report_missing(sm,q,mi)
  none
 
@@ -168,8 +169,8 @@ _run_batch(sp *Pool,st,n uint) int uses io alloc mem:
  for i,hit in selected:
   q=queries[i]
   if queries.len>1: io.println(q.arg)
-  if hit.field==NO: _render(&sm,modules[q.root],hit.decl,&facts)
-  else: _render_field(sm.ctx,hit)
+  if hit.member==NO: _render(&sm,modules[q.root],hit.decl,&facts)
+  else: _render_member(sm.ctx,hit)
  0
 
 _push_methods(sm *tys.Sema,mi uint,recv str,out *Buf) uses alloc mem:
@@ -229,14 +230,32 @@ _push_docs(ctx const *Ctx,file,line,col uint,out *Buf) uses alloc:
  if doc.emit_doc_above(src,&li,line,col,&notes):
   out.push("Documentation: "); out.push(notes.as_str())
 
-_render_field(ctx const *Ctx,hit Selected) uses io alloc:
- dl=ctx.decls[hit.decl]; fl=ctx.fields[hit.field]; out=Buf{}
+_render_member(ctx const *Ctx,hit Selected) uses io alloc:
+ dl=ctx.decls[hit.decl]; out=Buf{}
  out.push(f"Signature: {dl.name}")
- sigs.push_targs(ctx,dl.a,dl.b,&out)
- out.push(f".{fl.name}")
- sigs.ast_field_type(ctx,fl.ty,&out)
- out.push_byte('\n')
- _push_docs(ctx,dl.file,fl.line,fl.col,&out)
+ sigs.push_targs(ctx,dl.a,if dl.kind==DK_IFACE: 0 else: dl.b,&out)
+ out.push_byte('.')
+ if dl.kind==DK_STRUCT:
+  fl=ctx.fields[hit.member]
+  out.push(fl.name)
+  sigs.ast_field_type(ctx,fl.ty,&out)
+  out.push_byte('\n')
+  _push_docs(ctx,dl.file,fl.line,fl.col,&out)
+ elif dl.kind==DK_ENUM:
+  v=ctx.variants[hit.member]
+  doc_members.variant_to(ctx,v,&out)
+  out.push_byte('\n')
+  _push_docs(ctx,dl.file,v.line,v.col,&out)
+ else:
+  im=ctx.imethods[hit.member]
+  doc_members.iface_method_to(ctx,im,true,&out)
+  out.push_byte('\n')
+  declared=0
+  for i..im.eff_n: declared|=tys.eff_bit(ctx.strs[im.eff_s+i])
+  use effects=Buf{}
+  sigs.push_eff(&effects,declared,' ')
+  if effects.len>0: out.push(f"Effects: {effects.as_str()}\n")
+  _push_docs(ctx,dl.file,im.line,im.col,&out)
  io.println(out.as_str())
 
 _render(sm *tys.Sema,mi,di uint,facts const *validate_facts.ValidationFacts) uses io alloc mem:

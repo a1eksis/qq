@@ -52,11 +52,24 @@ _kind(k uint) uint:
   DK_ERRALIAS: 25
   _: 0
 
-Cursor._decls(mi uint,receiver uint=NO,via uint=NO) uses alloc mem io:
- _direct_decls(mi,receiver,via)
- if via!=NO: _reexports(mi,via)
+// Recover import membership for completion when parsing ends before registration.
+struct _ParsedImports:
+ selected,wildcard map.StrMap
+ collecting bool
 
-Cursor._direct_decls(mi uint,receiver,via uint,exported_from uint=NO) uses alloc mem io:
+_ParsedImports.allows(kind uint,name str,owner uint) bool uses alloc mem:
+ // A selective ambiguity still takes precedence over wildcard imports.
+ if !collecting: return owner==(selected.get(name) ?? (wildcard.get(name) ?? NO))
+ names=if kind==IK_LIST: &selected else: &wildcard
+ previous=names.get(name) ?? owner
+ names.set(name,if previous==owner: owner else: imports.IMP_AMBIG)
+ false
+
+Cursor._decls(mi uint,receiver uint=NO,via uint=NO,partial ?*_ParsedImports=none) uses alloc mem io:
+ _direct_decls(mi,receiver,via,partial=partial)
+ if via!=NO: _reexports(mi,via,partial)
+
+Cursor._direct_decls(mi uint,receiver,via uint,exported_from uint=NO,partial ?*_ParsedImports=none) uses alloc mem io:
  ctx=sm.ctx
  if mi>=ctx.mods.len: return
  m=ctx.mods[mi]
@@ -78,8 +91,11 @@ Cursor._direct_decls(mi uint,receiver,via uint,exported_from uint=NO) uses alloc
    if recv.len>0: k=2
   elif recv.len>0: continue
   if via!=NO:
-   if !sym.exposes(ctx,ctx.imports[via],d.name): continue
-   if imports.resolve_imported(sm,root,d.name,imports.PK_ANY,0,0,0,false)!=mi: continue
+   imp=ctx.imports[via]
+   if !sym.exposes(ctx,imp,d.name): continue
+   if names=partial:
+    if !names.allows(imp.kind,d.name,mi): continue
+   elif imports.resolve_imported(sm,root,d.name,imports.PK_ANY,0,0,0,false)!=mi: continue
   if !_begin_item(d.name,k): continue
   if d.kind in DK_FN,DK_EXTERN:
    tmp.clear()
@@ -341,7 +357,7 @@ qualifier(sm *Sema,root,key uint) uint uses alloc mem:
  target
 
 // Visit re-export owners in source order and scan each matching module once.
-Cursor._reexports(mi,via uint) uses alloc mem io:
+Cursor._reexports(mi,via uint,partial ?*_ParsedImports=none) uses alloc mem io:
  ctx=sm.ctx
  if mi>=ctx.mods.len || mi>=sm.exports.mods.len: return
  m=ctx.mods[mi]
@@ -356,7 +372,7 @@ Cursor._reexports(mi,via uint) uses alloc mem io:
    owner=sm.exports.owner(mi,name)
    if owner==mi || owners.has(owner): continue
    owners.set(owner,1)
-   _direct_decls(owner,NO,via,exported_from=mi)
+   _direct_decls(owner,NO,via,exported_from=mi,partial=partial)
 
 // A partially typed member can be a keyword (math.in) or empty (math.).
 // Resolve the receiver token even when the checker could not finish the call.
@@ -370,6 +386,17 @@ Cursor._qual() uses alloc mem io:
  if target!=NO:
   _decls(target)
   _reexports(target,NO)
+
+Cursor._imports(m Mod,partial ?*_ParsedImports=none) uses alloc mem io:
+ ctx=sm.ctx
+ collecting=if p=partial: p.collecting else: false
+ for i..m.imp_n:
+  via=m.imp_s+i
+  imp=ctx.imports[via]
+  mi=imports.resolve_imp_mod(sm,imp)
+  if mi>=ctx.mods.len: continue
+  if !collecting: _add(import_alias(imp),9)
+  if imp.kind!=IK_NONE: _decls(mi,NO,via,partial)
 
 Cursor._fill(off uint) uses alloc mem io:
  ctx=sm.ctx
@@ -400,12 +427,12 @@ Cursor._fill(off uint) uses alloc mem io:
  _=_locals(m)
  _language()
  _decls(root)
- for i..m.imp_n:
-  imp=ctx.imports[m.imp_s+i]
-  mi=imports.resolve_imp_mod(sm,imp)
-  if mi>=ctx.mods.len: continue
-  _add(import_alias(imp),9)
-  if imp.kind!=IK_NONE: _decls(mi,NO,m.imp_s+i)
+ if sm.import_syms.first.len==0&&m.imp_n>0:
+  use names=_ParsedImports{selected=map.str_new(), wildcard=map.str_new(), collecting=true}
+  _imports(m,&names)
+  names.collecting=false
+  _imports(m,&names)
+ else: _imports(m)
  if prefix.len>0:
   for bid in 1..BI_COUNT: _add(lsp_builtins.info(bid).name,3,bid)
 

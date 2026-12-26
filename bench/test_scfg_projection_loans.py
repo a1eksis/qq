@@ -11,6 +11,11 @@ from safety_cfg_parity import ROOT, compare, run
 
 
 def cases():
+    from cases.slices import CASES
+
+    saved = {case.name: case.code for case in CASES}
+    for name in ("slice_parameter_rebind", "slice_stored_rebind"):
+        yield name, False, saved[name]
     # Swapping descriptors keeps the backing loans. Taking a slot address still borrows it.
     slices = "f(a,b []uint,n uint) uint:\n"
     yield "slice_swap", False, slices + " for i..n { t=a; a=b; b=t }\n a.len+b.len\n"

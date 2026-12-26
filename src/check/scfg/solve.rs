@@ -314,6 +314,7 @@ fn transfer(c: &Checked, cfg: &Scfg, st: &mut State, sum: &Summary, op: ScfgOp, 
                     || st.deps.iter().any(|d| field_tag(d.target) != 0 && d.lifetime() && invalidated(*d, dk)));
                 if op.subkind == 0 || op.subkind == 1 {
                     let aliases = if projected { st.deps.clone() } else { Vec::new() };
+                    if !projected && root_kind(drk) == SC_ROOT_PARAM { projection::rebind(c, cfg, st, op, dk, sk); }
                     let indexed = assign::indexed(c, cfg, st, op, &aliases);
                     if root_kind(drk) != SC_ROOT_TEMP && !(single_deref(cfg, op.dst) && assign::local_store(c, cfg, &aliases, op.dst)) {
                         if !indexed {

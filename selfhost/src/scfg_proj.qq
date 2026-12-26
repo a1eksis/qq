@@ -15,6 +15,31 @@ pkg update_split_fact(sm *Sema, cfg const *Scfg, st *ScfgState, dst_k, src_k, or
   si=st.find_split(src_k)
   if si!=NO: st.set_split(dst_k, st.splits[si])
 
+// Saved copies keep an external slot between the formals and closure captures.
+pkg rebind_parameter(sm *Sema, cfg const *Scfg, st *ScfgState, op ScfgOp, dst,src uint):
+ if op.block!=cfg.entry || st.current_op<2 || st.is_addressed(dst): return
+ prev=cfg.ops[st.current_op-2]
+ if prev.kind!=SC_COPY || prev.dst!=op.src || prev.origin_expr!=op.origin_expr || prev.block!=op.block || key_root_kind(src)!=SC_ROOT_TEMP || prev.src>=cfg.places.len: return
+ p=cfg.places[prev.src]; f const *FnInfo=&sm.fns[cfg.fn_id]
+ slot=dst & 0x00ffffff
+ if p.root_kind!=SC_ROOT_PARAM || p.projection_n!=0 || p.root==0 || p.root>f.par_n || slot==0 || slot>f.par_n || slot==p.root || f.par_n+slot>=SC_CAPTURE_BASE: return
+ ty=sm.fparams[f.par_s+slot-1].ty
+ if sm.fparams[f.par_s+p.root-1].ty!=ty || ty>=sm.tys.len || !(sm.tys[ty].kind in K_BYTES,K_SLICE): return
+ for i..st.current_op-2:
+  o=cfg.ops[i]
+  if root_key(cfg,o.dst)==dst || (o.kind==SC_SWAP && (root_key(cfg,o.src)==dst || root_key(cfg,o.place)==dst)): return
+ other=root_key(cfg,prev.src); copied=false
+ for d in st.deps:
+  if key_root_only(d.place)==dst || key_root_only(d.place)==other: return
+  if d.place!=src && key_root_only(d.target)!=dst: continue
+  if d.kind!=0 || d.gen!=0 || d.flags!=0 || d.storage_place!=0: return
+  if d.place==src:
+   if d.target!=other: return
+   copied=true
+  elif d.target!=dst: return
+ if copied:
+  for i..st.deps.len { if st.deps[i].target==dst: st.deps[i].target+=f.par_n }
+
 _pointer_field(sm *Sema, eid uint) bool:
  cur=eid
  for _..64:

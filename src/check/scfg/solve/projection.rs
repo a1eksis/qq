@@ -7,6 +7,37 @@ pub(super) fn close(c: &Checked, cfg: &Scfg, st: &mut State, facts: &Facts, mask
     close_transfer::run(c, cfg, st, facts, mask, op, emit_it, out)
 }
 
+// Saved copies still name the incoming backing after a descriptor is replaced.
+// Use the external slots after the formals and before the closure captures.
+pub(super) fn rebind(c: &Checked, cfg: &Scfg, st: &mut State, op: ScfgOp, dst: u64, src: u64) {
+    if op.block != cfg.entry || st.current_op < 2 || st.is_addressed(dst) { return; }
+    let prev = cfg.ops[st.current_op as usize - 2];
+    if prev.kind != SC_COPY || prev.dst != op.src || prev.origin_expr != op.origin_expr
+        || prev.block != op.block || root_kind(src) != SC_ROOT_TEMP { return; }
+    let Some(p) = cfg.places.get(prev.src as usize) else { return };
+    let Some(f) = cfg.function(c) else { return };
+    let n = f.params.len() as u64;
+    let slot = dst & 0x00ff_ffff;
+    if p.root_kind != SC_ROOT_PARAM || p.projection_len != 0 || p.root == 0 || p.root as u64 > n
+        || slot == 0 || slot > n || slot == p.root as u64 || n + slot >= SC_CAPTURE_BASE { return; }
+    let ty = f.params[slot as usize - 1].1;
+    if f.params[p.root as usize - 1].1 != ty || !matches!(c.types.get(ty), Ty::Bytes | Ty::Slice { .. }) { return; }
+    if cfg.ops[..st.current_op as usize - 2].iter().any(|o| root_key(cfg, o.dst) == dst
+        || o.kind == SC_SWAP && (root_key(cfg, o.src) == dst || root_key(cfg, o.place) == dst)) { return; }
+    let other = root_key(cfg, prev.src);
+    let mut copied = false;
+    for d in &st.deps {
+        if root_only(d.place) == dst || root_only(d.place) == other { return; }
+        if d.place != src && root_only(d.target) != dst { continue; }
+        if d.kind != 0 || d.generation != 0 || d.address || d.epoch || d.conditional || d.carried || d.storage.is_some() { return; }
+        if d.place == src {
+            if d.target != other { return; }
+            copied = true;
+        } else if d.target != dst { return; }
+    }
+    if copied { for d in &mut st.deps { if d.target == dst { d.target += n; } } }
+}
+
 fn pointer_field(c: &Checked, mut id: ExprId) -> bool {
     for _ in 0..64 {
         let Expr::Field { base, .. } = c.program.arena.get_expr(id).0 else {

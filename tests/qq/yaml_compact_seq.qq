@@ -16,3 +16,14 @@ test "YAML compact sequences nest after a dash under an anchored mapping value":
  row=d.get_path("rows.0") ??999
  assert(d.kind(row)==yaml.Kind.seq&&d.len(row)==2)
  assert(d.as_int(d.at(row,0) ??999)==7&&d.as_str(d.get_path("copy.0.1") ??999)=="- item")
+
+test "flow plain scalars exclude document markers only at the start of a line":
+ for src in ["[\n--- ,\n...\n]\n","[\r\n...\t# marker\r\n]\r\n","{k:\n--- value}","{?\r... : v}","[text\n--- x]","{\n... : value}"]:
+  _=yaml.parse(src) !bad_yaml: continue
+  trap()
+ d=yaml.parse("[\n  --- ,\n  ... ,\n---text,\n...text,\n---,\n...]\n...\n")?
+ assert(d.len(d.root())==6)
+ for i,want in ["---","...","---text","...text","---","..."]:
+  assert(d.as_str(d.at(d.root(),i)??999)==want)
+ m=yaml.parse("{\n---: value}")?
+ assert(m.as_str(m.get(m.root(),"---")??999)=="value")

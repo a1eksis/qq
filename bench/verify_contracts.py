@@ -24,6 +24,8 @@ import sys
 import tempfile
 from pathlib import Path
 
+from verify_loop_reports import LOOP_SOURCES, check_loop_reports
+
 ROOT = Path(__file__).resolve().parent.parent
 
 
@@ -732,94 +734,17 @@ main() uint uses alloc:
  sneaky_clear_req(&v)
 """,
         ),
-        # 28. An unproved inner-loop invariant MUST NOT hide a reachable divide-by-zero in its body.
-        (
-            "nested_unproved_inv_div_zero",
-            0x10,
-            False,
-            """main() uint uses io:
- n = args_len() + 1
- i=1
- k=0
- sum=0
- while k < n inv i > 0:
-  j=n - 1
-  while j < n inv j > 0:
-   if j + 1 == n: i=0
-   sum += 10 / i
-   j += 1
-  k += 1
- sum
-""",
-        ),
-        # 29. A failed range invariant with an early continue MUST retain the later bounds trap.
-        (
-            "range_continue_unproved_inv_oob",
-            0x05,
-            False,
-            """main() uint uses io:
- arr uint[4] = [10, 20, 30, 40]
- s = arr[..]
- sum = 0
- n = args_len() + 8
- for i..n inv i < s.len:
-  if i < s.len: continue
-  sum += s[i]
- sum
-""",
-        ),
-        # 30. A side-effecting call inside an invariant loop MUST invalidate the divisor fact.
-        (
-            "range_call_mutates_inv_divisor",
-            0x10,
-            False,
-            """zero(p *uint) bool:
- *p = 0
- true
-main() uint uses io:
- d = 1
- sum = 0
- n = args_len() + 2
- for i..n inv d > 0:
-  if i == 0: continue
-  _ = zero(&d)
-  sum += 10 / d
- sum
-""",
-        ),
-        # A byte covers every slot of a 256-element array and one past a 255-element array.
-        (
-            "iteration_element_bounds",
-            0x05,
-            True,
-            """main() uint:
- src byte[3] = [1, 0, 255]
- full uint[256]
- short uint[255]
- for value in src:
-  full[value]++
-  short[value]++
- full[255]
-""",
-        ),
+        ("nested_unproved_inv_div_zero", 0x10, False, LOOP_SOURCES["nested_unproved_inv_div_zero"]),
+        ("range_continue_unproved_inv_oob", 0x05, False, LOOP_SOURCES["range_continue_unproved_inv_oob"]),
+        ("range_call_mutates_inv_divisor", 0x10, False, LOOP_SOURCES["range_call_mutates_inv_divisor"]),
+        ("iteration_element_bounds", 0x05, True, LOOP_SOURCES["iteration_element_bounds"]),
     ]
     for name, want_code, check_wasm, src in runtime_trap_probes:
         _assert_trap_3_backends(qq, td, name, src, want_code, check_wasm=check_wasm)
 
     # Exercise a real early break while keeping the invariant's bounds obligation unresolved.
     range_break = td / "adv_range_break_unproved_inv.qq"
-    range_break.write_text(
-        """main() int uses io:
- arr uint[4] = [10, 20, 30, 40]
- s = arr[..]
- sum = 0
- n = args_len() + 8
- for i..n inv i < s.len:
-  if i == 2: break
-  sum += s[i]
- sum as int
-"""
-    )
+    range_break.write_text(LOOP_SOURCES["range_break_unproved_inv"])
     run_targets = ["interp", "native"]
     if direct := _host_direct_target():
         run_targets.append(direct)
@@ -827,27 +752,7 @@ main() uint uses io:
         r = _run([qq, "run", "--release", "-t", target, str(range_break)], td)
         assert r.returncode == 30, ("range_break_unproved_inv", target, r.returncode, r.stdout, r.stderr)
 
-    # Keep the counts for proved and retained loop checks consistent.
-    loop_reports = {
-        "nested_unproved_inv_div_zero": (3, 0, 0, "div"),
-        "range_continue_unproved_inv_oob": (2, 0, 0, "bounds"),
-        "range_break_unproved_inv": (2, 0, 0, "bounds"),
-        "range_call_mutates_inv_divisor": (2, 0, 0, "div"),
-        "iteration_element_bounds": (1, 2, 2, "bounds"),
-    }
-    for name, (unknown, proved, elidable, kind) in loop_reports.items():
-        p = td / f"adv_{name}.qq"
-        vr = _run([qq, "verify", "--json", str(p)], td)
-        assert vr.returncode == 0, (name, vr.stdout, vr.stderr)
-        vd = json.loads(vr.stdout)
-        assert (vd["unknown"], vd["proved"], vd["disproved"], vd["assumed"], vd["elidable"]) == (
-            unknown, proved, 0, 0, elidable
-        ), (name, vd)
-        assert any(o["kind"] == kind and o["status"] == "unknown" for o in vd["obligations"]), (name, vd)
-        sr = _run([qq, "safety", "--json", str(p)], td)
-        assert sr.returncode == 0, (name, sr.stdout, sr.stderr)
-        sd = json.loads(sr.stdout)
-        assert sd["ok"] is True and sd["unresolved_obligations"] == unknown, (name, sd)
+    check_loop_reports(qq, td)
 
     # Verify statically in C11 + receipt that an unproved `req` on an address-taken/exported fn
     # retains its downstream bounds check (`qq_idx == 1`, `bounds_proved == 0`, `bounds_retained == 1`)!

@@ -179,17 +179,21 @@ pkg split_contract(sm *Sema, sum const *ScfgSum, cei ExprInfo, cs ScfgFnSum) boo
  if (cs.ret_b | cs.ret_a | cs.glob_p)!=0: return false
  sum.converged && fid<sum.fns.len && fid<sum.store_n.len && sum.store_n[fid]==0
 
-struct Index: root uint, offset ScfgBound
+// Equal endpoints denote an empty slice or one point, depending on point.
+struct Region: root uint, lo,hi ScfgBound, point bool
 
-_indexed(sm *Sema, fid, id uint) ?Index:
+_region(sm *Sema, fid, id uint) ?Region:
  a=sm.ctx.exprs[id]
+ if a.kind==EK_SLICE:
+  s=extract_split(sm,fid,id,true) else return none
+  return Region{root=s.root lo=s.lo hi=s.hi}
  if a.kind!=EK_ADDROF || a.a>=sm.ctx.exprs.len: return none
  e=sm.ctx.exprs[a.a]
  if e.kind!=EK_INDEX || e.a>=sm.einfo.len || sm.ctx.exprs[e.a].kind!=EK_IDENT: return none
  base=sm.einfo[e.a]
  limit=_scalar_limit(sm,base,true) else return none
  i=_parse_bound(sm,fid,e.b,0,base.r1,limit,true) else return none
- Index{root=local_root_key(sm,fid,base.r1) offset=i}
+ Region{root=local_root_key(sm,fid,base.r1) lo=i hi=i point=true}
 
 // Only an isolated pair of non-escaping scalar borrows can retry a conflict.
 // Both arguments read the current descriptor and have no effects of their own.
@@ -198,13 +202,12 @@ pkg guarded_pair(sm *Sema, cfg const *Scfg, st const *ScfgState, ce ExprInfo, ca
  sig=sm.fns[ce.r1]
  if sig.par_n!=2 || sig.has_trust || sig.has_arena_trust || (safety_util.fn_eff(sig)&EFF_MEM)!=0: return NO
  a=sm.ctx.cargs[call.d].val; b=sm.ctx.cargs[call.d+1].val
- if i=_indexed(sm,cfg.fn_id,a):
-  j=_indexed(sm,cfg.fn_id,b) else return NO
-  return if i.root==j.root && scfg_rel.prove(sm,cfg,st,i.root,i.offset,j.offset,true): i.root else: NO
- if sm.ctx.exprs[a].kind!=EK_SLICE || sm.ctx.exprs[b].kind!=EK_SLICE: return NO
- x=extract_split(sm,cfg.fn_id,a,true) else return NO
- y=extract_split(sm,cfg.fn_id,b,true) else return NO
+ x=_region(sm,cfg.fn_id,a) else return NO
+ y=_region(sm,cfg.fn_id,b) else return NO
  if x.root!=y.root: return NO
- if scfg_rel.prove(sm,cfg,st,x.root,x.hi,y.lo,false): return x.root
- if scfg_rel.prove(sm,cfg,st,x.root,y.hi,x.lo,false): return x.root
+ if x.point && y.point:
+  return if scfg_rel.prove(sm,cfg,st,x.root,x.lo,y.lo,BO_NE): x.root else: NO
+ // A slice excludes its upper endpoint. A point includes it.
+ if scfg_rel.prove(sm,cfg,st,x.root,x.hi,y.lo,if x.point: BO_LT else: BO_LE): return x.root
+ if scfg_rel.prove(sm,cfg,st,x.root,y.hi,x.lo,if y.point: BO_LT else: BO_LE): return x.root
  NO

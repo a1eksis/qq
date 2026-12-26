@@ -84,12 +84,12 @@ Guard._compare(p *Proof, cmp, lhs, rhs uint, truth bool) bool:
  else: p.facts.assume(a,verify_rel.bo_rel(op,false),b)
  true
 
-pkg prove(sm *Sema, cfg const *Scfg, st const *ScfgState, root uint, a, b ScfgBound, indices bool) bool:
+pkg prove(sm *Sema, cfg const *Scfg, st const *ScfgState, root uint, a, b ScfgBound, need uint) bool:
  // MAX can denote an unknown slice endpoint. Never order it as a literal.
  if st.current_op==0 || st.current_op>cfg.ops.len || (!a.is_var && !b.is_var) || a.val==~0 || b.val==~0: return false
  if (a.is_var && st.is_addressed(a.val)) || (b.is_var && st.is_addressed(b.val)): return false
  same=a.is_var==b.is_var && a.val==b.val
- if indices && same: return false
+ if need!=BO_LE && same: return false
  upper=if same: ScfgBound{val=root is_var=true} else: b
  end=st.current_op-1; stop=end; block=cfg.ops[end].block
  use p=Proof{}
@@ -115,7 +115,9 @@ pkg prove(sm *Sema, cfg const *Scfg, st const *ScfgState, root uint, a, b ScfgBo
    if edge.flags!=SC_GUARD || !g._assume(&p,edge.aux,block==edge.target,6): break
    x=p._slot(a); y=p._slot(upper)
    if x==NO || y==NO || p.facts.contradiction(): break
-   if p.facts.proves(x,y,indices): return true
+   ordered=p.facts.proves(x,y,false)
+   if need==BO_LE && ordered: return true
+   if (need==BO_NE || (need==BO_LT && ordered)) && p.facts.proves(x,y,true): return true
    start=g._start(edge.aux,edge.block,stop,end)
    block=start.0; stop=start.1
   else: block=edge.block

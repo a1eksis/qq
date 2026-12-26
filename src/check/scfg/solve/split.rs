@@ -130,12 +130,20 @@ fn scalar_base(c: &Checked, cfg: &Scfg, base: ExprId, dynamic: bool) -> Option<(
     (root != u64::MAX).then_some((root, limit))
 }
 
-fn indexed(c: &Checked, cfg: &Scfg, a: ExprId) -> Option<(u64, Bound)> {
+// A point has an inclusive upper endpoint. Keep it separate from Split,
+// where equal endpoints always denote the empty slice.
+struct Region { root: u64, lo: Bound, hi: Bound, point: bool }
+
+fn region(c: &Checked, cfg: &Scfg, a: ExprId) -> Option<Region> {
+    if matches!(c.program.arena.get_expr(a).0, Expr::Slice { .. }) {
+        let Split { root, lo, hi, .. } = extract(c, cfg, a, true)?;
+        return Some(Region { root, lo, hi, point: false });
+    }
     let Expr::AddrOf(inner) = *c.program.arena.get_expr(a).0 else { return None };
     let Expr::Index { base, idx, .. } = *c.program.arena.get_expr(inner).0 else { return None };
     let (root, limit) = scalar_base(c, cfg, base, true)?;
     let i = bound(c, cfg, Some(idx), 0, root, limit, true)?;
-    Some((root, i))
+    Some(Region { root, lo: i, hi: i, point: true })
 }
 
 // Only reconsider an isolated pair of direct, non-escaping scalar borrows.
@@ -146,15 +154,17 @@ pub(super) fn guarded_pair(c: &Checked, cfg: &Scfg, st: &State, callee: ExprId, 
     let sig = &c.fns[fid.0 as usize];
     if sig.params.len() != 2 || sig.has_trust || sig.has_arena_trust
         || sig.effective_effects().0 & crate::types::Effects::MEM.0 != 0 { return None; }
-    let (a, b) = (a.value, b.value);
-    if let Some((root, i)) = indexed(c, cfg, a) {
-        let (base, j) = indexed(c, cfg, b)?;
-        return (root == base && rel::prove(c, cfg, st, root, i, j, true)).then_some(root);
+    use crate::verify::Rel;
+    let x = region(c, cfg, a.value)?;
+    let y = region(c, cfg, b.value)?;
+    if x.root != y.root { return None; }
+    if x.point && y.point {
+        return rel::prove(c, cfg, st, x.root, x.lo, y.lo, Rel::Ne).then_some(x.root);
     }
-    if ![a, b].iter().all(|&e| matches!(c.program.arena.get_expr(e).0, Expr::Slice { .. })) { return None; }
-    let (Some(x), Some(y)) = (extract(c, cfg, a, true), extract(c, cfg, b, true)) else { return None };
-    (x.root == y.root && [(x.hi, y.lo), (y.hi, x.lo)].iter().any(|&(l, r)|
-        rel::prove(c, cfg, st, x.root, l, r, false))).then_some(x.root)
+    // A point before a slice must be strictly below its first element.
+    let before = |a: &Region, b: &Region| rel::prove(c, cfg, st, a.root, a.hi, b.lo,
+        if a.point { Rel::LtU } else { Rel::LeU });
+    (before(&x, &y) || before(&y, &x)).then_some(x.root)
 }
 
 fn resolve(c: &Checked, cfg: &Scfg, st: &State, eid: ExprId, dynamic: bool) -> Option<Split> {

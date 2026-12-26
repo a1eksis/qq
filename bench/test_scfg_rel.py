@@ -17,6 +17,9 @@ HEADER = """swap(a,b *uint):
 merge(a,b []uint):
  if a.len>0: a[0]=7
  if b.len>0: b[0]=9
+front(p *uint,t []uint): if t.len>0: *p=t[0]
+back(t []uint,p *uint): if t.len>0: t[0]=*p
+keep(t []uint,p *uint) *uint: p
 pick(a,b *uint) *uint: a
 three(a,b,c *uint): *a=*b+*c
 set(a *uint, b uint) uint:
@@ -30,6 +33,15 @@ MERGE = "merge(s[..i],s[j..])"
 CHAIN = "a<=b<=c<=d<=e<=f<=g && g<=h && a!=b"
 PRESSURE = "(((i<=s.len && i!=s.len) && (j<=s.len && j!=s.len)) && ((i<=k && j<=k) && (i<k && i==j)))"
 ACCEPT = (
+    "if i<j: front(&s[i],s[j..])",
+    "if i<j: back(s[j..],&s[i])",
+    "if j<=i: front(&s[i],s[..j])",
+    "if j==i: back(s[..j],&s[i])",
+    "if i<=k && k<j: front(t=s[j..],p=&s[i])",
+    "if 1<i: front(&s[1],s[i..])",
+    "if i<=2: back(s[..i],&s[2])",
+    "if i<j && j<=k: front(&s[i],s[j..k])",
+    "if k<=i && j<=k: back(s[j..k],&s[i])",
     "if i!=0: swap(&s[0],&s[i])",
     "if i<2: swap(&s[i],&s[3])",
     "if 2==i: return\n swap(&s[i],&s[2])",
@@ -67,6 +79,15 @@ ACCEPT = (
     "for t in 0..s.len if t<j: swap(&s[t],&s[j])",
 )
 REJECT = (
+    "if i<=j: front(&s[i],s[j..])",
+    "if i!=j: back(s[j..],&s[i])",
+    "if i<j: front(&s[i],s[..j])",
+    "if i<s.len: back(s[i..],&s[i])",
+    "if j<=i && i<k: front(&s[i],s[j..k])",
+    "if i<j:\n  i=j\n  back(s[j..],&s[i])",
+    "if i<j: front(&s[i],s[set(&j,i)..])",
+    "if i<j: _=keep(s[j..],&s[i])",
+    "if 1<=i: front(&s[1],s[i..])",
     "if i==0: swap(&s[0],&s[i])",
     "if i!=2: swap(&s[i],&s[3])",
     "if i!=0:\n  i=0\n  swap(&s[i],&s[0])",

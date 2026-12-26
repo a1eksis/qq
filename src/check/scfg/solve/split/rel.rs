@@ -124,9 +124,9 @@ impl Guard<'_> {
     }
 }
 
-pub(super) fn prove(c: &Checked, cfg: &Scfg, st: &State, root: u64, a: Bound, b: Bound, indices: bool) -> bool {
+pub(super) fn prove(c: &Checked, cfg: &Scfg, st: &State, root: u64, a: Bound, b: Bound, need: Rel) -> bool {
     // MAX can denote an unknown slice endpoint. Never order it as a literal.
-    if st.current_op == 0 || (!a.variable && !b.variable) || (indices && a == b)
+    if st.current_op == 0 || (!a.variable && !b.variable) || (need != Rel::LeU && a == b)
         || [a, b].iter().any(|k| k.val == u64::MAX || (k.variable && st.is_addressed(k.val))) { return false; }
     let upper = if a == b { Bound { val: root, variable: true } } else { b };
     let end = st.current_op as usize - 1;
@@ -156,7 +156,14 @@ pub(super) fn prove(c: &Checked, cfg: &Scfg, st: &State, root: u64, a: Bound, b:
             if edge.flags != SC_GUARD || guard.assume(&mut proof, ExprId(edge.aux), block == edge.target, 6).is_none() { break; }
             let (Some(x), Some(y)) = (proof.slot(a), proof.slot(upper)) else { break };
             if proof.facts.contradiction() { break; }
-            if proof.facts.proves(x, y, indices) { return true; }
+            let ordered = proof.facts.proves(x, y, false);
+            let proved = match need {
+                Rel::LeU => ordered,
+                Rel::LtU => ordered && proof.facts.proves(x, y, true),
+                Rel::Ne => proof.facts.proves(x, y, true),
+                _ => return false,
+            };
+            if proved { return true; }
             let Some(start) = guard.start(ExprId(edge.aux), edge.block, stop, end) else { break };
             (block, stop) = start;
         } else { block = edge.block; }

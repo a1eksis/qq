@@ -11,6 +11,8 @@ import subprocess
 import tempfile
 from pathlib import Path
 
+from test_win_read_eof import test_file_read_eof
+
 ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_QQ = ROOT / "bin" / "qq"
 
@@ -442,6 +444,8 @@ def main() -> None:
 
         # 6. Interpreter with --strict-borrows.
         check_run([str(qq), "run", "-t", "interp", "--strict-borrows", str(prog)], "interp")
+
+    test_file_read_eof(qq, ROOT / "std")
 
     print("PASS: test_sys_stdlib (system stdlib helpers)")
 

@@ -1,0 +1,51 @@
+/// Compute both unsigned division results from one quotient.
+
+import a64_asm: FP
+import a64_gen.*; import ast.*; import tys.*; import bk_arith_pair
+
+_check(g *AGen, rhs, eid uint) uses alloc:
+ prev = g.a.bt.here
+ if g.a.bt.active: _ = a64_trap.enter(g, eid)
+ nz = g.a.reserve(); call_trap(g, 0x10); g.a.patch_cbnz_here(nz, rhs)
+ g.a.bt.here = prev
+
+_emit(g *AGen, f bk_arith_pair.Fields, p bk_arith_pair.Operands, qreg, rreg uint) (uint, uint) uses alloc:
+ lhs = g.loc_reg[p.lhs]; rhs = g.loc_reg[p.rhs]
+ if lhs == 0: ld_loc(g, lhs, p.lhs, T_U64)
+ if rhs == 0 { rhs = 1; ld_loc(g, rhs, p.rhs, T_U64) }
+ if !is_elid(g, f.first): _check(g, rhs, f.first)
+ elif !is_elid(g, f.second): _check(g, rhs, f.second)
+ // Keep both inputs live through MSUB even if a destination reuses an operand register.
+ q = if qreg != 0 && qreg != lhs && qreg != rhs: qreg else: 17
+ r = if rreg != 0 && rreg != q: rreg else: 1
+ g.a.udiv(q, lhs, rhs); g.a.msub(r, q, rhs, lhs)
+ (q, r)
+
+pkg try_emit(g *AGen, ex Expr, ei ExprInfo, d uint) bool uses alloc:
+ f = bk_arith_pair.fields(g.sm, ex, ei) else return false
+ p = bk_arith_pair.division(g.sm, f) else return false
+ q, r = _emit(g, f, p, 0, 0)
+ rem_at_low = p.high_first == (f.first_off == 0)
+ low = if rem_at_low: r else: q; high = if rem_at_low: q else: r
+ if d <= 504 && (d & 7) == 0:
+  g.used_fp = true
+  if g.frameless || g.compact_sp: g.bail_fp = true
+  g.a.stp_off(low, high, FP, d as int)
+ else:
+  st64_fp(g, low, d); st64_fp(g, high, d + 8)
+ true
+
+/// Called after the direct unpack check has required fresh local destinations.
+pkg try_unpack(g *AGen, ex Expr, ei ExprInfo, si StmtInfo) bool uses alloc:
+ sm = g.sm
+ f = bk_arith_pair.fields(sm, ex, ei) else return false
+ p = bk_arith_pair.division(sm, f) else return false
+ qfield = sm.tids[ei.ord_s + (if p.high_first: 1 else: 0)]; rfield = qfield ^ 1
+ ql = sm.tids[si.var_id + qfield]; rl = sm.tids[si.var_id + rfield]
+ if (ql != NO && sm.unpack_ty(si, qfield) != T_U64) || (rl != NO && sm.unpack_ty(si, rfield) != T_U64): return false
+ qr = if ql == NO: 0 else: g.loc_reg[ql]; rr = if rl == NO: 0 else: g.loc_reg[rl]
+ if qr != 0 && qr == rr: return false
+ q, r = _emit(g, f, p, qr, rr)
+ if ql != NO: st_loc(g, q, ql, T_U64)
+ if rl != NO: st_loc(g, r, rl, T_U64)
+ true

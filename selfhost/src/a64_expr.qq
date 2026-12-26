@@ -1,6 +1,6 @@
 /// AArch64 expression, lvalue, coercion, cast, and binary-op emission.
 
-import a64_gen.*; import a64_opt15; import ast.*; import tys.*
+import a64_gen.*; import a64_opt15; import ast.*; import tys.*; import a64_div_pair
 is_addr(g *AGen, eid uint) bool uses mem:
  ex = g.sm.ctx.exprs[eid]; k = ex.kind; ei = g.sm.einfo[eid]
  if k == EK_CAST && ei.ty == g.sm.einfo[ex.b].ty: return is_addr(g, ex.b)
@@ -220,17 +220,18 @@ _emit_val(g *AGen, eid, dst uint) uses alloc mem:
   zeroed = ninit < si.f_n
   if zeroed: a64_opt4.emit_zero_fp(g, ts, si.size)
   cb = g.clean.len
-  for i..ex.c:
-   fi = g.sm.tids[ei.ord_s + i]; if fi == NO: continue
-   sf = g.sm.sfields[si.f_s + fi]; ve = g.sm.ctx.lfields[ex.b + i].val; mf = g.tcur
-   if is_scalar(g.sm, sf.ty):
-    if a64_reg.small_imm(g.sm, ve) == 0 { if !zeroed: st_fp_scalar(g, 31, ts + sf.off, sf.ty) }
-    else:
-     vr = a64_reg.pinned_read(g, ve)
-     if vr != 0 && g.sm.einfo[ve].ty == sf.ty: st_fp_scalar(g, vr, ts + sf.off, sf.ty)
-     else { emit_coerce(g, ve, sf.ty, 0); st_fp_scalar(g, 0, ts + sf.off, sf.ty) }
-   else: emit_coerce(g, ve, sf.ty, ts + sf.off)
-   reset_tmp(g, mf)
+  if !a64_div_pair.try_emit(g, ex, ei, ts):
+   for i..ex.c:
+    fi = g.sm.tids[ei.ord_s + i]; if fi == NO: continue
+    sf = g.sm.sfields[si.f_s + fi]; ve = g.sm.ctx.lfields[ex.b + i].val; mf = g.tcur
+    if is_scalar(g.sm, sf.ty):
+     if a64_reg.small_imm(g.sm, ve) == 0 { if !zeroed: st_fp_scalar(g, 31, ts + sf.off, sf.ty) }
+     else:
+      vr = a64_reg.pinned_read(g, ve)
+      if vr != 0 && g.sm.einfo[ve].ty == sf.ty: st_fp_scalar(g, vr, ts + sf.off, sf.ty)
+      else { emit_coerce(g, ve, sf.ty, 0); st_fp_scalar(g, 0, ts + sf.off, sf.ty) }
+    else: emit_coerce(g, ve, sf.ty, ts + sf.off)
+    reset_tmp(g, mf)
   g.clean.len = cb
   if dst != 0 { if !direct: a64_opt4.emit_copy_fp_fp(g, dst, ts, si.size) } else { fp_addr(g, 0, ts) }
   emit_expr_acts(g, eid); return

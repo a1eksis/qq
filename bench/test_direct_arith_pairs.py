@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
-"""Check paired x64 integer results against Python and preserve evaluation order."""
+"""Check direct integer pairs against Python and preserve evaluation order."""
 
 import argparse
 import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import tempfile
 
@@ -45,6 +46,10 @@ effect_pair(a, b uint) (uint, uint):
 
 other_divisor(a, b uint) (uint, uint): (a / b, a % (b ^ 2))
 
+unpacked(a, b uint) uint:
+ r, q = (a % b, a / b)
+ (q ^ b) + r
+
 main() uses alloc io:
  if os.argv(1) == "zero":
   q, r = quot_rem(17, 0)
@@ -63,7 +68,8 @@ main() uses alloc io:
    p = named_pair(a, b); sq, sr = stack_pair(a, b); eq, er = effect_pair(a, b)
    c = if b == 2: 1 else: b
    oq, or_ = other_divisor(a, c)
-   io.println(f"{q}:{r}:{rr}:{qq}:{hi}:{lo}:{l}:{h}:{p.first}:{p.second}:{sq}:{sr}:{eq}:{er}:{oq}:{or_}")
+   u = unpacked(a, b)
+   io.println(f"{q}:{r}:{rr}:{qq}:{hi}:{lo}:{l}:{h}:{p.first}:{p.second}:{sq}:{sr}:{eq}:{er}:{oq}:{or_}:{u}")
 '''
 
 
@@ -78,7 +84,7 @@ def expected_output() -> str:
             eq = ((a + 1) & MASK) // b
             er = ((a + 2) & MASK) % b
             c = 1 if b == 2 else b
-            fields = (q, r, r, q, h, l, l, h, q, r, sq, sr, eq, er, a // c, a % (c ^ 2))
+            fields = (q, r, r, q, h, l, l, h, q, r, sq, sr, eq, er, a // c, a % (c ^ 2), ((q ^ b) + r) & MASK)
             rows.append(":".join(map(str, fields)))
     return "\n".join(rows) + "\n"
 
@@ -94,45 +100,58 @@ def output(command):
     return result.stdout
 
 
+def check_shape(target, binary):
+    div_counts = {"quot_rem": 1, "rem_quot": 1, "named_pair": 1, "stack_pair": 1, "unpacked": 1,
+                  "effect_pair": 2, "other_divisor": 2}
+    if target == "x86_64-linux":
+        tool = _objdump_cmd()
+        operations = {"divq?": div_counts, "i?mulq?": {"wide_hi_lo": 1, "wide_lo_hi": 1}}
+    else:
+        tool = shutil.which("aarch64-linux-gnu-objdump") or _objdump_cmd()
+        operations = {"udiv": div_counts, "msub": dict.fromkeys(div_counts, 1)}
+    select = "--disassemble-symbols" if Path(tool).name.startswith("llvm-objdump") else "--disassemble"
+    for operation, counts in operations.items():
+        for symbol, count in counts.items():
+            asm = output([tool, "-d", f"{select}={symbol}", str(binary)])
+            assert f"<{symbol}>:" in asm, (symbol, asm)
+            assert len(re.findall(rf"\b{operation}\s", asm)) == count, (target, symbol, asm)
+
+
+def check_target(qq, target, source, expected):
+    runner = direct_runner(target, ROOT)
+    assert runner is not None, f"no runner for {target}"
+    for mode, flags in (("dev", []), ("release", ["--release"])):
+        binary = source.parent / f"{target}-{mode}"
+        output([qq, "build", "--verify-output", "-g", *flags, "-t", target, "-o", str(binary), str(source)])
+        command = [*runner, str(binary)]
+        assert output(command) == expected, (target, mode)
+        for arg, symbol, fragment in (("zero", "quot_rem", "quot_rem(a, b uint)"),
+                                      ("named-zero", "named_pair", "second=a % b")):
+            line = next(i for i, text in enumerate(SOURCE.splitlines(), 1) if fragment in text)
+            trap = run([*command, arg])
+            assert trap.returncode > 0 and not trap.stdout and "0x10 (div0)" in trap.stderr, trap
+            assert f"in {symbol} (pairs.qq:{line})" in trap.stderr, trap
+    check_shape(target, binary)
+    print(f"PASS verified {target} paired arithmetic, operand order, and divide-by-zero traps")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--qq", type=Path, default=ROOT / "bin/qq")
     parser.add_argument("--stage0", type=Path, default=ROOT / "target/release/qqc")
+    targets = ("x86_64-linux", "aarch64-linux")
+    parser.add_argument("--target", choices=targets, action="append")
     args = parser.parse_args()
     qq = str(args.qq.resolve())
-    runner = direct_runner("x86_64-linux", ROOT)
-    assert runner is not None, "requires an x86-64 Linux runner"
     expected = expected_output()
-    with tempfile.TemporaryDirectory(prefix="qq_x64_pairs_") as temp:
+    with tempfile.TemporaryDirectory(prefix="qq_arith_pairs_") as temp:
         source = Path(temp) / "pairs.qq"
         source.write_text(SOURCE, encoding="utf-8")
         for compiler in (qq, str(args.stage0.resolve())):
             found = output([compiler, "run", "-t", "interp", str(source)])
             assert found == expected, compiler
-        for mode, flags in (("dev", []), ("release", ["--release"])):
-            binary = Path(temp) / mode
-            output([qq, "build", "--verify-output", "-g", *flags, "-t", "x86_64-linux",
-                    "-o", str(binary), str(source)])
-            command = [*runner, str(binary)]
-            assert output(command) == expected, mode
-            for arg, symbol, fragment in (("zero", "quot_rem", "quot_rem(a, b uint)"),
-                                          ("named-zero", "named_pair", "second=a % b")):
-                line = next(i for i, text in enumerate(SOURCE.splitlines(), 1) if fragment in text)
-                trap = run([*command, arg])
-                assert trap.returncode > 0 and not trap.stdout and "0x10 (div0)" in trap.stderr, trap
-                assert f"in {symbol} (pairs.qq:{line})" in trap.stderr, trap
-        tool = _objdump_cmd()
-        select = "--disassemble-symbols" if Path(tool).name.startswith("llvm-objdump") else "--disassemble"
-        for operation, counts in (
-            ("div", {"quot_rem": 1, "rem_quot": 1, "named_pair": 1, "stack_pair": 1,
-                     "effect_pair": 2, "other_divisor": 2}),
-            ("mul", {"wide_hi_lo": 1, "wide_lo_hi": 1}),
-        ):
-            for symbol, count in counts.items():
-                asm = output([tool, "-d", f"{select}={symbol}", str(binary)])
-                assert f"<{symbol}>:" in asm, (symbol, asm)
-                assert len(re.findall(rf"\bi?{operation}q?\s", asm)) == count, (symbol, asm)
-    print("PASS verified x64 paired arithmetic, operand order, and divide-by-zero traps")
+        for target in args.target or targets:
+            check_target(qq, target, source, expected)
 
 
 if __name__ == "__main__":

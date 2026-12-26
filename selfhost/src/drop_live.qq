@@ -244,26 +244,41 @@ note_match_ignores(sc *SCtx, st *State, src, arm_idx, ap_s, ap_n, fi, ln, col ui
    if bi < pt.b_n && ctx.strs[pt.b_s + bi] == "_":
     note_unpack_ignore(sc, st, src, MATCH_UNP_TAG | arm_idx, (pi.vid << 16) | bi, sm.pbinds[pi.b_s + bi].ty, fi, ln, col)
 
-check_ambig_close(sc *SCtx, cid, target, fi, ln, col uint, st *State) uses alloc mem io:
- if !sc.dl.active: return
+_live_for_conditional(sc const *SCtx, st const *State, v uint) bool:
+ v<sc.dl.nloc && sc.dl.elig[v]!=0 && (st.flags[v]&FL_RD)==0 && v<st.live.len && (st.live[v]&LV_LIVE)!=0
+
+_conditional_owner_msg(sc *SCtx, v uint) str uses alloc:
+ msg = f"helper may leave '{lname(sc,v)}' only conditionally closed"
+ sc.sm.ctx.sp.take(&msg)
+
+_conditional_close_msg(sc *SCtx, target uint, st *State) str uses alloc mem:
+ if !sc.dl.active: return ""
  sm = sc.sm; t = peel_casts(sm.ctx, target)
  address = sm.ctx.exprs[t].kind == EK_ADDROF
  if address: t = peel_casts(sm.ctx, sm.ctx.exprs[t].a)
  vp = safety_borrow.extract_var_path(sc, t)
  if vp.ok && vp.path.len == 0:
   v = vp.vid
-  if v < sc.dl.nloc && sc.dl.elig[v] != 0 && (st.flags[v] & FL_RD) == 0 && v < st.live.len && (st.live[v] & LV_LIVE) != 0 { nm = lname(sc, v); emit_e123(sc, cid, fi, ln, col, trust { pool.join3(&sm.ctx.sp, "helper may leave '", nm, "' only conditionally closed") }); return }
+  if _live_for_conditional(sc,st,v): return _conditional_owner_msg(sc,v)
   if sm.is_ptr(sm.einfo[t].ty):
-   for i..st.borrows.len { if st.borrows[i].src == v { o = st.borrows[i].own; if o < sc.dl.nloc && sc.dl.elig[o] != 0 && (st.flags[o] & FL_RD) == 0 && o < st.live.len && (st.live[o] & LV_LIVE) != 0 { nm = lname(sc, o); emit_e123(sc, cid, fi, ln, col, trust { pool.join3(&sm.ctx.sp, "helper may leave '", nm, "' only conditionally closed") }); return } } }
-   return
+   for b in st.borrows:
+    if b.src==v && _live_for_conditional(sc,st,b.own): return _conditional_owner_msg(sc,b.own)
+   return ""
  ow = safety_borrow.expr_owners(sc, target, st)
  for o in ow.b:
-  if o < sc.dl.nloc && sc.dl.elig[o] != 0 && (st.flags[o] & FL_RD) == 0 && o < st.live.len && (st.live[o] & LV_LIVE) != 0:
-   if address && vp.ok && !vp.dynamic && vp.vid == o && vp.path.len > 0 && drop_field.close_member(sc,o,vp.path) != NO:
-    emit_e123(sc, cid, fi, ln, col, drop_field.CONDITIONAL_FIELD)
-   else:
-    nm = lname(sc, o); emit_e123(sc, cid, fi, ln, col, trust { pool.join3(&sm.ctx.sp, "helper may leave '", nm, "' only conditionally closed") })
-   break
+  if !_live_for_conditional(sc,st,o): continue
+  if address && vp.ok && !vp.dynamic && vp.vid == o && vp.path.len > 0 && drop_field.close_member(sc,o,vp.path) != NO:
+   return drop_field.CONDITIONAL_FIELD
+  return _conditional_owner_msg(sc,o)
+ ""
+
+close_call_target(sc *SCtx, cid, target, fi, ln, col uint, st *State, amb bool) uses alloc mem io:
+ msg = if amb: _conditional_close_msg(sc,target,st) else: ""
+ if amb: sc.dl.in_ambig = true
+ safety.close_target(sc,cid,target,fi,ln,col,st,"close")
+ if amb: sc.dl.in_ambig = false
+ // The target can already explain why the close failed.
+ if msg.len>0: emit_e123(sc,cid,fi,ln,col,msg)
 
 run_imp_cleanup(sc *SCtx, it Cleanup, st *State) uses alloc mem io:
  v = it.bind_vid

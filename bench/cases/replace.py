@@ -480,6 +480,32 @@ main() uses state:
  probe(false)
  assert(trace==34 && count==2)
 """, profiles=(("nat-dev", ("-t", "native")),), selfhost_strict=True),
+    _check('conditional_borrowed_element_close', """import std/net
+import std/vec
+
+struct Conn:
+ st net.TcpStream
+
+_drop_conn(c *Conn) uses io:
+ c.st.close()
+
+main() int uses alloc io net:
+ conns = vec.new<Conn>()
+ if c = conns.at_mut(0):
+  _drop_conn(c)
+ 0
+""", "err:E123",
+           must_contain=(":13:3: error[E123]: cannot manually close element borrowed from 'conns'",),
+           must_not_contain_re="only conditionally closed"),
+    Case('remove_before_element_cleanup', 'temporal', 'run', 'pass', _TRACE + """import std/vec
+struct Conn: stream Leaf
+main() uses alloc state:
+ conns=vec.new<Conn>()
+ conns.push(Conn{Leaf{3}})
+ if owned=conns.pop(): assert(owned.stream.n==3)
+ assert(trace==3 && count==1)
+""",
+         profiles=(("nat-dev", ("-t", "native")),), selfhost_strict=True),
     _check('replacement_restore_early', _OWN + """make(ok bool) Leaf!bad { ok else bad; Leaf{2} }
 put(p *Leaf,c bool)!bad uses state:
  p.close()

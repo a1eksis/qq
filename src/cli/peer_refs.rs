@@ -1,5 +1,5 @@
 //! A field access needs a peer file only when its base is not a bound value.
-use crate::ast::{Arena, Decl, Expr, ExprId, FieldDecl, FnDecl, Module, Param, StmtId, TypeExpr, visit::Visit};
+use crate::ast::{Arena, Decl, ErrSetExpr, Expr, ExprId, FieldDecl, FnDecl, Module, Param, StmtId, TypeExpr, visit::Visit};
 use std::collections::{BTreeSet, HashMap, HashSet};
 
 // Keep peer order deterministic and visit only expressions reachable from this module.
@@ -39,6 +39,7 @@ pub(super) trait ModuleVisit<'a>: Visit<'a> {
     fn constant(&mut self, id: ExprId) { self.expr(id); }
     fn function(&mut self, f: &'a FnDecl);
     fn end_decl(&mut self);
+    fn error_alias_refs(&mut self, _set: &'a ErrSetExpr) {}
 
     fn declarations(&mut self, module: &'a Module) {
         for d in &module.decls {
@@ -54,7 +55,7 @@ pub(super) trait ModuleVisit<'a>: Visit<'a> {
                     self.contracts(ret, reqs, ens, &[]);
                 }
                 Decl::Fn(f) => {
-                    if let Some(set) = &f.err_set { for (_, ty, _) in &set.payloads { self.ty(ty); } }
+                    if let Some(set) = &f.err_set { self.error_set(set); }
                     self.signature(&f.params, &f.ret);
                     self.function(f);
                     for p in &f.params { self.bind_typed(&p.name, Some(&p.ty)); }
@@ -62,11 +63,16 @@ pub(super) trait ModuleVisit<'a>: Visit<'a> {
                     self.contracts(&f.ret, &f.reqs, &f.ens, &f.body);
                 }
                 Decl::Test { body, .. } => self.block(body),
-                Decl::ErrAlias { expr, .. } => for (_, ty, _) in &expr.payloads { self.ty(ty); },
+                Decl::ErrAlias { expr, .. } => self.error_set(expr),
             }
             self.locals().clear();
             self.end_decl();
         }
+    }
+
+    fn error_set(&mut self, set: &'a ErrSetExpr) {
+        for (_, ty, _) in &set.payloads { self.ty(ty); }
+        self.error_alias_refs(set);
     }
 
     fn signature(&mut self, params: &'a [Param], ret: &'a Option<TypeExpr>) {
@@ -112,6 +118,12 @@ impl<'a> ModuleVisit<'a> for Peers<'a> {
     }
 
     fn end_decl(&mut self) { self.fields.clear(); }
+
+    fn error_alias_refs(&mut self, set: &'a ErrSetExpr) {
+        for tag in set.add.iter().chain(&set.sub) {
+            if let Some((module, _)) = tag.split_once('.') { self.refs.insert(module); }
+        }
+    }
 }
 
 impl<'a> Peers<'a> {

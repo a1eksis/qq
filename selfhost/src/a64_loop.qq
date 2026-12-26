@@ -176,6 +176,38 @@ _iter_len(g *AGen, ity tys.Ty, lid, slot, rd uint):
  elif lid != NO: ld_loc(g, rd, g.sp_len[lid], tys.T_U64)
  else: ld64_fp(g, rd, slot + 8)
 
+// The guard may read scalar locals and fields of the captured item.
+// Dereferences, checked operations, calls and cleanup keep the eager snapshot.
+_iter_guard_fields(sm *tys.Sema, sl *SroaLoc, eid, depth uint) uint uses mem:
+ if depth > 16 || drop_plan.has_temp(sm, eid) || drop_plan.expr_acts(sm, eid).1 != 0: return NO
+ e = sm.ctx.exprs[eid]; ei = sm.einfo[eid]
+ if ei.ty == NO || !(sm.tys[ei.ty].kind in tys.K_INT,tys.K_BOOL): return NO
+ if e.kind in EK_INT,EK_BOOL,EK_CHAR: return 0
+ if e.kind == EK_IDENT && (ei.rk == tys.RK_LOCAL || ei.rk == tys.RK_CONST): return 0
+ if e.kind == EK_FIELD && ei.rk == tys.RK_FIELD && ei.r3 == 0:
+  b = sm.einfo[e.a]
+  if sm.ctx.exprs[e.a].kind != EK_IDENT || b.rk != tys.RK_LOCAL || b.r1 != sl.lid: return NO
+  for i..sl.n:
+   if (sl.fidx_off[i] >> 32) == ei.r2: return 1 << i
+  return NO
+ if e.kind == EK_UNARY && e.a == UO_NOT: return _iter_guard_fields(sm, sl, e.b, depth + 1)
+ if e.kind == EK_BINARY && (is_cmp(e.a) || e.a == BO_LAND || e.a == BO_LOR):
+  return _iter_guard_fields(sm, sl, e.b, depth + 1) | _iter_guard_fields(sm, sl, e.c, depth + 1)
+ NO
+
+_iter_guard_mask(g *AGen, st Stmt, lid uint) uint uses mem:
+ if !g.release || g.a.bt.active || st.b != NO || st.d < 2: return 0
+ sm = g.sm; sid = sm.ctx.ids[st.c]; first = sm.ctx.stmts[sid]
+ if first.kind != SK_IF || drop_plan.stmt_acts(sm, sid).1 != 0: return 0
+ d = sm.ctx.ifs[first.a]
+ if d.has_bind || d.el_n != 0 || d.eb_n != 0 || d.th_n != 1: return 0
+ jump = sm.ctx.ids[d.th_s]
+ if sm.ctx.stmts[jump].kind != SK_CONT || drop_plan.stmt_acts(sm, jump).1 != 0: return 0
+ if drop_plan.branch_act(sm, drop_plan.BR_IF, first.a) != NO: return 0
+ sl = &g.sroa[g.sp_len[lid]]
+ m = _iter_guard_fields(sm, sl, d.cond, 0)
+ if m == NO || m == (1 << sl.n) - 1: 0 else: m
+
 emit_iter(g *AGen, st Stmt, si tys.StmtInfo) uses alloc mem:
  if _try_unroll_lit_arr(g, st, si) || a64_inl_cold.try_fast_append_iter(g, st, si) || a64_fp.try_fast_for_iter(g, st, si): return
  it_ty = g.sm.einfo[st.a].ty; ity = g.sm.tys[it_ty]
@@ -208,13 +240,19 @@ emit_iter(g *AGen, st Stmt, si tys.StmtInfo) uses alloc mem:
  if countdown: g.a.mov_reg(ir, initial)
  elif ir != 0: g.a.movz(ir, 0, 0)
  else: st64_fp(g, 31, ioff)
- if pr != 0: _iter_ptr(g, ity, sp_lid, islot, pr)
+ ptr_r = if walk && sp_lid != NO: g.loc_reg[g.sp_ptr[sp_lid]] else: 0
+ front = if ptr_r != 0 && esz <= 0xfff && is_sroa_loc(g, si.var_id): _iter_guard_mask(g, st, si.var_id) else: 0
+ // Start one step back so the guard and the accepted body share the loop-head advance.
+ if front != 0: g.a.sub_imm(pr, ptr_r, esz)
+ elif pr != 0: _iter_ptr(g, ity, sp_lid, islot, pr)
  done = NO; fold = NO
- if !scalar && st.flag && a64_map_fields.prefix(g,st,si,ir,initial,pr,sp_lid):
-  g.a.cmp(ir,initial); done = g.a.reserve()
- elif !scalar && !st.flag && (countdown || initial != ir):
-  fold = a64_map_fields.reduce(g,st,si,pr,if countdown: ir else: initial,sp_lid)
+ if front == 0 && !scalar:
+  if st.flag && a64_map_fields.prefix(g,st,si,ir,initial,pr,sp_lid):
+   g.a.cmp(ir,initial); done = g.a.reserve()
+  elif !st.flag && (countdown || initial != ir):
+   fold = a64_map_fields.reduce(g,st,si,pr,if countdown: ir else: initial,sp_lid)
  if g.release { g.a.align16() }; body = g.a.pos()
+ if front != 0: g.a.add_imm(pr, pr, esz)
  idx_r = if ir != 0: ir else { ld64_fp(g, 0, ioff); 0 }
  // Only a private cursor can advance. A split source may be read again after the loop.
  base = if pr != 0: pr elif scalar && sp_lid != NO: g.loc_reg[g.sp_ptr[sp_lid]] else: 0
@@ -225,10 +263,17 @@ emit_iter(g *AGen, st Stmt, si tys.StmtInfo) uses alloc mem:
   if !walk: a64_chk.emit_scale_add(&g.a, 0, base, idx_r, 16, esz)
   if scalar { ld_scalar(g, 0, addr, si.var_ty); st_loc(g, 0, si.var_id, si.var_ty) }
   elif is_sp_param(g, si.var_id): a64_opt3.load_sp_param(g, si.var_id, addr)
-  elif is_sroa_loc(g, si.var_id): a64_sroa.emit_fields(g, si.var_id, addr)
+  elif is_sroa_loc(g, si.var_id): a64_sroa.emit_fields(g, si.var_id, addr, if front != 0: front else: NO)
   else: a64_opt4.emit_copy_fp_dst(g, g.loc_off[si.var_id], addr, esz)
-  if walk: g.a.add_sub_const(pr, pr, esz, 16, false)
- emit_body(g, st, st.b, has_inv)
+  if walk && front == 0: g.a.add_sub_const(pr, pr, esz, 16, false)
+ if front == 0: emit_body(g, st, st.b, has_inv)
+ else:
+  push_loop(g)
+  emit_block(g, st.c, 1)
+  // The accepted body can mutate the source. Complete the snapshot first.
+  a64_sroa.emit_fields(g, si.var_id, pr, ~front)
+  emit_block(g, st.c + 1, st.d - 1)
+  patch_cont(g)
  if countdown:
   g.a.sub_imm(ir, ir, 1)
   g.a.cbnz(ir, (body as int) - (g.a.pos() as int))

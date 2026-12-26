@@ -251,8 +251,7 @@ impl Checker<'_> {
             && self.stmts_diverge(arena, else_body)).then_some(*cond)
     }
 
-    // Only a tail statement can supply the block value. A prior unconditional
-    // exit still satisfies the block when the remaining statements are unreachable.
+    // Only a tail value or an unconditional exit satisfies the block.
     pub(super) fn block_exits(&self, arena: &Arena, stmts: &[StmtId], value: bool) -> bool {
         stmts.iter().enumerate().rev().any(|(i, &sid)| {
             let tail = value && i + 1 == stmts.len();
@@ -260,6 +259,8 @@ impl Checker<'_> {
                 Stmt::Return(_) | Stmt::Fail(_) | Stmt::Break | Stmt::Continue => true,
                 Stmt::While { .. } => self.forever_loops.contains(&sid),
                 Stmt::Expr(e) => self.expr_exits(arena, *e, tail),
+                Stmt::Assign { target, op: AssignOp::Set, value }
+                    if matches!(arena.get_expr(*target).0, Expr::Ident(name) if name == "_") => self.expr_exits(arena, *value, false),
                 Stmt::If { then_body, elifs, else_body, .. } => {
                     !else_body.is_empty() && self.block_exits(arena, then_body, tail)
                         && elifs.iter().all(|(_, _, b)| self.block_exits(arena, b, tail))

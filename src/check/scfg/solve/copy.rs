@@ -93,6 +93,56 @@ fn incoming_parameter(c: &Checked, cfg: &Scfg, st: &State, base: ExprId, key: u6
     })
 }
 
+// A literal's field address is also carried on its root for whole-value reads.
+// Narrow only unambiguous copies with a matching loan on a disjoint field.
+fn siblings(st: &State, key: u64) -> bool {
+    let root = root_only(key);
+    if key == root || key & (1 << 52) != 0 || !local_temp(root) { return false; }
+    let mut found = false;
+    for &d in &st.deps {
+        if root_only(d.place) != root { continue; }
+        if d.place != root {
+            if overlap(d.place, key) { return false; }
+            continue;
+        }
+        if !d.address || d.kind != 1 || d.conditional || d.epoch || d.carried || d.storage.is_some()
+            || !st.deps.iter().any(|p| p.place != root && root_only(p.place) == root
+                && *p == Dep { place: p.place, ..d }) { return false; }
+        found = true;
+    }
+    found
+}
+
+// Selecting r.x first copies r, then reads the copy. A method lookup also has
+// a projection, but observes the entire receiver.
+pub(super) fn sibling_read(select: Option<&Checked>, cfg: &Scfg, st: &State, pid: u32) -> bool {
+    if st.deps.len() < 2 { return false; }
+    let Some(index) = st.current_op.checked_sub(1).map(|i| i as usize) else { return false };
+    let Some(op) = cfg.ops.get(index) else { return false };
+    let Some(p) = cfg.places.get(pid as usize) else { return false };
+    if p.projection_len != 0 {
+        if op.place != pid || !matches!(op.kind, SC_COPY | SC_CALL) || p.root_kind != SC_ROOT_LOCAL { return false; }
+        let start = p.projection_start as usize;
+        let Some(path) = cfg.projections.get(start..start + p.projection_len as usize) else { return false };
+        return path.iter().all(|pr| pr.kind == SC_PROJ_FIELD) && siblings(st, place_key(cfg, pid));
+    }
+    let Some(c) = select else { return false };
+    if op.kind != SC_COPY || op.src != pid { return false; }
+    let field = if op.src == op.place && p.root_kind == SC_ROOT_LOCAL {
+        let Some(next) = cfg.ops.get(index + 1) else { return false };
+        if next.block != op.block || next.kind != SC_COPY || next.src != op.dst { return false; }
+        next
+    } else if p.root_kind == SC_ROOT_TEMP { op } else { return false };
+    let id = ExprId(field.origin_expr);
+    let Some(ExprRes::FieldAccess(_, i)) = c.expr_res.get(&id) else { return false };
+    let Expr::Field { base, .. } = c.program.arena.get_expr(id).0 else { return false };
+    let Some(slot) = cfg.places.get(field.place as usize) else { return false };
+    if slot.root_kind != SC_ROOT_LOCAL || slot.projection_len != 1 || !matches!(c.types.get(c.ty_of(*base)), Ty::Struct(_)) { return false; }
+    let projected = place_key(cfg, field.place);
+    projected == compose_field(root_only(projected), *i as u64)
+        && siblings(st, compose_field(root_key(cfg, pid), *i as u64)) && !is_view_expr(c, field.origin_expr)
+}
+
 fn field(c: &Checked, cfg: &Scfg, st: &mut State, facts: &Facts, op: ScfgOp, keys: (u64, u64), base: ExprId) {
     let (dst, src) = keys;
     let projected = place_key(cfg, op.place);
@@ -108,12 +158,13 @@ fn field(c: &Checked, cfg: &Scfg, st: &mut State, facts: &Facts, op: ScfgOp, key
         _ => 0,
     };
     let pointer = matches!(c.types.get(c.ty_of(base)), Ty::Ptr { .. });
+    let sibling = !pointer && sibling_read(Some(c), cfg, st, op.src);
     let indexed = matches!(c.program.arena.get_expr(base).0, Expr::Index { .. });
     let base_key = alias::expr_key(c, cfg, base, 0);
     let mut incoming = None;
     let mut copy = Vec::new();
     for d in &st.deps {
-        if d.place != src { continue; }
+        if sibling || d.place != src { continue; }
         if !d.physical() { copy.push(Dep { place: dst, ..*d }); continue; }
         if !indexed && (pointer || (base_key != u64::MAX && d.target == base_key)) {
             let target = compose_field(d.target, index);

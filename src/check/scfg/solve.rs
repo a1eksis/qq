@@ -226,11 +226,14 @@ fn diag(kind: u8, cfg: &Scfg, place: u64, primary: ScfgSpan, origin: ScfgSpan, i
     Diag { kind, fn_id: cfg.fn_id, place, primary, origin, invalidation }
 }
 fn check_read(cfg: &Scfg, st: &State, pid: u32, span: ScfgSpan, emit_it: bool, out: &mut Vec<Diag>) {
+    check_selected(cfg, st, pid, span, emit_it, out, None);
+}
+fn check_selected(cfg: &Scfg, st: &State, pid: u32, span: ScfgSpan, emit_it: bool, out: &mut Vec<Diag>, select: Option<&Checked>) {
     if !emit_it || pid as usize >= cfg.places.len() || st.trust != 0 { return; }
     let key = place_key(cfg, pid); let rk = root_key(cfg, pid);
     if let Some(i) = event(&st.closed, key).or_else(|| (rk != key).then(|| event(&st.closed, rk)).flatten()) { emit(out, diag(DIAG_CLOSED, cfg, rk, span, ScfgSpan::default(), st.closed[i].span)); return; }
     if let Some(i) = event(&st.moved, key).or_else(|| (rk != key).then(|| event(&st.moved, rk)).flatten()) { emit(out, diag(DIAG_MOVED, cfg, rk, span, ScfgSpan::default(), st.moved[i].span)); return; }
-    check_loans(cfg, st, key, span, out);
+    if !copy::sibling_read(select, cfg, st, pid) { check_loans(cfg, st, key, span, out); }
     if single_deref(cfg, pid) && let Some(slot) = assign::local_address(&st.deps, rk) {
         check_loans(cfg, st, slot, span, out);
     }
@@ -343,7 +346,7 @@ fn transfer(c: &Checked, cfg: &Scfg, st: &mut State, sum: &Summary, op: ScfgOp, 
             if emit_it && st.trust == 0 { check_loans(cfg, st, place_key(cfg, op.src), op.span, out); }
         }
         SC_COPY => {
-            check_read(cfg, st, op.src, op.span, emit_it, out);
+            check_selected(cfg, st, op.src, op.span, emit_it, out, Some(c));
             if op.place != SC_NO && op.place != op.src { check_read(cfg, st, op.place, op.span, emit_it, out); }
             if emit_it && st.trust == 0 && op.origin_expr != SC_NO && let Expr::Index { base, idx, .. } = c.program.arena.get_expr(ExprId(op.origin_expr)).0
                 && alias::index_alias(c, cfg, st, sum, op.src, *base, *idx) { emit(out, diag(DIAG_ALIAS_MUT, cfg, place_key(cfg, op.src), op.span, op.span, op.span)); }

@@ -87,6 +87,31 @@ f():
     yield "projected", pair, (("E130", 15),)
     close_field = pair.replace("f():", "Pair.close(): x.close()\nf():")
     yield "borrowed_owner", close_field.replace("(**q).x.close()", "p.close()"), (("E123", 14),)
+    # A sibling field can still be read after the record's pointer loses its owner.
+    record = """struct Owner: n uint
+Owner.close(): n=0
+struct Counter: n uint
+Counter.load() uint: n
+struct Record: count Counter, ptr *Owner
+Record.read() uint: ptr.n
+take(r Record) uint: r.ptr.n
+f() uint:
+ o=Owner{1}
+ r=Record{ptr=&o count=Counter{7}}
+ o.close()
+"""
+    for name, expr, stale in (
+        ("sibling_method", "r.count.load()", False),
+        ("sibling_field", "r.count.n", False),
+        ("selected_pointer", "r.ptr.n", True),
+        ("record_method", "r.read()", True),
+        ("record_argument", "take(r)", True),
+    ):
+        yield name, record + f" {expr}\n", (("E130", 12),) if stale else ()
+    copied = record.replace(" o.close()", " c=r.count\n o.close()")
+    yield "sibling_copy_before_close", copied + " c.load()\n", ()
+    retained = copied.replace(" c=r.count", " c=r.ptr")
+    yield "pointer_copy_before_close", retained + " c.n\n", (("E130", 13),)
     fixtures = {c.name: c.code for c in build_cases()}
     for case, expected in (
         ("with_cleanup_replace", ()),

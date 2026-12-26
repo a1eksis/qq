@@ -83,13 +83,19 @@ def consumers(root: Path, settings: dict[str, str], archives: list[Path], tool: 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--qq", type=Path, default=ROOT / "bin" / ("qq.exe" if os.name == "nt" else "qq"))
+    parser.add_argument("--require-compilers", action="store_true",
+                        help="require Clang and a C++ compiler")
     args = parser.parse_args()
     cc = compilers(("clang", "gcc", "cc"))
     cxx = compilers(("clang++", "g++", "c++"))
     if not shutil.which("clang"):
+        if args.require_compilers:
+            parser.error("Clang is required to build the libraries")
         print("SKIP generated header composition requires Clang to build the libraries")
         return
     if not cxx:
+        if args.require_compilers:
+            parser.error("a C++ compiler is required for the C++11 consumer")
         print("SKIP C++11 consumer because no C++ compiler is available")
     settings = dict(os.environ)
     settings.setdefault("QQ_STD", str(ROOT / "std"))

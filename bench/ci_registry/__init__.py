@@ -57,6 +57,8 @@ class Registry:
                     stem, opts = opts.script, opts.args
                 if not isinstance(opts, (list, tuple)) or not all(isinstance(x, str) for x in opts):
                     raise ValueError(f"{path.name}: invalid arguments for {name}")
+                if opts.count(self.qq) > 1 or opts.count(self.qqc) > 1:
+                    raise ValueError(f"{path.name}: repeated compiler argument for {name}")
                 script = f"bench/{stem}.py"
                 if not (directory.parent / f"{stem}.py").is_file():
                     raise ValueError(f"{path.name}: missing {script}")

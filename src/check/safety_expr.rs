@@ -23,7 +23,8 @@ impl Checker<'_> {
         let d = self.diags.items.last_mut().unwrap(); d.mutation = mutation; d.binding = binding;
     }
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn read_expr(&mut self, arena: &Arena, id: ExprId, sum: &SafetySummaries, sc: &mut SCtx, st: &mut State, dest: Dest, projected: bool) -> bool {
+    pub(super) fn read_expr(&mut self, arena: &Arena, id: ExprId, sum: &SafetySummaries, sc: &mut SCtx, st: &mut State, dest: Dest, proj: u8) -> bool {
+        let (projected, storage_proj) = (proj != 0, proj >= 2);
         let (ret_pos, consume) = (dest == Dest::Return, dest.takes());
         let (e, span) = arena.get_expr(id);
         if let Some(&ExprRes::FnVal(f)) = self.expr_res.get(&id) { self.check_par_call_send(f, None, span, sc); }
@@ -126,13 +127,17 @@ impl Checker<'_> {
                 if !projected && dest != Dest::Place { self.plan_deref(arena, id, sc, sum); }
                 let be = self.safety_expr(arena, *inner, sum, sc, st, Dest::Read);
                 if consume && sum.is_move_expr(&self.types, &self.expr_ty, id) && !self.ret_owner_view(id, ret_pos, sc) { self.consume_place(arena, id, sum, sc, st); }
-                be && self.deref_escapes(arena, id, sc, st)
+                be && (storage_proj || dest == Dest::Place || self.deref_escapes(arena, id, sc, st))
             }
             Expr::Field { .. } if self.folded_field(id) => false,
             Expr::Field { base, name } => {
                 if !projected && dest != Dest::Place { self.plan_deref(arena, id, sc, sum); }
                 let temporary = self.plan_projection(arena, sc, sum, id, *base, dest);
                 let carries_ref = name == "ptr" || self.is_escape_expr_ty(id);
+                let arr_ret = ret_pos && self.returns_array(id, sc);
+                let arr_ref = self.is_ty(id, |t| matches!(t, Ty::Array { .. })) && !arr_ret;
+                let base_storage = storage_proj || name == "ptr" || arr_ref
+                    || matches!(self.expr_res.get(&id), Some(ExprRes::MethodCall { .. } | ExprRes::IfaceCall { .. }));
                 let skip_e130 = !carries_ref && matches!(self.expr_res.get(&id), Some(ExprRes::FieldAccess(..))) && self.can_skip_e130(arena, *base);
                 let be = if skip_e130 && let Some((v, _)) = self.extract_var_path(arena, *base, sc)
                     && !sc.match_owners.contains(&(v, true)) && !self.is_ty(*base, |t| matches!(t, Ty::Ptr { .. })) {
@@ -147,16 +152,14 @@ impl Checker<'_> {
                     if st.closed.contains(&v) { self.emit_e123(sc, *base, span, format!("use of closed/freed variable '{nm}'")); }
                     else if st.moved.contains(&v) { self.emit_e123(sc, *base, span, format!("use of moved owning value '{nm}'")); }
                     st.alias.contains(&v)
-                } else if matches!(arena.get_expr(*base).0, Expr::Field { .. }) || matches!(self.expr_res.get(base), Some(ExprRes::WithField(..) | ExprRes::SelfField(..))) {
-                    self.read_expr(arena, *base, sum, sc, st, Dest::Read, true)
-                } else { self.safety_expr(arena, *base, sum, sc, st, self.receiver_dest(*base, sum)) };
+                } else { self.safety_expr_proj(arena, *base, sum, sc, st, self.receiver_dest(*base, sum), if base_storage { 2 } else { 1 }) };
                 if let Some(root) = temporary { self.invalidate_temp(arena, root, sum, sc, st); }
                 if !projected { self.check_closed_field(arena, id, sc, st); }
                 let is_skip_scalar = matches!(self.expr_res.get(&id), Some(ExprRes::FieldAccess(..))) && !carries_ref && { let bt = self.expr_ty[base.0 as usize]; bt != NO_TY && self.vec_buf_elem(bt).is_some() };
                 if !st.intra.is_empty() && dest != Dest::Place && !is_skip_scalar && !(projected && { let it = self.expr_ty[id.0 as usize]; it != NO_TY && self.vec_buf_elem(it).is_some() }) { self.intra_check_read(arena, id, sc, st); }
                 if consume && sum.is_move_expr(&self.types, &self.expr_ty, id) && !self.ret_owner_view(id, ret_pos, sc) { self.consume_field(arena, id, sum, sc, st, ret_pos); }
-                (be && (carries_ref || self.is_ty(id, |t| matches!(t, Ty::Array { .. })) || matches!(self.expr_res.get(&id), Some(ExprRes::MethodCall { .. } | ExprRes::IfaceCall { .. }))))
-                    || (self.is_ty(id, |t| matches!(t, Ty::Array { .. })) && !(ret_pos && self.returns_array(id, sc)) && (self.local_root_vid(arena, id, sc).is_some() || self.with_copy_root(arena, id, sc)))
+                (be && (carries_ref || arr_ref || storage_proj || matches!(self.expr_res.get(&id), Some(ExprRes::MethodCall { .. } | ExprRes::IfaceCall { .. }))))
+                    || (arr_ref && (self.local_root_vid(arena, id, sc).is_some() || self.with_copy_root(arena, id, sc)))
                     || self.array_call_storage(arena, id) || (matches!(self.expr_res.get(&id), Some(ExprRes::FieldAccess(sid, _)) if self.owning_field_view(id, *sid, sum, sc))
                         && !self.is_ty(*base, |t| matches!(t, Ty::Ptr { .. })) && self.place_root(arena, *base, sc, true).is_some_and(|v| !sc.is_ref_param(v)))
             }
@@ -165,7 +168,7 @@ impl Checker<'_> {
                 if self.warn_leaks && sum.is_owning_expr(&self.types, &self.expr_ty, *base) {
                     self.warn_projection(arena, sc, sum, self.field_root(arena, *base));
                 }
-                let be = self.safety_expr(arena, *base, sum, sc, st, self.receiver_dest(*base, sum));
+                let be = self.safety_expr_proj(arena, *base, sum, sc, st, self.receiver_dest(*base, sum), 2);
                 for x in [*start, *end].into_iter().flatten() { self.check_index_arg(arena, *base, x, sum, sc, st); }
                 if let Some(root) = temporary { self.invalidate_temp(arena, root, sum, sc, st); }
                 let bt = self.expr_ty[base.0 as usize];
@@ -180,15 +183,18 @@ impl Checker<'_> {
             }
             Expr::Index { base, idx, .. } => {
                 let temporary = self.plan_projection(arena, sc, sum, id, *base, dest);
-                let be = self.safety_expr(arena, *base, sum, sc, st, self.receiver_dest(*base, sum));
+                let arr_ret = ret_pos && self.returns_array(id, sc);
+                let arr_ref = self.is_ty(id, |t| matches!(t, Ty::Array { .. })) && !arr_ret;
+                let base_proj = if storage_proj || arr_ref { 2 } else { u8::from(projected) };
+                let be = self.safety_expr_proj(arena, *base, sum, sc, st, self.receiver_dest(*base, sum), base_proj);
                 self.check_index_arg(arena, *base, *idx, sum, sc, st);
                 if let Some(root) = temporary { self.invalidate_temp(arena, root, sum, sc, st); }
                 if let Some((v, p)) = self.extract_var_path(arena, id, sc) && !p.is_empty() && st.is_path_closed(v, &p) {
                     self.emit_e123(sc, id, span, format!("use of closed element '{}{p}'", sc.name_of(v)));
                 }
                 if consume && sum.is_move_expr(&self.types, &self.expr_ty, id) && !self.ret_owner_view(id, ret_pos, sc) { self.consume_place(arena, id, sum, sc, st); }
-                be && (self.is_ty(id, |t| matches!(t, Ty::Array { .. })) || self.is_escape_expr_ty(id) && (!consume || self.array_contents_escape(*base, sc, st)))
-                    || (self.is_ty(id, |t| matches!(t, Ty::Array { .. })) && !(ret_pos && self.returns_array(id, sc)) && self.with_copy_root(arena, id, sc))
+                be && (arr_ref || storage_proj || self.is_escape_expr_ty(id) && (!consume || self.array_contents_escape(*base, sc, st)))
+                    || (arr_ref && self.with_copy_root(arena, id, sc))
                     || self.array_call_storage(arena, id)
             }
             Expr::Coalesce { lhs, rhs } => self.safety_coalesce(arena, id, *lhs, *rhs, sum, sc, st, dest),

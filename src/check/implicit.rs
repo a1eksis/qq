@@ -137,6 +137,11 @@ impl Plans {
 impl Checker<'_> {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn safety_expr(&mut self, arena: &Arena, id: ExprId, sum: &SafetySummaries, sc: &mut SCtx, st: &mut State, dest: Dest) -> bool {
+        self.safety_expr_proj(arena, id, sum, sc, st, dest, 0)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn safety_expr_proj(&mut self, arena: &Arena, id: ExprId, sum: &SafetySummaries, sc: &mut SCtx, st: &mut State, dest: Dest, proj: u8) -> bool {
         // Plan at the producer. An optional test can select a fresh value on
         // one branch and a borrowed place on the other.
         let discard = dest.discards() && sum.is_owning_expr(&self.types, &self.expr_ty, id)
@@ -152,10 +157,10 @@ impl Checker<'_> {
             _ => false,
         };
         let pending = matches!(self.drops.implicit.temps.get(&id), Some((_, Temp::Pending)));
-        if !many && !discard && !pending { return self.read_expr(arena, id, sum, sc, st, dest, false); }
+        if !many && !discard && !pending { return self.read_expr(arena, id, sum, sc, st, dest, proj); }
         let depth = sc.cleanups.last().map_or(0, Vec::len);
         let mark = sc.auto.pending.len();
-        let result = self.read_expr(arena, id, sum, sc, st, dest, false);
+        let result = self.read_expr(arena, id, sum, sc, st, dest, proj);
         while sc.auto.pending.len() > mark {
             let v = sc.auto.pending.pop().unwrap();
             self.drops.implicit.disarm(sc, st, v, id);

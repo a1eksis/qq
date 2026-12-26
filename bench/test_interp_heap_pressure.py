@@ -80,8 +80,26 @@ _frontier(single,blocked bool) uses alloc io:
  if blocked: assert(guard[0]==27)
  puts("frontier reused")
 
+_grow_frontier(blocked bool) uses alloc io:
+ use buf=vec.with_cap<byte>(6*MIB)
+ buf.push(31)
+ use guard=vec.with_cap<byte>(if blocked: 1 else: 0)
+ if blocked: guard.push(57)
+ puts("growth seeded")
+ buf.grow_zeros(6*MIB+1)
+ assert(buf[0]==31 && buf[6*MIB]==0)
+ buf[6*MIB]=42
+ use next=vec.with_cap<byte>(MIB)
+ next.push(61)
+ assert(buf[6*MIB]==42 && next[0]==61)
+ if blocked: assert(guard[0]==57)
+ puts("frontier grown")
+
 main() uses alloc io:
  arg=os.argv(1)
+ if arg=="realloc-frontier" || arg=="realloc-guard":
+  _grow_frontier(arg=="realloc-guard")
+  return
  if arg=="frontier" || arg=="frontier-single" || arg=="frontier-guard":
   _frontier(arg=="frontier-single",arg=="frontier-guard")
   return
@@ -127,6 +145,10 @@ def main():
                 assert (case.returncode, case.stdout, case.stderr) == (0, b"frontier seeded\nfrontier reused\n", b""), (name, mode, case)
             guard = subprocess.run([*cmd, "--", "frontier-guard"], cwd=ROOT, env=settings, capture_output=True, timeout=30)
             assert guard.returncode == 1 and guard.stdout == b"frontier seeded\n" and oom in guard.stderr, (name, guard)
+            grown = subprocess.run([*cmd, "--", "realloc-frontier"], cwd=ROOT, env=settings, capture_output=True, timeout=30)
+            assert (grown.returncode, grown.stdout, grown.stderr) == (0, b"growth seeded\nfrontier grown\n", b""), (name, grown)
+            blocked = subprocess.run([*cmd, "--", "realloc-guard"], cwd=ROOT, env=settings, capture_output=True, timeout=30)
+            assert blocked.returncode == 1 and blocked.stdout == b"growth seeded\n" and oom in blocked.stderr, (name, blocked)
             print(f"PASS {name} adjacent, split, retained and frontier heap ranges")
 
 

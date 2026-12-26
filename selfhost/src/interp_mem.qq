@@ -251,8 +251,13 @@ vm_realloc(vm *Vm, p, sz uint, rprov uint = 0) uint uses alloc mem:
  ci = _find_live(vm, p)
  if ci == NO: return 0
  if vm.borrows != 0 { interp_borrows.on_realloc_check(vm, p, rprov); if vm.flow != FL_NONE: return 0 }
- old_len = vm.chunks[ci].len; old_cap = vm.chunks[ci].cap
- if old_cap >= sz && sz > 0:
+ old_len = vm.chunks[ci].len; cap = vm.chunks[ci].cap
+ if sz > cap && p + cap + _REDZONE == vm.hp:
+  need = pool.align_u(sz, 16)
+  if need - cap <= MEM_END - vm.hp:
+   grow_storage(vm, p + need + _REDZONE)
+   vm.chunks[ci].cap = need; cap = need
+ if cap >= sz && sz > 0:
   if sz < old_len:
    if vm.borrows != 0 { interp_borrows.on_realloc_inplace(vm, ci, p, old_len, sz); if vm.flow != FL_NONE: return 0 }
    if vm.mt != 0 { interp_mt.on_write(vm, p + sz, old_len - sz); if vm.flow != FL_NONE: return 0 }

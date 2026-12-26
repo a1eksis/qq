@@ -42,6 +42,15 @@ impl Vm<'_> {
         if self.heap_live.len() < bm { self.heap_live.resize(bm, 0); }
     }
 
+    pub(super) fn grow_live_frontier(&mut self, ptr: u64, old_cap: usize, size: usize) -> Option<usize> {
+        if ptr + (old_cap + REDZONE) as u64 != self.heap_end { return None; }
+        let cap = size.checked_next_multiple_of(16)?;
+        let end = ptr.checked_add(cap.checked_add(REDZONE)? as u64)?;
+        if end >= self.sp.saturating_sub(MIN_STACK_GAP) { return None; }
+        self.extend_heap_to(end);
+        Some(cap)
+    }
+
     pub(crate) fn alloc_usize(&mut self, size: usize) -> Option<u64> {
         let need = self.tr(size.max(1).checked_next_multiple_of(16), TRAP_OOM)?;
         let hit = self.free_list.iter().position(|&(_, cap)| cap >= need);

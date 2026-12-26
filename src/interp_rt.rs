@@ -126,10 +126,13 @@ impl Vm<'_> {
         let sz = self.tr(usize::try_from(size).ok(), TRAP_OOM)?;
         if ptr == 0 { return self.alloc_usize(sz); }
         let Some((old_len, old_cap)) = self.live.get(&ptr).copied() else { return self.trap(0x20) };
-        if old_cap >= sz && sz > 0 {
+        let cap = if sz == 0 { None }
+            else if old_cap >= sz { Some(old_cap) }
+            else { self.grow_live_frontier(ptr, old_cap, sz) };
+        if let Some(cap) = cap {
             if sz < old_len { self.poison_range(ptr, sz, old_len - sz); }
             else if sz > old_len { self.mark_live(ptr, old_len, sz - old_len, true); }
-            self.live.insert(ptr, (sz, old_cap));
+            self.live.insert(ptr, (sz, cap));
             return Some(ptr);
         }
         let new_ptr = self.alloc_usize(sz)?;

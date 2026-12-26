@@ -6,6 +6,7 @@ import std/json_ext
 import std/math
 import std/regex
 import std/str
+import std/unicode
 import std/vec
 import expr
 import val
@@ -35,12 +36,16 @@ _repeat_str(st *val.Store,sid uint,n f64) uint uses alloc:
  rep=str.repeat(val.str_of(st,sid),cnt)
  st.add_str(rep)
 
-_split_str(st *val.Store,sid,sepid uint) uint uses alloc:
+_split_str(st *val.Store,sid,sepid uint) uint!eval_err uses alloc:
  s=str.buf_from(val.str_of(st,sid))
  sep=str.buf_from(val.str_of(st,sepid))
  elems=vec.new<uint>()
  if sep.len==0:
-  for i..s.len: elems.push(st.add_str(s[i..i+1]))
+  end uint=0
+  while end<s.len:
+   start=end
+   _=unicode.next(s,&end) !badutf8: fail eval_err
+   elems.push(st.add_str(s[start..end]))
  else:
   for part in str.split(s,sep): elems.push(st.add_str(part))
  st.add_arr(elems)
@@ -93,7 +98,7 @@ eval_binop(st *val.Store,op byte,a,b uint) uint!eval_err uses alloc:
   if va.kind==val.V_NUM&&vb.kind==val.V_NUM:
    if vb.fval==0.0: fail eval_err
    return st.add_num(va.fval/vb.fval)
-  if va.kind==val.V_STR&&vb.kind==val.V_STR: return _split_str(st,a,b)
+  if va.kind==val.V_STR&&vb.kind==val.V_STR: return _split_str(st,a,b)?
   fail eval_err
  if op==expr.OP_MOD:
   if va.kind==val.V_NUM&&vb.kind==val.V_NUM:
@@ -281,7 +286,7 @@ arg1_builtin(st *val.Store,name str,cur,arg uint) uint!eval_err uses alloc:
  if name=="contains": return st.add_bool(val.contains_val(st,cur,arg))
  if name=="split":
   if vc.kind!=val.V_STR||va.kind!=val.V_STR: fail eval_err
-  return _split_str(st,cur,arg)
+  return _split_str(st,cur,arg)?
  if name=="join":
   if vc.kind!=val.V_ARR||va.kind!=val.V_STR: fail eval_err
   sep=str.buf_from(val.str_of(st,arg))
@@ -345,3 +350,14 @@ test "builtins cover arithmetic, collections, strings, math, and regex":
  re=regex.compile("-[a-z]+")?
  sub_v=regex_builtin(&st,&re,"sub",s,"!")?
  assert(sub_v!=none&&val.str_of(&st,sub_v ?? 0)=="hello!")
+
+test "empty string separator preserves UTF-8 scalars in JSON output":
+ st=val.store_new()
+ text=val.parse_json(&st,"\"Aé水😀é\"")?
+ sep=st.add_str("")
+ a=arg1_builtin(&st,"split",text,sep)?
+ b=eval_binop(&st,expr.OP_DIV,text,sep)?
+ out=str.buf_new()
+ val.stringify_into(&st,a,&out)
+ assert(out=="[\"A\",\"é\",\"水\",\"😀\",\"e\",\"́\"]")
+ assert(val.eq(&st,a,b))

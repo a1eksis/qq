@@ -116,7 +116,7 @@ def run(stage0: Path, selfhost: Path) -> None:
                 expected_plain = [f"{file.name}:{line}:{col}: error[E134]: {message}" for line, col, message in sites]
                 assert plain.returncode == 1 and headlines == expected_plain, (cli, plain.stderr, expected_plain)
                 compact = check(cli, file, "--compact")
-                if cli == selfhost and len(sites) > 1:
+                if len(sites) > 1:
                     expected_compact = [file.name] + [f" {line}:{col} E134 {message}" for line, col, message in sites]
                 else:
                     expected_compact = [f"{file.name}:{line}:{col} E134 {message}" for line, col, message in sites]

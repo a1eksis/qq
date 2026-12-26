@@ -339,13 +339,11 @@ fn transfer(c: &Checked, cfg: &Scfg, st: &mut State, sum: &Summary, op: ScfgOp, 
                         st.update_split(c, cfg, dk, sk, op.origin_expr);
                     }
                 } else { st.kill_splits(drk); if !scalar || addressed_scalar { st.inval(inv_key, op.span, false); } }
-            } else {
-                st.copy_deps(dk, sk);
-                if op.src != SC_NO && dk != drk {
-                    let copy: Vec<_> = st.deps.iter().copied().filter(|d| d.place == sk).collect();
-                    for d in copy { let _ = add_dep(st, Dep { place: drk, ..d }); }
-                }
-            }
+            } else if op.subkind != 0 && expr_ty(c, op.origin_expr).is_some_and(|ty| matches!(c.types.get(ty), Ty::Bool))
+                && matches!(c.program.arena.get_expr(ExprId(op.origin_expr)).0, Expr::Binary { .. }) {
+                // The operands were read above. The completed comparison retains neither loan.
+                st.clear_deps(dk);
+            } else { st.copy_deps(dk, sk); }
         }
         SC_COPY if op.subkind == SC_COPY_ADDRESS => {
             if emit_it && st.trust == 0 { check_loans(cfg, st, place_key(cfg, op.src), op.span, out); }

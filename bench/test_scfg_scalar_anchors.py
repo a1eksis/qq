@@ -20,6 +20,14 @@ Owner.close(): n=0
 
 
 def cases():
+    yield "comparison", """struct Buf: data byte[1]
+fill(c byte,b *Buf) str:
+ b.data[0]=c
+ b.data[..] as str
+run():
+ b Buf
+ assert(fill('a',&b)=="a"&&fill('b',&b)=="b")
+""", None
     start = OWNER + "f() uint:\n o=Owner{7,1}\n v=o.view()\n"
     for name, target in (("direct", "o"), ("auto", "p"), ("explicit", "(*p)")):
         base = start + ("" if target == "o" else " p=&o\n")

@@ -364,8 +364,8 @@ impl<'a> Vm<'a> {
     }
 
     fn path_op(&mut self, ptr: u64, len: u64, f: fn(&Path) -> bool) -> Option<u64> {
-        let p = self.read_string(ptr, len)?;
-        Some(ok_i64(f(Path::new(&p))))
+        let p = self.read_path(ptr, len)?;
+        Some(ok_i64(f(p.as_ref())))
     }
 
     fn call_runtime(&mut self, func: RuntimeFn, a: &[u64]) -> Option<u64> {
@@ -405,7 +405,7 @@ impl<'a> Vm<'a> {
                 self.require_os()?;
                 self.rt_fs(func, a)
             }
-            FileExists => { self.require_os()?; Some(u64::from(Path::new(&self.read_string(arg(0), arg(1))?).exists())) }
+            FileExists => { self.require_os()?; Some(u64::from(self.read_path(arg(0), arg(1))?.exists())) }
             RemoveFile => { self.require_os()?; self.path_op(arg(0), arg(1), |p| fs::remove_file(p).is_ok()) }
             Mkdir => {
                 self.require_os()?;

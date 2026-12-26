@@ -2,11 +2,13 @@
 
 use crate::interp::{MAX_FDS, MAX_OUT_BYTES, MAX_SOCKS, MEM_BASE, SOCK_FD_BASE, Vm, addr_to_off, ok_i64};
 use crate::mir::TRAP_OOM;
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fs::{self, OpenOptions};
 use std::io::{ErrorKind, Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, TcpListener, TcpStream, ToSocketAddrs};
 use std::ops::Range;
+use std::path::Path;
 use std::process::{Command, Stdio};
 
 mod clock;
@@ -22,6 +24,19 @@ pub(crate) enum GuestSock {
 
 pub(crate) fn next_free_fd<T>(map: &HashMap<i64, T>, base: i64, cap: usize) -> Option<i64> {
     (base..base + cap as i64).find(|k| !map.contains_key(k))
+}
+
+fn path_from_bytes(bytes: &[u8]) -> Cow<'_, Path> {
+    #[cfg(unix)]
+    {
+        use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
+        Cow::Borrowed(Path::new(OsStr::from_bytes(bytes)))
+    }
+    #[cfg(not(unix))]
+    match String::from_utf8_lossy(bytes) {
+        Cow::Borrowed(text) => Cow::Borrowed(Path::new(text)),
+        Cow::Owned(text) => Cow::Owned(text.into()),
+    }
 }
 
 // Keep the same byte budget for captures and CLI runs. A failed host write
@@ -54,6 +69,11 @@ pub(crate) fn append(streams: &mut [Vec<u8>; 2], live: bool, is_err: bool, bytes
 }
 
 impl Vm<'_> {
+    pub(crate) fn read_path(&mut self, ptr: u64, len: u64) -> Option<Cow<'_, Path>> {
+        let r = self.slice_range(ptr, len)?;
+        Some(path_from_bytes(&self.mem[r]))
+    }
+
     pub(crate) fn check_live(&mut self, off: usize, len: usize) -> Option<()> {
         if len == 0 { return Some(()); }
         let end = off + len;
@@ -139,7 +159,7 @@ impl Vm<'_> {
 
     pub(crate) fn rt_open_fd(&mut self, ptr: u64, len: u64, flags: u64, mode: u64) -> Option<u64> {
         let fd = self.tr(next_free_fd(&self.files, 3, MAX_FDS), 0x22)?;
-        let path = self.read_string(ptr, len)?;
+        let path = self.read_path(ptr, len)?;
         let mut opts = OpenOptions::new();
         match flags {
             0 => { opts.read(true); }
@@ -214,8 +234,8 @@ impl Vm<'_> {
     }
 
     pub(crate) fn rt_path_kind(&mut self, ptr: u64, len: u64) -> Option<u64> {
-        let path = self.read_string(ptr, len)?;
-        let Ok(meta) = fs::symlink_metadata(&path) else { return Some(u64::MAX); };
+        let path = self.read_path(ptr, len)?;
+        let Ok(meta) = fs::symlink_metadata(path) else { return Some(u64::MAX); };
         let ft = meta.file_type();
         Some(if ft.is_file() { 1 } else if ft.is_dir() { 2 } else if ft.is_symlink() { 3 } else { 0 })
     }
@@ -227,14 +247,14 @@ impl Vm<'_> {
     }
 
     pub(crate) fn rt_rename(&mut self, op: u64, on: u64, np: u64, nn: u64) -> Option<u64> {
-        let old = self.read_string(op, on)?;
-        let new = self.read_string(np, nn)?;
-        Some(ok_i64(fs::rename(old, new).is_ok()))
+        let old = self.slice_range(op, on)?;
+        let new = self.slice_range(np, nn)?;
+        Some(ok_i64(fs::rename(path_from_bytes(&self.mem[old]), path_from_bytes(&self.mem[new])).is_ok()))
     }
 
     pub(crate) fn rt_real_path(&mut self, ptr: u64, len: u64, out_len_ptr: u64) -> Option<u64> {
-        let path = self.read_string(ptr, len)?;
-        let canon = fs::canonicalize(&path).ok();
+        let path = self.read_path(ptr, len)?;
+        let canon = fs::canonicalize(path).ok();
         self.alloc_opt_bytes(canon.as_ref().map(|p| p.as_os_str().as_encoded_bytes()), out_len_ptr)
     }
 

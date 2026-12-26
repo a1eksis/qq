@@ -164,3 +164,31 @@ test "invalid arenas, stale IDs and malformed exits fail before allocation":
  assert(mir_replay.verify(&branch)==none)
  assert(mir_opt.optimize(&branch)==none)
  assert(mir_alloc.allocate(&branch,4)==none)
+
+const _BOUND="f(s str,n uint) uint:\n if n>s.len: return 0\n a=0\n for i..n: a+=s[i] as uint\n a\n"
+const _IF_LE="f(s str,n uint) uint:\n a=0\n if s.len>=n:\n  for i..n: a+=s[i] as uint\n a\n"
+const _SHIFTED="f(s,t str,n uint) uint:\n if n>s.len: return 0\n a=0\n for i..n:\n  a+=s[i] as uint\n  s=t\n a\n"
+const _MUTABLE="f(s str,n uint) uint:\n if n>s.len: return 0\n a=0; i=0\n while i<n:\n  a+=s[i] as uint\n  i++; n++\n a\n"
+
+test "a guarded limit keeps its bound on every incoming edge":
+ for src in [_BOUND,_IF_LE]:
+  _case(src,[0,2],195)
+  _case(src,[0,3],294)
+  _case(src,[0,~0],0)
+  use m=_lower(src)
+  use o=_opt(&m)
+  idx=_find(&o,INDEX)
+  assert(o.code[idx].proof==GUARD)
+  // A weak bound permits indexing below the limit, never at it.
+  for j..idx:
+   if o.code[j].op==ast.BO_LT: o.code[j].op=ast.BO_LE
+  assert(mir_replay.verify(&o)==none)
+ _case(_SHIFTED,[0,2,3],0,BOUNDS)
+ _case(_MUTABLE,[0,1],0,BOUNDS)
+ for src in [_SHIFTED,_MUTABLE]:
+  use m=_lower(src)
+  use o=_opt(&m)
+  idx=_find(&o,INDEX)
+  assert(o.code[idx].proof==CHECKED)
+  o.code[idx].proof=GUARD
+  assert(mir_replay.verify(&o)==none)

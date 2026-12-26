@@ -13,7 +13,7 @@ _inst(m const *Mir,b Block,id uint) bool:
  v=m.code[id]
  if id-b.first<b.params:
   if v.op!=PARAM || v.y!=0: return false
-  if v.proof==LEN_OF: return id>=m.blocks[0].params && v.ty==NUM && _value(m,b,v.x,b.first+b.params,TEXT)
+  if v.proof in LEN_OF,LE_LEN: return id>=m.blocks[0].params && v.ty==NUM && _value(m,b,v.x,b.first+b.params,TEXT)
   return v.proof==CHECKED && (v.ty in NUM,BIT,TEXT,OWN,PENDING,PORT) && v.x==0
  if effect(v.op): return mir_loans.typed(m,b,id,v)
  if v.op==LIT: return v.y==0 && (v.ty==NUM || (v.ty==BIT && v.x<=1))
@@ -46,13 +46,33 @@ _layout(m const *Mir) bool:
   next=b.end
  next==m.code.len
 
-// A parameter annotated LEN_OF names its sibling text parameter. The
-// equality must hold on every incoming edge, including each back edge.
-// Only a real length operation can originate a fact on an entry path.
+// A numeric parameter may equal the length of a sibling text parameter
+// or be bounded above by that length. Every incoming edge must certify it.
 pkg length(v Inst) bool: v.op==LENGTH || (v.op==PARAM && v.proof==LEN_OF)
+_bounded(v Inst) bool: length(v) || (v.op==PARAM && v.proof==LE_LEN)
 
-pkg carries(m const *Mir,e Edge,dst Block,param,src Inst) bool:
- length(src) && src.x==m.args[e.first+(param.x-dst.first)]
+// Negating a comparison pairs EQ/NE, LT/GE and LE/GT.
+_compare(c Inst,arm uint) uint:
+ if !is_cmp(c.op): return 0
+ op=c.op as uint
+ if arm==0: return op
+ if op<=BO_NE: BO_EQ+BO_NE-op else: BO_LT+BO_GE-op
+
+// Return the exact source of the length witness, including for an
+// inequality established by taking a particular comparison arm.
+pkg origin(m const *Mir,t Exit,arm,arg,proof uint) uint:
+ v=m.code[arg]
+ if length(v): return arg
+ if proof==LEN_OF: return ABSENT
+ if _bounded(v): return arg
+ if t.kind!=BRANCH: return ABSENT
+ c=m.code[t.value]; op=_compare(c,arm)
+ if (op in BO_LE,BO_LT) && c.x==arg && _bounded(m.code[c.y]): return c.y
+ if (op in BO_GE,BO_GT) && c.y==arg && _bounded(m.code[c.x]): return c.x
+ ABSENT
+
+pkg carries(m const *Mir,e Edge,dst Block,param Inst,source uint) bool:
+ source!=ABSENT && m.code[source].x==m.args[e.first+(param.x-dst.first)]
 
 // Zero means no predecessor, ABSENT means multiple incoming edges.
 // Otherwise the low bit selects the branch arm, even for duplicate targets.
@@ -69,7 +89,9 @@ pkg incoming(m const *Mir,pred *Vec<uint>) bool uses alloc:
    for i..e.count:
     param=m.code[dst.first+i]; arg=m.args[next+i]
     if !_value(m,b,arg,b.end,param.ty): return false
-    if param.proof==LEN_OF && !carries(m,e,dst,param,m.code[arg]): return false
+    if param.proof!=CHECKED:
+     source=origin(m,b.term,arm,arg,param.proof)
+     if !carries(m,e,dst,param,source): return false
    next+=e.count
    pred[e.target]=if pred[e.target]==0: 2*(bi+1)+arm else: ABSENT
  next==m.args.len
@@ -109,17 +131,15 @@ _guard(m const *Mir,b Block,p uint,v Inst) bool:
  t=m.blocks[(p>>1)-1].term
  if t.kind!=BRANCH: return false
  arm=p&1; e=edge_at(t,arm); cond=m.code[t.value]
- if !is_cmp(cond.op): return false
- // Negating a comparison pairs EQ/NE, LT/GE and LE/GT.
- op=cond.op as uint
- if arm!=0: op=if op<=BO_NE: BO_EQ+BO_NE-op else: BO_LT+BO_GE-op
+ op=_compare(cond,arm)
+ if op==0: return false
  y=_arg(m,b,e,v.y)
  if y==ABSENT: return false
  if v.op==INDEX:
   if !(op in BO_LT,BO_GT): return false
   index=if op==BO_LT: cond.x else: cond.y
   bound=m.code[if op==BO_LT: cond.y else: cond.x]
-  return index==y && length(bound) && bound.x==_arg(m,b,e,v.x)
+  return index==y && _bounded(bound) && bound.x==_arg(m,b,e,v.x)
  if op==BO_LT: return y==cond.y
  if op==BO_GT: return y==cond.x
  if !(op in BO_EQ,BO_NE) || (y!=cond.x && y!=cond.y): return false

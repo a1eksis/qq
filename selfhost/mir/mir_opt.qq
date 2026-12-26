@@ -90,7 +90,7 @@ _rewrite(src const *Mir,live const []bool) Mir uses alloc:
 
 struct Link: id, next uint
 
-// Propose identities on the first incoming edge. If another edge
+// Propose bounds on the first incoming edge. If another edge
 // disagrees, revoke the fact and all its uses, even through a loop.
 _lengths(m *Mir) uses alloc:
  use seen=vec.zeros<bool>(m.blocks.len)
@@ -106,20 +106,22 @@ _lengths(m *Mir) uses alloc:
     seen[e.target]=true
     for i..e.count: dest[m.args[e.first+i]]=dst.first+i+1
     for i..e.count:
-     src=m.code[m.args[e.first+i]]
-     if !length(src): continue
-     x=dest[src.x]
+     a=m.args[e.first+i]
+     source=origin(m,b.term,arm,a,LE_LEN)
+     if source==ABSENT: continue
+     x=dest[m.code[source].x]
      if x>dst.first && x<=dst.first+dst.params:
-      m.code[dst.first+i].proof=LEN_OF; m.code[dst.first+i].x=x-1
+      m.code[dst.first+i].proof=if length(m.code[a]): LEN_OF else: LE_LEN
+      m.code[dst.first+i].x=x-1
    for i..e.count:
     id=dst.first+i; param=m.code[id]
-    if param.proof!=LEN_OF: continue
-    a=m.args[e.first+i]; src=m.code[a]
-    if !carries(m,e,dst,param,src): work.push(id)
-    elif src.op==PARAM:
+    if param.proof==CHECKED: continue
+    a=origin(m,b.term,arm,m.args[e.first+i],param.proof)
+    if !carries(m,e,dst,param,a): work.push(id)
+    elif m.code[a].op==PARAM:
      links.push(Link{=id next=head[a]}); head[a]=links.len
  while id=work.pop():
-  if m.code[id].proof!=LEN_OF: continue
+  if m.code[id].proof==CHECKED: continue
   m.code[id].proof=CHECKED; m.code[id].x=0
   link=head[id]
   while link!=0:

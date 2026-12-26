@@ -1,0 +1,27 @@
+/// Narrow unsigned bitwise operations on pinned registers.
+
+import ast.*; import tys.*; import x64_asm.*; import x64_gen.*
+
+_can_narrow(ty uint) bool: ty in T_U8,T_U16,T_U32
+
+_emit(g *XGen, alu, dst, src, ty uint) uses alloc:
+ g.a.alu32_rr(alu, dst, src)
+ // Keep the narrow range visible when the result feeds an unchecked array index.
+ if ty != T_U32: norm_reg(g, dst, ty)
+
+pkg try_binary(g *XGen, op, lhs, rhs, ty, dst uint) bool uses alloc:
+ if !(op in BO_AND,BO_OR,BO_XOR) || !_can_narrow(ty): return false
+ l = x64_opt3.store_source(g, lhs, ty); r = x64_opt3.store_source(g, rhs, ty)
+ if l == 0 || r == 0: return false
+ alu = if op == BO_AND: ALU_AND elif op == BO_OR: ALU_OR else: ALU_XOR
+ if dst == r: _emit(g, alu, dst, l, ty)
+ else { if dst != l: g.a.mov_rr32(dst, l); _emit(g, alu, dst, r, ty) }
+ true
+
+pkg try_update(g *XGen, op, rhs, ty, dst uint) bool uses alloc:
+ if !(op in AO_AND,AO_OR,AO_XOR) || !_can_narrow(ty): return false
+ r = x64_opt3.store_source(g, rhs, ty)
+ if r == 0: return false
+ alu = if op == AO_AND: ALU_AND elif op == AO_OR: ALU_OR else: ALU_XOR
+ _emit(g, alu, dst, r, ty)
+ true

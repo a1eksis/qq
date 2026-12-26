@@ -481,6 +481,33 @@ choose(flag bool) str uses alloc:
         assert first["origin"] == d["errors"][0]["origin"] == {
             "file": "main.qq", "line": 2, "col": 2, "reason": "local 'x' declared here", "chain": []}, first
         assert "origin" not in other, other
+    # A loop-body local is introduced below the loop caret. An index has no second site.
+    main.write_text("""body() uint:
+ p ?*uint=none
+ for i..3:
+  y=i+1
+  p=&y
+  break
+ if p as q: return *q
+ 0
+index() uint:
+ p ?const *uint=none
+ for i..3: p=&i
+ if p as q: return *q
+ 0
+copy() uint:
+ p ?uint=none
+ for i..3: p=i
+ p else return 0
+""")
+    for exe in filter(None, (qq, seed)):
+        local, index = run("check", "--json", exe=exe, code=1)["errors"]
+        assert [(d["code"], d["line"], d["col"]) for d in (local, index)] == [
+            ("E122", 3, 2), ("E122", 11, 2)], (local, index)
+        assert "copy the value or keep the reference inside the loop" in local["msg"], local
+        assert local["origin"] == {
+            "file": "main.qq", "line": 4, "col": 3, "reason": "local 'y' declared here", "chain": []}, local
+        assert "origin" not in index, index
     # Named arguments still use source order when a call can store through a parameter and in a global.
     d = report("""iface Sink: put(p *uint) uses state
 save(s Sink,p *uint) uses state: s.put(p)

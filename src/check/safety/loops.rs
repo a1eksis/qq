@@ -355,8 +355,14 @@ impl Checker<'_> {
                 if sc.auto.born.get(o as usize).copied().unwrap_or(0) < myl { continue; }
                 let ty = sc.var_ty(o);
                 if ty != NO_TY && sum.is_owning_ty(&self.types, ty) { continue; }
-                let msg = format!("reference to loop-scoped variable '{}' cannot escape loop", sc.name_of(o));
-                self.emit_e122(sc, span, msg);
+                let name = sc.name_of(o);
+                let msg = format!("reference to loop-scoped variable '{name}' cannot escape loop (copy the value or keep the reference inside the loop)");
+                let origin = self.view_site(arena, sc, o)
+                    .filter(|site| (site.file, site.start) != (span.file, span.start))
+                    .map(|span| crate::span::EffectOrigin {
+                        span, reason: format!("local '{name}' declared here"), chain: Vec::new(),
+                    });
+                self.emit_e122_origin(sc, span, msg, origin);
                 return;
             }
         }

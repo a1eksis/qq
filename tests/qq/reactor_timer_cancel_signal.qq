@@ -1,0 +1,34 @@
+import std/async.*
+import std/par
+import std/signal
+import std/sync
+
+struct _Job: fd int, hits par.Shared<sync.Atomic>, mode, ns uint
+_Job.poll(turn Turn<_Job>) Step uses io sync:
+ if mode==0:
+  puts("READY")
+  return wait_read(fd)
+ n=hits.as_ref().inc()
+ if n==0: wait_ns(ns) else: done()
+
+main() uses alloc io net sync:
+ if !signal.install() { print_u(99); return }
+ w=waker()?
+ rt=runtime<_Job>()
+ wait=rt.spawn(_Job{fd=w.fd() hits=par.shared(sync.atomic(0)) mode=0})
+ ids TaskId[33]
+ for i..33:
+  hits=par.shared(sync.atomic(0))
+  ids[i]=rt.spawn(_Job{hits=hits.clone() mode=1 ns=60_000_000_000+(32-i)*100_000_000})
+ rt.run()?
+ n=signal.take()
+ good=n!=0&&rt.active_count()==34
+ for i..33:
+  if i%2==0: rt.cancel(ids[i])
+ good=good&&rt.active_count()==17
+ for i..33:
+  if i%2!=0: rt.cancel(ids[i])
+ rt.cancel(wait)
+ good=good&&rt.active_count()==0
+ rt.close(); w.close()
+ print_u(if good:n as uint else:98)

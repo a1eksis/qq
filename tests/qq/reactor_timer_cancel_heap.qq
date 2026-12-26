@@ -1,0 +1,37 @@
+import std/async.*
+import std/par
+import std/sync
+
+const _TIMERS=13
+const _FIRST_DUE=10
+
+struct _Job: manager,armed bool, deadline,tag uint, ids TaskId[_TIMERS], hits par.Shared<sync.Atomic>
+
+_Job.poll(turn Turn<_Job>) Step uses alloc sync:
+ if manager:
+  if !armed:
+   armed=true
+   turn.cancel(ids[0])
+   return ready()
+  // The due timers have lower slot IDs and must all run before the manager.
+  assert(hits.as_ref().load()==(1<<_TIMERS)-(1<<_FIRST_DUE))
+  for i.._TIMERS: turn.cancel(ids[i])
+  return done()
+ if !armed:
+  armed=true
+  return Step{state=PENDING_TIMER fd=-1 wake_ns=deadline}
+ _=hits.as_ref().add(tag)
+ done()
+
+main() uses alloc io net sync:
+ hits=par.shared(sync.atomic(0))
+ rt=runtime<_Job>()
+ ids TaskId[_TIMERS]
+ for i.._TIMERS:
+  // Canceling slot zero must move a due timer up from below a future timer.
+  deadline=if i>=_FIRST_DUE: 0 else: 0xffff_ffff_ffff_ffff-i
+  ids[i]=rt.spawn(_Job{=deadline tag=1<<i hits=hits.clone()})
+ rt.spawn(_Job{manager=true =ids hits=hits.clone()})
+ rt.run()?
+ assert(rt.active_count()==0)
+ rt.close()

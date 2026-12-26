@@ -4,7 +4,11 @@ import cgen.*
 pkg emit(g *CGen) uses alloc mem:
  w(g,r"static int qq_connect_ms(int fd, const struct sockaddr *sa, socklen_t len, int ms, uint64_t end) {
  if(!ms) return connect(fd,sa,len);
- if(!end) end=qq_clock_ns()+(uint64_t)ms*1000000;
+ if(!end){
+  uint64_t now;
+  if(qq_read_clock_ns(&now)<0) return -1;
+  end=now+(uint64_t)ms*1000000;
+ }
  int flags=fcntl(fd,F_GETFL,0);
  if(flags<0 || fcntl(fd,F_SETFL,flags|O_NONBLOCK)<0) return -1;
  if(connect(fd,sa,len)<0){
@@ -63,15 +67,23 @@ static int qq_tcp_dial(char *host, uint16_t port, int first, int ms) {
  /* Deferred connectx retries only immediate failures. A later refusal surfaces on I/O. */
  if(first) ms=0;
 #endif
- uint64_t end=ms ? qq_clock_ns()+(uint64_t)ms*1000000 : 0;
+ uint64_t end=0;
  int fd=-1;
+ if(ms){
+  uint64_t now;
+  if(qq_read_clock_ns(&now)<0) goto done;
+  end=now+(uint64_t)ms*1000000;
+ }
  /* Preserve the IPv4 preference of existing clients, including deferred connects. */
  for(int pass=0;pass<2;pass++){
   int family=pass ? AF_INET6 : AF_INET;
   size_t len=pass ? sizeof(struct sockaddr_in6) : sizeof(struct sockaddr_in);
   for(const struct addrinfo *ai=res;ai;ai=ai->ai_next){
    if(ai->ai_family!=family || !ai->ai_addr || ai->ai_addrlen<len || ai->ai_addr->sa_family!=family) continue;
-   if(end && qq_clock_ns()>=end) goto done;
+   if(end){
+    uint64_t now;
+    if(qq_read_clock_ns(&now)<0 || now>=end) goto done;
+   }
    fd=qq_tcp_attempt(ai->ai_addr,ai->ai_addrlen,first,ms,end);
    if(fd>=0) goto done;
   }

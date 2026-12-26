@@ -209,7 +209,8 @@ bad:
         (u.has(RunProc), "static uint64_t qq_run_proc(uint64_t ptrs, uint64_t lens, uint64_t argc) { if (!argc) return UINT64_MAX; if (QQ_UNLIKELY(argc >= (UINT64_MAX / sizeof(char*)) - 1)) qq_trap(0x12); char **av = (char**)malloc(((size_t)argc + 1) * sizeof(char*)); if (QQ_UNLIKELY(!av)) qq_trap(0x12); for (uint64_t i = 0; i < argc; i++) { uint64_t pi, li; memcpy(&pi, (const uint8_t*)(uintptr_t)ptrs + i * 8, 8); memcpy(&li, (const uint8_t*)(uintptr_t)lens + i * 8, 8); av[i] = qq_cstr(pi, li); } av[argc] = NULL; fflush(stdout); fflush(stderr); pid_t pid = 0; int rc = posix_spawnp(&pid, av[0], NULL, NULL, av, environ); for (uint64_t i = 0; i < argc; i++) free(av[i]); free(av); if (rc != 0) return UINT64_MAX; int st = 0; pid_t wr; do { wr = waitpid(pid, &st, 0); } while (wr < 0 && errno == EINTR); if (wr < 0) return UINT64_MAX; return WIFEXITED(st) ? (uint64_t)(int64_t)WEXITSTATUS(st) : UINT64_MAX; }\n"),
         (u.has_capture, super::rt_proc::C11_CAPTURE_PROC),
         (u.has(Getenv), "static uint64_t qq_getenv(uint64_t p, uint64_t n, uint64_t ol) { char *r = qq_cstr(p, n); const char *v = getenv(r); free(r); uint64_t len = v ? (uint64_t)strlen(v) : 0; if (ol) memcpy((void*)(uintptr_t)ol, &len, 8); return v ? (uint64_t)(uintptr_t)v : 0; }\n"),
-        (u.any(&[ClockNs, TcpConnect, PollFds]), "static uint64_t qq_clock_ns(void) { struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts); return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec; }\n"),
+        (u.any(&[ClockNs, TcpConnect, PollFds]), super::embedded_runtime(include_str!("../../../selfhost/src/cgen_clock_ns.qq"))),
+        (u.has(ClockNs), "static inline uint64_t qq_clock_ns(void) { uint64_t ns; return qq_read_clock_ns(&ns) == 0 ? ns : 0; }\n"),
         (u.any(&[ClockMs, UnixMs]), include_str!("clock.c")),
         (u.has(UnixMs), "static int64_t qq_unix_ms(void){int64_t t=qq_clock_ms(0);return t<0?-1:t;}\n"),
         (u.has(Exit), exit_code),
@@ -307,7 +308,8 @@ fn emit_sync_net_helpers(s: &mut String, u: &Used, library: bool) {
         (u.any(&[TcpConnect, PollFds]), "static int qq_wait_ms(struct pollfd *p, nfds_t n, int ms, uint64_t end) {
  for(;;){
   if(ms>0){
-   uint64_t now=qq_clock_ns();
+   uint64_t now;
+   if(qq_read_clock_ns(&now)<0) return -1;
    if(!end) end=now+(uint64_t)ms*1000000;
    else if(now>=end) return 0;
    else ms=(int)((end-now+999999)/1000000);

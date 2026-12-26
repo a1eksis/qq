@@ -1,6 +1,6 @@
 /// Local value numbering, sparse liveness through edge arguments and
 /// check elimination. Both inputs and outputs pass the same verifier.
-import mir_forward; import mir_constants; import ast.*; import mir_ir.*; import mir_replay.*; import std/vec; import std/map
+import mir_alloc; import mir_forward; import mir_constants; import ast.*; import mir_ir.*; import mir_replay.*; import std/vec; import std/map
 
 _same(a,b Inst) bool: a.op==b.op && a.ty==b.ty && a.x==b.x && a.y==b.y
 
@@ -225,12 +225,22 @@ _compact(m const *Mir) Mir uses alloc:
  use again=mir_forward.paths(&out,live[..])
  _rewrite(&out,live[..],&again)
 
-optimize(m const *Mir) ?Mir uses alloc:
+_propose(m const *Mir) ?Mir uses alloc:
  input=verify(m) else return none
  use empty=vec.new<bool>()
  use paths=mir_forward.Paths{}
  use folded=_rewrite(input.body,empty[..],&paths)
  out=_compact(&folded)
  _prove(&out)
+ out
+
+optimize(m const *Mir) ?Mir uses alloc:
+ out=_propose(m) else return none
  if checked=verify(&out): return out
  none
+
+pkg optimize_and_allocate(m const *Mir,regs uint) ?(Mir,mir_alloc.Plan) uses alloc:
+ out=_propose(m) else return none
+ // The allocator replays the optimized body before scanning it.
+ p=mir_alloc.allocate(&out,regs) else return none
+ (out,p)

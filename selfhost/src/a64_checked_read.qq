@@ -1,6 +1,7 @@
 /// Reuse a checked scalar load at a loop body reached by the predicate that loaded it.
-import a64_asm: CC_HS
+import a64_asm: CC_HI, CC_HS, CC_LS
 import a64_chk: TRAP_BOUNDS
+import a64_opt7: peep_mark_multi
 import a64_opt9: br_tgt9, cls9
 
 MISSING = 0xffffffff
@@ -114,5 +115,71 @@ peep_checked_read(wp *word, tp *uint, tr *uint, sw, first, tot, n uint) bool:
     if latch == MISSING || latch <= ld || _w(wp, latch) != sub || !_clear(tp, latch + 1, back + 1): continue
     if _incoming(wp, tot, latch, tot, back) != tot: continue
    for i in s..(ld + 1): wp[i] = 0
+   return true
+ false
+
+// Only ordinary 64-bit scaled loads immediately after a tagged bounds check qualify.
+_read64(w uint) bool: (w & 0xffe0fc00) == 0xf8607800
+
+_read_guard(wp *word, tr *uint, sw, n, ld uint) uint:
+ chk = _prev(wp, ld); c = _w(wp, _prev(wp, chk)); w = _w(wp, ld)
+ if _w(wp, chk) == NOP && _cmp(c) && ((c >> 5) & 31) == ((w >> 16) & 31) && _bounds(tr, n, sw + chk): chk else: MISSING
+
+// A conditional edge may leave the window. All paths that still reach the load
+// must keep both its memory and full-width value, base and index unchanged.
+_join_reload(wp *word, tp *uint, tr *uint, sw, n, join, tot, load uint) uint:
+ limit = if tot - join > 48: join + 48 else: tot
+ keep = (1 << (load & 31)) | (1 << ((load >> 5) & 31)) | (1 << ((load >> 16) & 31))
+ trust:
+  i = join
+  while i < limit:
+   w = wp[i] as uint
+   if w == load:
+    if i > join && _read_guard(wp, tr, sw, n, i) != MISSING && _clear(tp, join + 1, i + 1): return i
+    return MISSING
+   if w == 0 || _cmp(w) || (w == NOP && _bounds(tr, n, sw + i)) { i++; continue }
+   r = w & 31
+   if r < 31 && (keep & (1 << r)) == 0:
+    if (w & 0xffe0ffe0) == 0xaa0003e0 || (w & 0xffe00000) == 0x8b000000 { i++; continue }
+    if _read64(w) && _read_guard(wp, tr, sw, n, i) != MISSING { i++; continue }
+   if _cond(w):
+    t = br_tgt9(i, w)
+    if t <= (i as int) || (t as uint) >= tot: return MISSING
+    if (t as uint) < limit: limit = t as uint
+    i++; continue
+   return MISSING
+ MISSING
+
+/// Reuse a checked read established by both exits of a scan. Keep the checks and
+/// predicate flags on each path. Run before address folding, when explicit
+/// volatile loads still use an unindexed instruction.
+peep_joined_read(wp *word, tp *uint, tr *uint, sw, first, tot, n uint) bool:
+ if n < 4 || tot > 1024: return false
+ nw = (tot + 63) >> 6; marked = false
+ trust:
+  for b in first..tot:
+   w = wp[b] as uint
+   if (w & 0xff00001f) != (0x54000000 | CC_LS): continue
+   t = br_tgt9(b, w)
+   if t <= (b as int) || (t as uint) >= tot || (t as uint) - b > 48: continue
+   join = _next(wp, t as uint, tot)
+   if join >= tot: continue
+   latch = _prev(wp, join); lw = _w(wp, latch)
+   if latch <= b || (lw & 0xff00001f) != (0x54000000 | CC_HI): continue
+   back = br_tgt9(latch, lw)
+   pred0 = _prev(wp, b); pred1 = _prev(wp, latch); cmp = _w(wp, pred0)
+   if !_cmp(cmp) || _w(wp, pred1) != cmp: continue
+   ld0 = _prev(wp, pred0); ld1 = _prev(wp, pred1); load = _w(wp, ld0)
+   if !_read64(load) || _w(wp, ld1) != load || back <= (b as int) || back >= (ld1 as int): continue
+   r = load & 31; base = (load >> 5) & 31; ix = (load >> 16) & 31
+   if r >= 31 || base >= 31 || ix >= 31 || r == base || r == ix || ((cmp >> 5) & 31) != r: continue
+   chk0 = _read_guard(wp, tr, sw, n, ld0); chk1 = _read_guard(wp, tr, sw, n, ld1)
+   if chk0 == MISSING || chk1 == MISSING || chk0 < first || chk1 <= b || back > (chk1 as int): continue
+   if !_clear(tp, chk0 + 1, b + 1) || !_clear(tp, chk1 + 1, latch + 1): continue
+   ld = _join_reload(wp, tp, tr, sw, n, join, tot, load)
+   if ld == MISSING: continue
+   if !marked { peep_mark_multi(wp, tp, tot, nw); marked = true }
+   if (tp[nw * 4 + (join >> 6)] & (1 << (join & 63))) != 0: continue
+   wp[ld] = 0
    return true
  false

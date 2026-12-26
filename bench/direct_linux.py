@@ -30,27 +30,38 @@ def programs(qq, directory, cases, targets=TARGETS, *, a64_cpu=None):
             yield (*runner, str(binary))
 
 
-def ready(pipe):
+def wait_ready(pipe):
     # A partial marker must not turn the setup deadline into a blocking readline.
     deadline = time.monotonic() + 5
     marker = b"READY\n"
-    while marker:
+    seen = b""
+    while len(seen) < len(marker):
         timeout = deadline - time.monotonic()
         if timeout <= 0 or not select.select([pipe], [], [], timeout)[0]:
-            return False
-        chunk = pipe.read1(len(marker))
-        if not chunk or not marker.startswith(chunk):
-            return False
-        marker = marker[len(chunk):]
-    return True
+            raise RuntimeError(f"readiness timed out with stdout {seen!r}")
+        chunk = pipe.read1(len(marker) - len(seen))
+        if not chunk:
+            raise RuntimeError(f"stdout closed before READY with {seen!r}")
+        seen += chunk
+        if not marker.startswith(seen):
+            raise RuntimeError(f"unexpected readiness output {seen!r}")
 
 
 @contextmanager
 def started(command, **options):
     with subprocess.Popen(command, stdout=subprocess.PIPE, **options) as proc:
         try:
-            if not ready(proc.stdout) or proc.poll() is not None:
-                raise RuntimeError(f"signal setup failed for {command}")
+            try:
+                wait_ready(proc.stdout)
+            except RuntimeError as error:
+                try:
+                    status = f"exit {proc.wait(timeout=0.1)}"
+                except subprocess.TimeoutExpired:
+                    status = "process still running"
+                raise RuntimeError(f"{error} ({status}) for {command}") from error
+            status = proc.poll()
+            if status is not None:
+                raise RuntimeError(f"process exited {status} after READY for {command}")
             yield proc
         finally:
             if proc.poll() is None:

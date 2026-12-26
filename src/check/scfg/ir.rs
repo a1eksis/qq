@@ -112,6 +112,7 @@ pub struct ScfgBlock {
     // One-based predecessor op, zero before the first edge, SC_NO at joins.
     pub incoming: u32,
     pub closed: bool,
+    pub in_expression: bool,
 }
 
 // Rebased bindings of callbacks inherited from an enclosing function.

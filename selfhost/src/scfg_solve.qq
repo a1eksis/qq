@@ -1,5 +1,5 @@
 /// Forward monotone worklist dataflow solver for the 12-op Safety CFG IR.
-import scfg_close_effects; import scfg_capture; import scfg_drop_mut; import scfg_inputs; import ast.*; import tys.*; import scfg_ir.*; import scfg_state.*; import scfg_sum_util.*
+import scfg_liveness; import scfg_close_effects; import scfg_capture; import scfg_drop_mut; import scfg_inputs; import ast.*; import tys.*; import scfg_ir.*; import scfg_state.*; import scfg_sum_util.*
 import scfg_table; import scfg_alias.*; import scfg_split.*; import scfg_storage.*; import scfg_ops.*; import scfg_proj.*; import scfg_call.*
 import scfg_return_globals; import safety_flags; import safety_util; import scfg_temp_receiver; import std/vec
 import owned; import owned_safety; import erased; import scfg_assign
@@ -373,19 +373,17 @@ _local_temp(blocks const *Vec<uint>, base, block, key uint) bool:
  key_root_kind(key)==SC_ROOT_TEMP && r>=base && r-base<blocks.len && blocks[r-base]==block+1
 
 // Keep references to storage and all dependencies that another block can use.
-_release_temps(cfg const *Scfg, st *ScfgState, blocks const *Vec<uint>, base, block uint) uses alloc:
+_release_temps(cfg const *Scfg, st *ScfgState, blocks const *Vec<uint>, base, block uint, live const *scfg_liveness.Live) uses alloc:
  use keep=vec.new<uint>()
+ named=!cfg.blocks[block].in_expression
  for i..st.deps.len:
   d=st.deps[i]
-  if _local_temp(blocks,base,block,d.target): keep.push(key_root_only(d.target))
+  if _local_temp(blocks,base,block,d.target) || (named && live.dead(block,d.target)): keep.push(key_root_only(d.target))
   if d.storage_place!=0: keep.push(root_key(cfg,d.storage_place-1))
  n=0
  for i..st.deps.len:
   d=st.deps[i]
-  if _local_temp(blocks,base,block,d.place):
-   live=false
-   for j..keep.len { if keep[j]==key_root_only(d.place) { live=true; break } }
-   if !live: continue
+  if (_local_temp(blocks,base,block,d.place) || (named && live.dead(block,d.place))) && !safety_util.has_u(&keep,key_root_only(d.place)) && !st.is_addressed(key_root_only(d.place)): continue
   if i!=n: st.deps[n]=d
   n++
  st.deps.truncate(n)
@@ -432,6 +430,7 @@ pkg solve_with_inputs(sm *Sema, cfg const *Scfg, sum const *ScfgSum, inputs *scf
  entries[cfg.entry].reached=true
  inputs.seed(cfg,&entries[cfg.entry])
  in_q=vec.zeros<byte>(nb); wl=_postorder(cfg)
+ use live=scfg_liveness.edges(sm,cfg,&idx.op_starts,&idx.op_ids,&wl)
  in_q[cfg.entry]=1; pending=1
  max_iters=if nb<8: 256 else: nb*32
  if max_iters>8192: max_iters=8192
@@ -450,7 +449,7 @@ pkg solve_with_inputs(sm *Sema, cfg const *Scfg, sum const *ScfgSum, inputs *scf
   if term!=~0 && term<cfg.ops.len:
    top=cfg.ops[term]
    if top.kind==SC_EXIT && top.subkind==SC_BRANCH:
-    _release_temps(cfg,&st,&temps,base,b)
+    _release_temps(cfg,&st,&temps,base,b,&live)
     if top.target<nb:
      changed=entries[top.target].join_from(&st)
      if entries[top.target].saturated: res.saturated=true

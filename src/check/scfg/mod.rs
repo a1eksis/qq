@@ -161,6 +161,7 @@ impl<'a> Walker<'a> {
         op.block = self.block;
         op.origin_expr = origin.map_or(SC_NO, |id| id.0);
         op.span = ScfgSpan::from_span(span, line, col);
+        if op.kind == SC_EXIT && op.subkind == SC_BRANCH { self.cfg.blocks[self.block as usize].in_expression = self.depth != 0; }
         self.cfg.record(op);
     }
     fn point(&mut self, origin: Option<ExprId>, span: Span, op: ScfgOp) {

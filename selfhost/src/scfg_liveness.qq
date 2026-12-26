@@ -1,0 +1,70 @@
+/// Backward liveness for named slots at Safety CFG block exits.
+import ast.*; import tys.*; import scfg_ir.*; import scfg_alias; import std/vec
+
+pkg struct Live:
+ width uint
+ outgoing,borrowed Vec<uint>
+
+Live.close() uses alloc { outgoing.close(); borrowed.close() }
+
+_mark(row *Vec<uint>, offset, width, key uint):
+ if key_root_kind(key)!=SC_ROOT_LOCAL: return
+ id=key & 0x00ffffff
+ if (id>>6)<width: row[offset+(id>>6)]|=1<<(id&63)
+
+_transfer(sm *Sema, cfg const *Scfg, op ScfgOp, before,defs *Vec<uint>, off,width uint):
+ if op.dst<cfg.places.len && cfg.places[op.dst].root_kind==SC_ROOT_LOCAL:
+  p=cfg.places[op.dst]
+  if op.kind==SC_ASSIGN && op.subkind<=1 && op.src!=NO && p.projection_n==0:
+   j=off+(p.root>>6); mask=1<<(p.root&63); defs[j]|=mask; before[j]&=~mask
+  else: _mark(before,off,width,root_key(cfg,op.dst))
+ _mark(before,off,width,root_key(cfg,op.src))
+ if op.place!=op.dst: _mark(before,off,width,root_key(cfg,op.place))
+ if (op.kind==SC_CALL || (op.kind==SC_UNINIT && op.subkind==SC_UNINIT_WRITE)) && op.aux<cfg.values.len:
+  for i..op.target:
+   if i>=cfg.values.len-op.aux: break
+   _mark(before,off,width,root_key(cfg,cfg.values[op.aux+i]))
+ if op.kind==SC_CALL:
+  if op.subkind==5: _mark(before,off,width,root_key(cfg,op.aux))
+  if op.origin_expr<sm.ctx.exprs.len && sm.ctx.exprs[op.origin_expr].kind==EK_CALL:
+   ex=sm.ctx.exprs[op.origin_expr]
+   for i..op.target:
+    if i>=ex.ival: break
+    _mark(before,off,width,scfg_alias.expr_place_key(sm,cfg.fn_id,sm.ctx.cargs[ex.d+i].val))
+
+pkg edges(sm *Sema, cfg const *Scfg, starts,ids,order const *Vec<uint>) Live uses alloc:
+ nb=cfg.blocks.len; width=0
+ if order.len>=2:
+  for p in cfg.places:
+   if p.root_kind==SC_ROOT_LOCAL && (p.root>>6)+1>width: width=(p.root>>6)+1
+ if width==0 || width>cfg.ops.len*4/nb: return Live{outgoing=vec.new<uint>() borrowed=vec.new<uint>()}
+ use incoming=vec.zeros<uint>(width*nb); use killed=vec.zeros<uint>(width*nb)
+ outgoing=vec.zeros<uint>(width*nb); borrowed=vec.zeros<uint>(width)
+ for b in *order:
+  off=b*width; i=starts[b+1]
+  while i>starts[b]:
+   i--; op=cfg.ops[ids[i]]
+   pointer=op.kind==SC_COPY && op.place!=NO && op.origin_expr<sm.einfo.len && sm.einfo[op.origin_expr].ty<sm.tys.len && sm.tys[sm.einfo[op.origin_expr].ty].kind==K_PTR
+   if op.kind==SC_BORROW || pointer: _mark(&borrowed,0,width,root_key(cfg,op.place))
+   _transfer(sm,cfg,op,&incoming,&killed,off,width)
+ changed=true
+ while changed:
+  changed=false
+  for b in *order:
+   end=cfg.blocks[b].terminator_op
+   if end>=cfg.ops.len: continue
+   op=cfg.ops[end]
+   if op.kind!=SC_EXIT || op.subkind!=SC_BRANCH: continue
+   for t in [op.target,op.target2]:
+    if t>=nb: continue
+    for k..width:
+     i=b*width+k; outgoing[i]|=incoming[t*width+k]; live=outgoing[i]&(~killed[i])
+     if (live&(~incoming[i]))!=0: changed=true
+     incoming[i]|=live
+ Live{=width outgoing=outgoing borrowed=borrowed}
+
+// A borrowed slot can be read indirectly through an alias.
+pkg Live.dead(block,key uint) bool:
+ if width==0 || key_root_kind(key)!=SC_ROOT_LOCAL: return false
+ id=key & 0x00ffffff; i=id>>6
+ i<width && ((outgoing[block*width+i]|borrowed[i])&(1<<(id&63)))==0

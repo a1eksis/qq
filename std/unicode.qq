@@ -1,6 +1,33 @@
 /// Strict Unicode scalar conversion. Positions count UTF-8 bytes or UTF-16 code units.
 /// The byte order mark is ordinary data. No normalization or replacement is performed.
 import std/str
+import std/str_scan as scan
+
+_no_c0_tail(s str,start uint) bool:
+ i=start
+ while s.len-i>=8:
+  x=scan.u64_at(s,i)
+  // In each lane, adding 0x60 sets the high bit when either 0x20 or 0x40 is set.
+  if ((x|((x&0x6060_6060_6060_6060)+0x6060_6060_6060_6060))&0x8080_8080_8080_8080)!=0x8080_8080_8080_8080: return false
+  i+=8
+ for c in s[i..]: if c<32: return false
+ true
+
+/// Validates UTF-8 and rejects the ASCII C0 controls below U+0020. DEL and C1 controls are allowed.
+is_utf8_no_c0(s str) bool:
+ i=0
+ while s.len-i>=8:
+  x=scan.u64_at(s,i)
+  // A borrow can follow a C0 byte. The first flagged byte remains exact.
+  marks=(x|(x-0x2020_2020_2020_2020))&0x8080_8080_8080_8080
+  if marks!=0 { i+=ctz(marks)>>3; break }
+  i+=8
+ while i<s.len:
+  b=s[i]
+  if b<32: return false
+  if b>=128: return str.is_utf8(s[i..])&&_no_c0_tail(s,i+1)
+  i++
+ true
 
 /// True for U+0000 through U+10FFFF except the surrogate range.
 is_scalar(cp uint) bool: cp<=0x10ffff&&!(0xd800<=cp<=0xdfff)
@@ -150,3 +177,25 @@ test "short writes and invalid scalars leave destinations unchanged":
   assert(n==0&&m==0&&raw[0]==1&&raw[1]==2&&raw[2]==3&&u[0]==7)
   push(&b,cp) !badscalar { assert(b.as_str()=="A"); continue }
   assert(false)
+
+_ref_no_c0(s str) bool:
+ for b in s: if b<32: return false
+ str.is_utf8(s)
+
+test "UTF-8 text rejects C0 across word and scalar boundaries":
+ raw byte[41]
+ for start in [0,3,7]:
+  for n in [7,8,9,16,17,33]:
+   for i..n: raw[start+i]=' '
+   for at in [0,n/2,n-1]:
+    for b..256:
+     raw[start+at]=b as byte
+     s=raw[start..start+n] as str
+     assert(is_utf8_no_c0(s)==_ref_no_c0(s))
+    raw[start+at]=' '
+ for at..16:
+  for scalar in ["é","\xc2\x85","水","🚀","\xe2\x82","\xed\xa0\x80","\xf4\x90\x80\x80"]:
+   for tail in [""," DEL\x7f"," followed by C0\x1f","\x80"]:
+    b=str.repeat("a",at);b.push(scalar);b.push(tail)
+    s=b.as_str()
+    assert(is_utf8_no_c0(s)==_ref_no_c0(s))

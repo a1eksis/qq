@@ -267,6 +267,44 @@ impl Checker<'_> {
         (tmi != mi && self.modules[tmi].is_std && pred(self, tmi, name) && !self.hidden(mi, tmi, name)).then_some(tmi)
     }
 
+    // Only explicit nongeneric signatures use the suggested type for recovery.
+    pub(super) fn missing_generic_module(&mut self, mi: usize, name: &str, arity: usize, span: Span, (report, recover): (bool, bool)) -> Option<usize> {
+        if !report { return None; }
+        let hit = self.generic_qualifier(mi, name, arity);
+        match hit {
+            Some((alias, tmi)) => {
+                let msg = format!("unknown generic type '{name}', qualify as '{alias}.{name}'");
+                self.diags.error("E102", span, msg);
+                recover.then_some(tmi)
+            }
+            None => { self.diags.error("E102", span, format!("unknown generic type '{name}'")); None }
+        }
+    }
+
+    fn generic_qualifier(&self, mi: usize, name: &str, arity: usize) -> Option<(&str, usize)> {
+        let mut found = None;
+        for tmi in self.modules[mi].imports.iter().filter_map(|imp| imp.target) {
+            if tmi == mi || self.hidden(mi, tmi, name) { continue; }
+            let count = self.generic_structs[tmi].get(name).map(|t| t.type_params.len())
+                .or_else(|| self.generic_enums[tmi].get(name).map(|t| t.type_params.len()));
+            if count != Some(arity) { continue; }
+            // A shadowed alias can still hide a competing declaration.
+            if found.is_some_and(|prev| prev != tmi) { return None; }
+            found = Some(tmi);
+        }
+        let tmi = found?;
+        let alias = self.mod_aliases[mi].iter().filter_map(|(alias, &target)| {
+            if target != tmi || self.lookup_member_mod(mi, alias, name) != Some(tmi) { return None; }
+            // A filename-derived alias may not be spellable as a qualifier.
+            let mut bytes = alias.bytes();
+            (bytes.next().is_some_and(|b| b.is_ascii_alphabetic() || b == b'_')
+                && bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_')
+                && matches!(crate::lexer::token::keyword_or_ident(alias), crate::lexer::TokKind::Ident(_)))
+                .then_some(alias.as_str())
+        }).min()?;
+        Some((alias, tmi))
+    }
+
     pub(super) fn resolve_unqual_type(&mut self, mi: usize, name: &str, span: Span, report: bool) -> Result<Option<TyId>, ()> {
         if let Some(ty) = self.resolve_local_type(mi, name) { return Ok(Some(ty)); }
         if let Some(tmi) = self.resolve_imported_mod(mi, name, span, report, Self::has_type)? {

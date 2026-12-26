@@ -87,7 +87,7 @@ impl Checker<'_> {
         let report = subst.is_none() || self.reported_gen_sigs.insert((mi, format!("f:{}", id.0)));
         let report_errs = subst.is_none() || self.reported_gen_sigs.insert((mi, format!("a:{}:{}", f.span.file.0, f.span.start)));
         let params = f.params.iter().enumerate().map(|(i, p)| {
-            let ty = self.resolve_type_impl(arena, mi, &p.ty, p.span, subst, report);
+            let ty = self.resolve_type_mode(arena, mi, &p.ty, p.span, subst, (report, subst.is_none()));
             // Bare T slots carry their own effects unless a Box<T>-like slot fixes T.
             if subst.is_some() && matches!(self.types.get(ty), Ty::Closure { .. })
                 && let TypeExpr::Named(n) = &p.ty && f.type_params.contains(n)
@@ -99,7 +99,7 @@ impl Checker<'_> {
             }
             (FnSig::param_binding(&f.params, i), ty, p.use_fields)
         }).collect();
-        let (ret, ret_inferred) = f.ret.as_ref().map_or((self.types.void, true), |t| (self.resolve_type_impl(arena, mi, t, f.span, subst, report), false));
+        let (ret, ret_inferred) = f.ret.as_ref().map_or((self.types.void, true), |t| (self.resolve_type_mode(arena, mi, t, f.span, subst, (report, subst.is_none())), false));
         self.record_header(id, mi, f);
         let errs_explicit = f.err_set.as_ref().map(|e| self.resolve_err_set(arena, mi, e, f.span, subst, report_errs));
         let (errs, declared_effects) = (errs_explicit.clone().unwrap_or_default(), self.parse_effects(&f.effects, f.span, report));
@@ -135,7 +135,8 @@ impl Checker<'_> {
         }
     }
 
-    pub(super) fn resolve_type_impl(&mut self, arena: &Arena, mi: usize, te: &TypeExpr, span: Span, subst: Option<&FxMap<String, TyId>>, report: bool) -> TyId {
+    pub(super) fn resolve_type_impl(&mut self, arena: &Arena, mi: usize, te: &TypeExpr, span: Span, subst: Option<&FxMap<String, TyId>>, report: bool) -> TyId { self.resolve_type_mode(arena, mi, te, span, subst, (report, false)) }
+    fn resolve_type_mode(&mut self, arena: &Arena, mi: usize, te: &TypeExpr, span: Span, subst: Option<&FxMap<String, TyId>>, (report, recover): (bool, bool)) -> TyId {
         match te {
             TypeExpr::Void => self.types.void,
             TypeExpr::Named(n) => self.resolve_named_type(mi, n, span, subst, report),
@@ -149,20 +150,17 @@ impl Checker<'_> {
                 self.types.error
             }
             TypeExpr::Generic { module, name, args } => {
-                let tmi = match module {
-                    Some(m) => match self.lookup_member_mod(mi, m, name) {
-                        Some(t) => t,
-                        None => { if report { self.diags.error("E102", span, format!("unknown type '{m}.{name}'")); } return self.types.error; }
-                    },
-                    None => if self.has_generic_type(mi, name) { mi } else {
-                        match self.resolve_imported_mod(mi, name, span, report, Self::has_generic_type) {
-                            Ok(Some(t)) => t,
-                            Ok(None) => self.resolve_prelude_mod(mi, name, Self::has_generic_type).unwrap_or(mi),
-                            Err(()) => return self.types.error,
-                        }
-                    },
+                let tmi = if let Some(m) = module {
+                    if let Some(t) = self.lookup_member_mod(mi, m, name) { Some(t) }
+                    else { if report { self.diags.error("E102", span, format!("unknown type '{m}.{name}'")); } return self.types.error; }
+                } else if self.has_generic_type(mi, name) { Some(mi) } else {
+                    match self.resolve_imported_mod(mi, name, span, report, Self::has_generic_type) {
+                        Ok(t) => t.or_else(|| self.resolve_prelude_mod(mi, name, Self::has_generic_type)),
+                        Err(()) => return self.types.error,
+                    }
                 };
-                let rargs: Vec<TyId> = args.iter().map(|a| self.resolve_type_impl(arena, mi, a, span, subst, report)).collect();
+                let rargs: Vec<TyId> = args.iter().map(|a| self.resolve_type_mode(arena, mi, a, span, subst, (report, recover))).collect();
+                let Some(tmi) = tmi.or_else(|| self.missing_generic_module(mi, name, args.len(), span, (report, recover))) else { return self.types.error; };
                 if self.generic_structs[tmi].contains_key(name) {
                     self.check_privacy(mi, tmi, name, span, report);
                     self.instantiate_struct(arena, tmi, name, &rargs, span, report).map_or(self.types.error, |sid| self.types.intern(Ty::Struct(sid)))
@@ -174,11 +172,11 @@ impl Checker<'_> {
                     self.types.error
                 }
             }
-            TypeExpr::Ptr { is_const, inner } => { let it = self.resolve_type_impl(arena, mi, inner, span, subst, report); self.types.ptr(*is_const, it) }
-            TypeExpr::Slice { is_const, inner } => { let it = self.resolve_type_impl(arena, mi, inner, span, subst, report); self.types.slice(*is_const, it) }
-            TypeExpr::Opt(inner) => { let it = self.resolve_type_impl(arena, mi, inner, span, subst, report); self.types.opt(it) }
+            TypeExpr::Ptr { is_const, inner } => { let it = self.resolve_type_mode(arena, mi, inner, span, subst, (report, recover)); self.types.ptr(*is_const, it) }
+            TypeExpr::Slice { is_const, inner } => { let it = self.resolve_type_mode(arena, mi, inner, span, subst, (report, recover)); self.types.slice(*is_const, it) }
+            TypeExpr::Opt(inner) => { let it = self.resolve_type_mode(arena, mi, inner, span, subst, (report, recover)); self.types.opt(it) }
             TypeExpr::Array { inner, len } => {
-                let it = self.resolve_type_impl(arena, mi, inner, span, subst, report);
+                let it = self.resolve_type_mode(arena, mi, inner, span, subst, (report, recover));
                 let n = self.resolve_array_len(arena, mi, len, span, subst, report).unwrap_or(0);
                 let esz = self.types.layout(it).size;
                 if it != self.types.error && (n > MAX_TYPE_BYTES || esz.checked_mul(n).is_none_or(|s| s > MAX_TYPE_BYTES)) {
@@ -187,15 +185,15 @@ impl Checker<'_> {
                 }
                 self.types.array(it, n)
             }
-            TypeExpr::FnPtr { params, ret } => { let ps = params.iter().map(|p| self.resolve_type_impl(arena, mi, p, span, subst, report)).collect(); let rt = ret.as_ref().map_or(self.types.void, |r| self.resolve_type_impl(arena, mi, r, span, subst, report)); self.types.fn_ptr(ps, rt) }
+            TypeExpr::FnPtr { params, ret } => { let ps = params.iter().map(|p| self.resolve_type_mode(arena, mi, p, span, subst, (report, recover))).collect(); let rt = ret.as_ref().map_or(self.types.void, |r| self.resolve_type_mode(arena, mi, r, span, subst, (report, recover))); self.types.fn_ptr(ps, rt) }
             TypeExpr::Closure { params, ret, effects, owned } => {
-                let ps = params.iter().map(|p| self.resolve_type_impl(arena, mi, p, span, subst, report)).collect();
-                let rt = ret.as_ref().map_or(self.types.void, |r| self.resolve_type_impl(arena, mi, r, span, subst, report));
+                let ps = params.iter().map(|p| self.resolve_type_mode(arena, mi, p, span, subst, (report, recover))).collect();
+                let rt = ret.as_ref().map_or(self.types.void, |r| self.resolve_type_mode(arena, mi, r, span, subst, (report, recover)));
                 let ef = self.parse_effects(effects, span, report);
                 let sig = self.types.closure(ps, rt, ef);
                 if *owned { self.erased_type(mi, sig, span, report) } else { sig }
             }
-            TypeExpr::Tuple(elems) => { let es: Vec<TyId> = elems.iter().map(|e| self.resolve_type_impl(arena, mi, e, span, subst, report)).collect(); self.intern_tuple(&es, span) }
+            TypeExpr::Tuple(elems) => { let es: Vec<TyId> = elems.iter().map(|e| self.resolve_type_mode(arena, mi, e, span, subst, (report, recover))).collect(); self.intern_tuple(&es, span) }
         }
     }
 

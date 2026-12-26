@@ -217,6 +217,45 @@ resolve_prelude(sm const *Sema, mi uint, nm str, pk uint) uint uses alloc mem:
   if t!=mi && sm.ctx.mods[t].is_std && has_sym(sm,t,nm,pk) && !hidden(sm.ctx,mi,t,nm): return t
  NO
 
+// Filename-derived aliases may contain punctuation or be keywords.
+_type_qualifier(ctx *Ctx, fi uint, alias str) bool uses alloc mem io:
+ if alias.len == 0 || !str.is_alpha(alias[0]): return false
+ for b in alias: if !str.is_alnum(b): return false
+ use tokens = lex.lex_vec(ctx, fi, alias)
+ tokens[0].kind == tok.TK_IDENT
+
+// Only explicit nongeneric signatures use the suggested type for recovery.
+pkg missing_generic_module(sm *Sema, mi uint, nm str, arity, fi, ln, col uint, rep, recover bool) uint uses alloc mem io:
+ if !rep: return NO
+ if !sm.ctx.silent:
+  chosen, hit = _generic_qualifier(sm, mi, nm, arity, fi)
+  if hit != NO:
+   msg = f"unknown generic type '{nm}', qualify as '{chosen}.{nm}'"
+   err_code(sm.ctx, "E102", fi, ln, col, sm.ctx.sp.take(&msg))
+   return if recover: hit else: NO
+ err_code(sm.ctx, "E102", fi, ln, col, join3(&sm.ctx.sp, "unknown generic type '", nm, "'"))
+ NO
+
+_generic_qualifier(sm *Sema, mi uint, nm str, arity, fi uint) (str, uint) uses alloc mem io:
+ m = sm.ctx.mods[mi]
+ hit = NO; chosen = ""; kb byte[128]
+ for i in m.imp_s..m.imp_s+m.imp_n:
+  imp = sm.ctx.imports[i]
+  tmi = resolve_imp_mod(sm, imp)
+  if tmi == NO || tmi == mi || hidden(sm.ctx, mi, tmi, nm): continue
+  k = key_mi_buf(kb, tmi, nm, &sm.ctx.sp)
+  decl = NO
+  if sid = sm.gstruct_map.get(k): decl = sm.gstructs[sid].decl_idx
+  elif eid = sm.genum_map.get(k): decl = sm.genums[eid].decl_idx
+  if decl == NO || sm.ctx.decls[decl].b != arity: continue
+  if hit != NO && hit != tmi: return ("", NO)
+  hit = tmi
+  alias = import_alias(imp)
+  if sm.lookup_mod(mi, alias) != tmi || sm.lookup_member_mod(mi, alias, nm) != tmi: continue
+  if (chosen.len == 0 || str_lt(alias, chosen)) && _type_qualifier(sm.ctx, fi, alias): chosen = alias
+ if chosen.len == 0: return ("", NO)
+ (chosen, hit)
+
 /// Resolves an unqualified non-generic user type (local -> imports -> prelude).
 /// Returns concrete `TyId`, `tys.T_ERR` on ambiguity, or `ast.NO` if not found.
 resolve_unqual_ty(sm *Sema, mi uint, nm str, fi, ln, col uint, rep bool) uint uses alloc mem io:

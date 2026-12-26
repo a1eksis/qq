@@ -12,6 +12,7 @@ def suites(c):
         ("test_fd_width_c11", c.pair),
         ("test_debuginfo", c.sh),
         ("test_linux_slab", c.sh),
+        ("test_linux_stacks", c.sh),
         ("test_rv64_traps", [*c.sh, "--proof-dir", str(c.tmp / "rv64_traps")]),
         ("test_signal", ["--qqc", c.qqc, "--selfhost-qq", c.qq]),
         ("test_signal_cgen", ["--selfhost", c.qq]),

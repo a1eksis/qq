@@ -11,8 +11,12 @@ import subprocess
 import sys
 
 ROOT = Path(__file__).resolve().parents[1]
-SOURCE = Path("tests/qq/dns_names.qq")
-EXPECTED = Counter((str(SOURCE), name) for name in (
+SOURCES = (
+    Path("tests/qq/dns_names.qq"),
+    Path("tests/qq/dns_legacy_rdata_compression.qq"),
+    Path("tests/qq/dns_minfo_compression.qq"),
+)
+EXPECTED = Counter((str(SOURCES[0]), name) for name in (
     "Compressed DNS questions share one rendered name budget",
     "Explicit DNS budget includes every repeated name and every escape",
     "DNS message length excludes the destination prefix and includes record metadata",
@@ -34,6 +38,23 @@ EXPECTED = Counter((str(SOURCE), name) for name in (
     "An SOA mailbox can reuse the primary server name in the same record",
     "RFC 5952 recommends mixed notation for IPv4-mapped AAAA values",
 ))
+EXPECTED.update((str(SOURCES[1]), name) for name in (
+    "RFC 1035 MD RDATA remains a compression target",
+    "RFC 1035 MF RDATA remains a compression target",
+    "RFC 1035 MB RDATA remains a compression target",
+    "RFC 1035 MG RDATA remains a compression target",
+    "RFC 1035 MR RDATA remains a compression target",
+    "RFC 1035 MD RDATA rejects a truncated name",
+    "RFC 1035 MF RDATA rejects a truncated name",
+    "RFC 1035 MB RDATA rejects a truncated name",
+    "RFC 1035 MG RDATA rejects a truncated name",
+    "RFC 1035 MR RDATA rejects a truncated name",
+))
+EXPECTED.update((str(SOURCES[2]), name) for name in (
+    "MINFO EMAILBX may target RMAILBX and later names may target EMAILBX",
+    "MINFO requires exactly two bounded domain names",
+    "MINFO does not expose its first name when the second has trailing bytes",
+))
 
 
 def check(compiler: Path, target: str, strict: bool, expected: Counter) -> None:
@@ -41,7 +62,7 @@ def check(compiler: Path, target: str, strict: bool, expected: Counter) -> None:
                "-t", target]
     if strict:
         command.append("--strict-borrows")
-    command.append(str(SOURCE))
+    command.extend(str(source) for source in SOURCES)
     env = dict(os.environ, QQ_STD=str(ROOT / "std"), PYTHONOPTIMIZE="0")
     try:
         result = subprocess.run(command, cwd=ROOT, env=env, capture_output=True, text=True,

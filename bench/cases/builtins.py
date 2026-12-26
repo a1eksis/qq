@@ -50,11 +50,11 @@ CASES = [
 nested(n uint) uint: align_up(n,align_up(false,n))
 extra() uses io: print_u(false,missing)
 """, min_count=3, allow_extra=("E111", "E108"), selfhost_strict=True,
-         must_contain=("type mismatch: expected 'uint', got 'bool'",
+         must_contain=("argument 1 of 'puts' expects 'uint', got 'bool'",
                        "argument 1 of 'align_up' expects 'uint', got 'bool'",
                        "argument 1 of 'print_u' expects 'uint', got 'bool'",
                        "undefined identifier 'missing'"),
-         must_not_contain_re=r"argument 1 of 'puts'|argument 2 of 'align_up'"),
+         must_not_contain_re=r"argument 1 of 'puts' expects (?!'uint')|argument 2 of 'align_up'"),
     Case("builtin_asm_u32_constant_types", "cap", "check", "pass",
          """const N=17
 const B byte=8

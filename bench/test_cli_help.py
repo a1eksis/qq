@@ -28,9 +28,16 @@ def check_help(qq, work, *, seed=False):
         assert run(*args).stdout == top
     unknown = run("__unknown_command__", status=2)
     assert b"unknown" in unknown.stderr and top in unknown.stderr
+    api_hint = b"Use qq doc --compact <module...>.\n"
+    prefix = b"qqc: unknown subcommand" if seed else b"qq: unknown command"
+    retired = prefix + b" 'api'. " + api_hint
+    for args in [("api", "std/fs", "std/http"), ("api", "--help"), ("api", "--", "--help")]:
+        assert run(*args, status=2).stderr == retired
     if seed:
-        assert b"unknown subcommand 'api'" in run("api", "std/fs", status=2).stderr
+        assert run("help", "api").stdout == api_hint
+        assert run("help", "__unknown_command__").stdout == top
         return
+    assert run("help", "api", status=2).stderr == retired
     commands = ("build run test t d check c sigs s explain sym find std impact refs context x "
                 "map m verify v ownership cost safety audit doc fmt view init serve lsp update get "
                 "add rm sync tidy list pkg-verify cache info vendor why version guide bench "

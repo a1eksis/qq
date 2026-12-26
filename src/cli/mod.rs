@@ -56,11 +56,11 @@ pub fn main() -> i32 {
 
 fn dispatch(stdout: &mut Output) -> i32 {
     let args: Vec<String> = env::args().skip(1).collect();
-    if args.is_empty() || matches!(args[0].as_str(), "-h" | "--help" | "help") {
-        print_usage(Some(stdout));
-        return 0;
-    }
-    match args[0].as_str() {
+    let api_hint = "Use qq doc --compact <module...>.";
+    match args.first().map_or("-h", String::as_str) {
+        "help" if args.get(1).is_some_and(|topic| topic == "api") => { stdout.print(format_args!("{api_hint}\n")); 0 }
+        "-h" | "--help" | "help" => { print_usage(Some(stdout)); 0 }
+        "api" => { eprintln!("qqc: unknown subcommand 'api'. {api_hint}"); 2 }
         "-V" | "--version" | "version" => { stdout.print(format_args!("qq {VERSION}\n")); 0 }
         "init" => project::cmd_init(&args[1..], stdout),
         "check" => query::cmd_check(&args[1..], stdout),

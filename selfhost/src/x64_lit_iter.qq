@@ -1,0 +1,43 @@
+import ast.*; import x64_asm.*; import x64_gen.*
+
+// An expression block can hide another loop and multiply the code size.
+_small_body(sm *tys.Sema, s, n uint, count *uint) bool:
+ for i..n:
+  if *count >= 24: return false
+  *count += 1
+  st = sm.ctx.stmts[sm.ctx.ids[s + i]]
+  if st.kind == SK_IF:
+   d = sm.ctx.ifs[st.a]
+   if x64_reg.has_blk_expr(sm, d.cond) || !_small_body(sm, d.th_s, d.th_n, count) || !_small_body(sm, d.eb_s, d.eb_n, count): return false
+   for j..d.el_n:
+    el = sm.ctx.elifs[d.el_s + j]
+    if x64_reg.has_blk_expr(sm, el.cond) || !_small_body(sm, el.b_s, el.b_n, count): return false
+  elif st.kind == SK_ASSIGN:
+   if x64_reg.has_blk_expr(sm, st.a) || x64_reg.has_blk_expr(sm, st.c): return false
+  elif st.kind == SK_DECL:
+   if x64_reg.has_blk_expr(sm, st.b): return false
+  elif st.kind == SK_GUARD:
+   if x64_reg.has_blk_expr(sm, st.a) || (st.b == GK_RETURN && x64_reg.has_blk_expr(sm, st.c)): return false
+  elif st.kind in SK_EXPR,SK_INCDEC:
+   if x64_reg.has_blk_expr(sm, st.a): return false
+  elif !(st.kind in SK_BREAK,SK_CONT): return false
+ true
+
+// The array has already been captured. Each copy loads from the snapshot,
+// so a body that changes an input cannot change a later item.
+pkg try_emit(g *XGen, st Stmt, si tys.StmtInfo, slot uint) bool uses alloc mem:
+ if !g.release || st.flag || st.b != NO || st.d > 12: return false
+ sm = g.sm; x = sm.ctx.exprs[st.a]; ty = si.var_ty
+ if x.kind != EK_ARRAY || !(1 <= x.b <= 4) || x.b != sm.tys[sm.einfo[st.a].ty].b || !is_scalar(sm, ty): return false
+ if g.cur_fn == NO || drop_plan.loc_drop(sm, g.cur_fn, si.var_id).kind != drop_plan.DROP_NONE: return false
+ count = 0; if !_small_body(sm, st.c, st.d, &count): return false
+ esz = sm.ty_size(ty); if !(esz in 1,2,4,8): return false
+ vr = g.loc_reg[si.var_id]; rd = if vr != 0: vr else: RAX
+ x64_stmt.push_loop(g)
+ for j..x.b:
+  ld_fp_scalar(g, rd, slot - j * esz, ty)
+  if vr == 0: st_loc(g, rd, si.var_id, ty)
+  x64_stmt.emit_block(g, st.c, st.d)
+  x64_stmt.patch_cont(g)
+ x64_stmt.pop_loop(g)
+ true

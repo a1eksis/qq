@@ -7,17 +7,11 @@ pub(super) const TEMP_VIEW: &str = "cannot keep a view of a temporary owner (bin
 impl Checker<'_> {
     /// True iff `ty` is `std/str.Buf`, `*str.Buf`, or `const *str.Buf`.
     pub(crate) fn is_str_buf_ty(&self, ty: TyId) -> bool {
-        ty != NO_TY
-            && self
-                .vec_buf_elem(ty)
-                .is_some_and(|(sid, _, elem)| elem == self.types.u8_ && self.is_str_buf(sid))
+        ty != NO_TY && self.vec_buf_elem(ty).is_some_and(|(sid, _, elem)| elem == self.types.u8_ && self.is_str_buf(sid))
     }
-
     /// True iff `ty` is a byte view (`str`, `bytes`, `[]byte`, `const []byte`) or `str.Buf` / `*str.Buf`.
     pub(crate) fn is_byte_cmp_ty(&self, ty: TyId) -> bool {
-        ty != NO_TY
-            && ((self.types.is_slice_like(ty) && self.types.elem_ty(ty) == Some(self.types.u8_))
-                || self.is_str_buf_ty(ty))
+        ty != NO_TY && ((self.types.is_slice_like(ty) && self.types.elem_ty(ty) == Some(self.types.u8_)) || self.is_str_buf_ty(ty))
     }
 
     /// True iff `id` in return position is an implicit owner-to-view borrow (not moved out).
@@ -315,23 +309,8 @@ impl Checker<'_> {
 
     /// Keep the temporary owner of an implicit view or explicit slice until dispatch.
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn plan_owner_view(
-        &mut self,
-        arena: &Arena,
-        sc: &SCtx,
-        sum: &SafetySummaries,
-        call: ExprId,
-        ai: usize,
-        (source, arg): (ExprId, ExprId),
-        pt: TyId,
-        writable: bool,
-    ) {
-        if sc.auto.caller.is_none() || !(writable || self.owner_view(source, pt)) {
-            return;
-        }
-        if !sum.is_owning_expr(&self.types, &self.expr_ty, arg) {
-            return;
-        }
+    pub(super) fn plan_owner_view(&mut self, arena: &Arena, sc: &SCtx, sum: &SafetySummaries, call: ExprId, ai: usize, (source, arg): (ExprId, ExprId), pt: TyId, writable: bool) {
+        if sc.auto.caller.is_none() || !(writable || self.owner_view(source, pt)) || !sum.is_owning_expr(&self.types, &self.expr_ty, arg) { return; }
         let ty = self.expr_ty[arg.0 as usize];
         if !self.fresh_base(arena, arg, ty != NO_TY && self.vec_buf_elem(ty).is_some(), sum) && !self.fresh_buf_method(sum, arg) {
             return;
@@ -378,9 +357,60 @@ impl Checker<'_> {
         } else { self.drop_temp(arena, sc, arg, sc.in_trust, super::implicit::Temp::Pending); }
     }
 
+    fn has_cmp_view(&self, ty: TyId, depth: u8) -> bool {
+        if ty == NO_TY || ty == self.types.error || depth > 32 { return false; }
+        match *self.types.get(ty) {
+            Ty::Str | Ty::Bytes | Ty::Slice { .. } => true,
+            Ty::Opt(i) | Ty::Array { inner: i, .. } => self.has_cmp_view(i, depth + 1),
+            Ty::Struct(sid) => self.types.structs[sid.0 as usize].fields.iter().any(|f| self.has_cmp_view(f.ty, depth + 1)),
+            _ => false,
+        }
+    }
+    pub(super) fn cmp_reads_view(&self, lhs: ExprId, rhs: ExprId) -> bool {
+        let (lt, rt) = (self.expr_ty[lhs.0 as usize], self.expr_ty[rhs.0 as usize]);
+        lt != NO_TY && (self.has_cmp_view(lt, 0) || (rt != NO_TY && self.is_str_cmp(lt, rt)))
+    }
+    pub(super) fn pin_cmp_view(&self, arena: &Arena, lhs: ExprId, reads: bool, sum: &SafetySummaries, sc: &SCtx, st: &mut State) -> Option<(VarId, Option<VarId>)> {
+        if !reads || st.diverged { return None; }
+        let lt = self.expr_ty[lhs.0 as usize];
+        let own = self.binding_owners(arena, lhs, if self.is_str_buf_ty(lt) { self.types.str_ } else { NO_TY }, sum, sc, st);
+        if own.0.is_empty() && own.1.is_empty() { return None; }
+        let mut sent = super::safety_defer::RET_SENTINEL - 65536;
+        while st.borrows.contains_key(&sent) || st.arena_borrows.contains_key(&sent) { sent -= 1; }
+        st.invalidated.remove(&sent);
+        let froot = (own.0.len() == 1 && own.1.is_empty()).then(|| {
+            let root = *own.0.iter().next().unwrap();
+            let f = self.view_slot(arena, lhs, root, sum, sc, st)
+                .or_else(|| self.is_str_buf_ty(lt).then(|| self.index_slot(arena, lhs, sc, st, false).and_then(|(v, f)| (v == root).then_some(f))).flatten())?;
+            st.fields.insert((sent, root), f);
+            if root < 64 && super::safety_field::param_vec(f) { st.param_roots |= 1 << root; st.param_views |= 1 << root; }
+            Some(root)
+        }).flatten();
+        if !own.0.is_empty() { st.borrows.insert(sent, own.0); }
+        if !own.1.is_empty() { st.arena_borrows.insert(sent, own.1); }
+        st.const_views.insert(sent);
+        Some((sent, froot))
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn check_cmp_view(&mut self, arena: &Arena, id: ExprId, lhs: ExprId, (sent, froot): (VarId, Option<VarId>), report: bool, unpin: bool, sc: &mut SCtx, st: &mut State) {
+        if report && !st.diverged && let Some(Invalidation { reported, mutation, .. }) = st.invalidated.get(&sent).copied() {
+            let msg = format!("compared view invalidated by mutation of '{}'", sc.name_of(reported));
+            let view = (!self.is_str_buf_ty(self.expr_ty[lhs.0 as usize]) && self.is_local_expr(lhs)).then(|| match arena.get_expr(lhs).0 {
+                Expr::Ident(n) => sc.lookup(n).map(|v| (arena, v)), _ => None,
+            }).flatten();
+            self.emit_e130(sc, id.0, arena.get_expr(lhs).1, msg, mutation, view);
+        }
+        if unpin {
+            st.invalidated.remove(&sent); st.borrows.remove(&sent); st.arena_borrows.remove(&sent); st.const_views.remove(&sent);
+            if let Some(root) = froot { st.fields.remove(&(sent, root)); }
+        }
+    }
     /// Evaluate lazy `x in [...]` items, moving pending temporary byte owners into their cleanup slots.
-    pub(super) fn lazy_in_items(&mut self, arena: &Arena, val: ExprId, items: &[ExprId], sum: &SafetySummaries, sc: &mut SCtx, st: &mut State) {
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn lazy_in_items(&mut self, arena: &Arena, id: ExprId, val: ExprId, items: &[ExprId], sum: &SafetySummaries, sc: &mut SCtx, st: &mut State) {
         let guard = self.byte_cleanup(arena, val).and_then(|v| self.pending_receiver(sc, v, sum));
+        let reads = items.iter().any(|&it| self.cmp_reads_view(val, it));
+        let pin = self.pin_cmp_view(arena, val, reads, sum, sc, st);
         let mut skipped = None;
         for (i, &it) in items.iter().enumerate() {
             let d = self.receiver_dest(it, sum);
@@ -388,27 +418,23 @@ impl Checker<'_> {
                 State::merge_into(&mut skipped, st.clone());
             }
             self.safety_expr(arena, it, sum, sc, st, d);
+            if let Some(p) = pin { self.check_cmp_view(arena, id, val, p, true, false, sc, st); }
             if let Some(v) = self.byte_cleanup(arena, it) { self.invalidate_temp(arena, v, sum, sc, st); }
         }
         if let Some(prev) = skipped {
             if st.diverged { *st = prev; } else { st.union_from(&prev); }
         }
+        if let Some(p) = pin { self.check_cmp_view(arena, id, val, p, false, true, sc, st); }
         self.finish_receiver(arena, guard, sum, sc, st);
     }
 
     /// Run `safety_if`/`safety_match`/`safety_block` for value-producing control expressions,
     /// propagating any slice/str arm view target type so coerced `Buf`/`Vec` arms stay borrowed.
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn safety_block_expr(
-        &mut self, arena: &Arena, id: ExprId, sum: &SafetySummaries, sc: &mut SCtx, st: &mut State, dest: Dest,
-    ) -> Option<bool> {
+    pub(super) fn safety_block_expr(&mut self, arena: &Arena, id: ExprId, sum: &SafetySummaries, sc: &mut SCtx, st: &mut State, dest: Dest) -> Option<bool> {
         let ety = self.expr_ty[id.0 as usize];
         let prev = sc.arm_view_ty;
-        sc.arm_view_ty = if dest != Dest::Return && ety != NO_TY && self.types.is_slice_like(self.types.unwrap_opts(ety)) {
-            ety
-        } else {
-            NO_TY
-        };
+        sc.arm_view_ty = if dest != Dest::Return && ety != NO_TY && self.types.is_slice_like(self.types.unwrap_opts(ety)) { ety } else { NO_TY };
         let res = match arena.get_expr(id).0 {
             Expr::IfExpr { cond_bind, cond, then_body, elifs, else_body } => Some(self.safety_if(
                 arena, &super::stmt::IfParts { cond_bind, cond: *cond, then_body, elifs, else_body }, sum, sc, st, dest,
@@ -428,22 +454,16 @@ impl Checker<'_> {
 
     /// Evaluate a tail `Stmt::Expr(e)` inside a block, handling implicit `Buf`/`Vec` arm view coercion.
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn safety_tail_expr(
-        &mut self, arena: &Arena, e: ExprId, sum: &SafetySummaries, sc: &mut SCtx, st: &mut State, dest: Dest,
-    ) -> bool {
+    pub(super) fn safety_tail_expr(&mut self, arena: &Arena, e: ExprId, sum: &SafetySummaries, sc: &mut SCtx, st: &mut State, dest: Dest) -> bool {
         let vt = sc.arm_view_ty;
         let active_vt = vt != NO_TY && !dest.discards() && dest != Dest::Return;
         let arm_view = active_vt && self.owner_view(e, vt);
-        if arm_view {
-            self.check_temp_owner_view(arena, e, vt, sum, sc);
-        }
+        if arm_view { self.check_temp_owner_view(arena, e, vt, sum, sc); }
         let borrowed = arm_view || (active_vt && self.is_borrowed_view(e, vt));
         sc.arm_view_ty = NO_TY;
         let r = self.safety_expr(arena, e, sum, sc, st, if borrowed { Dest::Read } else { dest });
         sc.arm_view_ty = vt;
-        if dest == Dest::Return && !st.diverged
-            && !matches!(arena.get_expr(e).0, Expr::IfExpr { .. } | Expr::MatchExpr { .. } | Expr::Trust { .. })
-        {
+        if dest == Dest::Return && !st.diverged && !matches!(arena.get_expr(e).0, Expr::IfExpr { .. } | Expr::MatchExpr { .. } | Expr::Trust { .. }) {
             sc.ret_snap = self.capture_ret_snap(arena, e, sum, sc, st);
         }
         if active_vt { self.stored_escape(arena, e, vt, r, sum, sc, st) } else { r }
@@ -451,9 +471,7 @@ impl Checker<'_> {
 
     /// Snapshot arm tail owners (including coerced `Buf`/`Vec` arm views) before leaving block scope.
     pub(super) fn snapshot_arm_owners(&self, arena: &Arena, stmts: &[StmtId], vt: TyId, sum: &SafetySummaries, sc: &mut SCtx, st: &State) {
-        if let Some(&s) = stmts.last() && let Stmt::Expr(e) = arena.get_stmt(s).0
-            && (self.is_escape_expr_ty(*e) || self.owner_view(*e, vt))
-        {
+        if let Some(&s) = stmts.last() && let Stmt::Expr(e) = arena.get_stmt(s).0 && (self.is_escape_expr_ty(*e) || self.owner_view(*e, vt)) {
             let own = self.binding_owners(arena, *e, vt, sum, sc, st);
             self.save_tail_owners(arena, *e, own, sum, sc, st);
         }
@@ -461,10 +479,7 @@ impl Checker<'_> {
 
     /// True iff a comparison `a == b` / `a != b` compares byte slices or `str.Buf` values (pointer == pointer keeps pointer identity).
     pub(crate) fn is_str_cmp(&self, lt: TyId, rt: TyId) -> bool {
-        if matches!(self.types.get(lt), Ty::Ptr { .. }) && matches!(self.types.get(rt), Ty::Ptr { .. }) {
-            return false;
-        }
-        (self.types.is_slice_like(lt) || self.is_str_buf_ty(lt))
-            && (self.types.is_slice_like(rt) || self.is_str_buf_ty(rt))
+        if matches!(self.types.get(lt), Ty::Ptr { .. }) && matches!(self.types.get(rt), Ty::Ptr { .. }) { return false; }
+        (self.types.is_slice_like(lt) || self.is_str_buf_ty(lt)) && (self.types.is_slice_like(rt) || self.is_str_buf_ty(rt))
     }
 }

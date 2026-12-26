@@ -264,17 +264,76 @@ _byte_cleanup(sc *SCtx,id uint,later bool) uint uses alloc mem:
  owner=_byte_owner(sc.sm,id)
  if drop_projection.pending_view(sc,owner,later)==0: NO else: owner
 
+_has_cmp_view(sm *Sema, ty, depth uint) bool:
+ if ty == NO || ty == T_ERR || ty >= sm.tys.len || depth > 32: return false
+ t = sm.tys[ty]; k = t.kind
+ if k in K_STR, K_BYTES, K_SLICE: return true
+ if k in K_OPT, K_ARRAY: return _has_cmp_view(sm, t.a, depth + 1)
+ if k == K_STRUCT:
+  si = sm.structs[t.a]
+  for i..si.f_n:
+   if _has_cmp_view(sm, sm.sfields[si.f_s + i].ty, depth + 1): return true
+ false
+
+_cmp_sent_used(st *State, sent uint) bool:
+ for e in st.borrows: if e.src == sent: return true
+ for e in st.arena: if e.src == sent: return true
+ false
+
+_pin_cmp_view(sc *SCtx, lhs uint, reads bool, st *State) (uint, byte) uses alloc:
+ if !reads || st.diverged: return (NO, 0)
+ sm = sc.sm; lt = sm.einfo[lhs].ty; is_buf = is_str_buf_ty(sm, lt)
+ use own = safety_borrow.expr_owners(sc, lhs, st, is_buf)
+ if own.b.len == 0 && own.a.len == 0: return (NO, 0)
+ sent = st.flags.len + sc.cleanups.len + 64
+ while _cmp_sent_used(st, sent): sent++
+ if sent < st.inv_own.len: st.inv_own[sent].own = NO
+ field = 0
+ if own.b.len == 1 && own.a.len == 0:
+  field = safety_field.borrow(sc, st, lhs, own.b[0])
+  if field == 0 && is_buf:
+   r, f = safety_index.index_slot(sc, st, lhs)
+   if r == own.b[0]: field = f
+  if safety_rows.param_vec(field):
+   bit = safety_rows.param_bit(sc, own.b[0])
+   st.param_roots |= bit; st.param_views |= bit
+ for o in own.b: st.borrows.push(BEdge{src=sent own=o field=field})
+ for o in own.a: st.arena.push(BEdge{src=sent own=o})
+ while sc.const_views.len <= sent: sc.const_views.push(0)
+ prev_cv = sc.const_views[sent]
+ sc.const_views[sent] = 1
+ (sent, prev_cv)
+
+_check_cmp_view(sc *SCtx, id, lhs, sent uint, prev_cv byte, report, unpin bool, st *State) uses alloc mem io:
+ if sent == NO: return
+ if report && !st.diverged && sent < st.inv_own.len && st.inv_own[sent].own != NO:
+  inv = st.inv_own[sent]; ex = sc.sm.ctx.exprs[lhs]
+  msg = f"compared view invalidated by mutation of '{lname(sc, inv.reported)}'"
+  view = if !is_str_buf_ty(sc.sm, sc.sm.einfo[lhs].ty) && ex.kind == EK_IDENT && safety_util.is_local_expr(sc.sm, lhs): sc.sm.einfo[lhs].r1 else: NO
+  emit_e130(sc, id, ex.file, ex.line, ex.col, sc.sm.ctx.sp.take(&msg), inv.mutation, view)
+ if unpin:
+  if sent < st.inv_own.len: st.inv_own[sent].own = NO
+  state_clear_edges(&st.borrows, sent); state_clear_edges(&st.arena, sent)
+  if sent < sc.const_views.len: sc.const_views[sent] = prev_cv
+
 /// Evaluate lazy `x in [...]` items, moving pending temporary byte owners into their cleanup slots.
-lazy_in_items(sc *SCtx, val, it_s, it_n uint, st *State) uses alloc mem io:
- ctx = sc.sm.ctx
+lazy_in_items(sc *SCtx, id, val, it_s, it_n uint, st *State) uses alloc mem io:
+ sm = sc.sm; ctx = sm.ctx; vt = sm.einfo[val].ty
+ reads = _has_cmp_view(sm, vt, 0)
+ if !reads && is_str_buf_ty(sm, vt):
+  for i..it_n:
+   if is_str_cmp(sm, vt, sm.einfo[ctx.ids[it_s + i]].ty) { reads = true; break }
+ sent, pcv = _pin_cmp_view(sc, val, reads, st)
  cm=sc.cleanups.len; left=_byte_cleanup(sc,val,true)
  for i..it_n:
   it = ctx.ids[it_s + i]
   d = drop_projection.receiver_dest(sc, it)
   if i == 0: _ = safety_expr.safety_expr(sc, it, st, d)
   else: _ = safety_expr.lazy_expr(sc, it, st, d)
+  _check_cmp_view(sc, id, val, sent, pcv, true, false, st)
   item=_byte_cleanup(sc,it,false)
   if item!=NO: drop_live.invalidate_temp(sc,st,item)
+ _check_cmp_view(sc, id, val, sent, pcv, false, true, st)
  sc.cleanups.len=cm
  if left!=NO: drop_live.invalidate_temp(sc,st,left)
 
@@ -286,7 +345,7 @@ safety_view_item(sc *SCtx, item, dst uint, st *State, later bool) bool uses allo
 
 /// Evaluate a binary expression with D1 `Buf == str` pending-temp planning.
 safety_binary(sc *SCtx, id, op, eb, ec uint, st *State) bool uses alloc mem io:
- ctx = sc.sm.ctx
+ sm = sc.sm; ctx = sm.ctx
  cmp=op in BO_EQ,BO_NE
  if cmp: plan_cmp_views(sc, id, eb, ec)
  d = if is_cmp(op) && agg_eq.presence(ctx, eb, ec): drop_live.DEST_STMT else: drop_live.DEST_READ
@@ -294,11 +353,14 @@ safety_binary(sc *SCtx, id, op, eb, ec uint, st *State) bool uses alloc mem io:
  le = if ctx.exprs[eb].kind > EK_NONE: safety_expr.safety_expr(sc, eb, st, ld) else: false
  cm=sc.cleanups.len
  left=if cmp: _byte_cleanup(sc,eb,true) else: NO
+ reads = cmp && d == drop_live.DEST_READ && (is_str_cmp(sm, sm.einfo[eb].ty, sm.einfo[ec].ty) || _has_cmp_view(sm, sm.einfo[eb].ty, 0))
+ sent, pcv = _pin_cmp_view(sc, eb, reads, st)
  offset = op in BO_ADD, BO_SUB
  re = false
  rd = if d == drop_live.DEST_READ: drop_projection.receiver_dest(sc, ec) else: d
- if offset && sc.sm.einfo[eb].ty != NO && sc.sm.is_ptr(sc.sm.einfo[eb].ty): re = safety.check_index_arg(sc, eb, ec, st)
+ if offset && sm.einfo[eb].ty != NO && sm.is_ptr(sm.einfo[eb].ty): re = safety.check_index_arg(sc, eb, ec, st)
  elif ctx.exprs[ec].kind > EK_NONE: re = if op in BO_LAND, BO_LOR: safety_expr.lazy_expr(sc, ec, st, rd) else: safety_expr.safety_expr(sc, ec, st, rd)
+ _check_cmp_view(sc, id, eb, sent, pcv, true, true, st)
  if cmp:
   sc.cleanups.len=cm
   right=_byte_cleanup(sc,ec,false)

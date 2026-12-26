@@ -197,10 +197,12 @@ impl Checker<'_> {
                 let d = if op.is_cmp() && arena.presence_operand(*lhs, *rhs).is_some() { Dest::Statement } else { Dest::Read };
                 let le = self.safety_expr(arena, *lhs, sum, sc, st, if d == Dest::Read { self.receiver_dest(*lhs, sum) } else { d });
                 let guard = if cmp { self.byte_cleanup(arena, *lhs).and_then(|v| self.pending_receiver(sc, v, sum)) } else { None };
+                let pin = self.pin_cmp_view(arena, *lhs, cmp && d == Dest::Read && self.cmp_reads_view(*lhs, *rhs), sum, sc, st);
                 let offset = matches!(op, BinOp::Add | BinOp::Sub);
                 let re = if offset && self.is_ty(*lhs, |t| matches!(t, Ty::Ptr { .. })) {
                     self.check_index_arg(arena, *lhs, *rhs, sum, sc, st)
                 } else { self.safety_expr(arena, *rhs, sum, sc, st, if d == Dest::Read { self.receiver_dest(*rhs, sum) } else { d }) };
+                if let Some(p) = pin { self.check_cmp_view(arena, id, *lhs, p, true, true, sc, st); }
                 if cmp && let Some(v) = self.byte_cleanup(arena, *rhs) { self.invalidate_temp(arena, v, sum, sc, st); }
                 self.finish_receiver(arena, guard, sum, sc, st);
                 offset && (le || re)
@@ -208,7 +210,7 @@ impl Checker<'_> {
             Expr::InList { val, items } => {
                 self.plan_in_list_view(arena, sc, sum, id, *val, items);
                 self.safety_expr(arena, *val, sum, sc, st, self.receiver_dest(*val, sum));
-                self.lazy_in_items(arena, *val, items, sum, sc, st); false
+                self.lazy_in_items(arena, id, *val, items, sum, sc, st); false
             }
             Expr::Catch { inner, arms, propagate } => return self.safety_catch(arena, id, *inner, arms, *propagate, span, sum, sc, st, dest),
             Expr::Lambda { .. } => self.safety_lambda(arena, id, span, sum, sc, st),

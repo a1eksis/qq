@@ -142,6 +142,8 @@ def _check_locked(c, root, qq, env):
     manifest.write_text(live)
     subprocess.run([qq, "sync"], cwd=root, env=env, check=True, stdout=subprocess.DEVNULL, timeout=10)
     cached, = Path(env["QQ_CACHE"]).glob("sha256/*/lib.qq")
+    # Definitions in the on-disk cache use canonical paths.
+    cached = cached.resolve()
     uri = (root / "main.qq").as_uri()
     text = "import a\nimport b\nmain(): _=a.value()+b.value()\n"
     assert not c.edit("Open", text, 1, uri)

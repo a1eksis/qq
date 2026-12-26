@@ -149,35 +149,39 @@ compile_split(sp *Pool, c_src, stage_dir, link_out, oflag str, is_mac, is_win, n
  init_pos = str.rfind(c_src, init_pat) else return 0
  if init_pos <= argc_pos + argc_pat.len: return 0
 
- use hdr = str.buf_with_cap(131072)
- use u0_pre = str.buf_with_cap(4096)
  use fn_s = vec.with_cap<uint>(512)
  use fn_e = vec.with_cap<uint>(512)
-
- hdr.push(c_src[..argc_pos + 1])
- hdr.push("extern int qq_argc; extern char **qq_argv;\n")
- u0_pre.push("int qq_argc; char **qq_argv;\n")
-
+ use fn_id = vec.new<uint>()
  pos = argc_pos + argc_pat.len
- defs_start = ast.NO
- while pos < init_pos + 1:
-  le = _line_end(c_src, pos)
-  if _fn_line_id(c_src[pos..le], true) != ast.NO { defs_start = pos; break }
-  pos = le
- if defs_start == ast.NO: return 0
-
- use fn_id = vec.with_cap<uint>(512)
- pos = defs_start; defs_end = init_pos + 1; max_id = 0
+ defs_end = init_pos + 1
+ prefix = "\nstatic "
+ max_id = 0
  while pos < defs_end:
+  // Include the preceding newline and bound each search to a small window.
+  stop = defs_end - pos; stop min=4096; stop += pos
+  if next = str.find(c_src[pos - 1..stop], prefix): pos += next
+  else:
+   if stop == defs_end: break
+   // Resume at the first newline that could start a prefix crossing stop.
+   pos = _line_end(c_src, stop - (prefix.len - 1))
+   continue
   le = _line_end(c_src, pos)
   fid = _fn_line_id(c_src[pos..le], true)
   if fid != ast.NO:
    if fn_s.len > 0: fn_e.push(pos)
+   else: fn_id.reserve(512)
    fn_s.push(pos); fn_id.push(fid)
    if fid > max_id: max_id = fid
   pos = le
  if fn_s.len < 16: return 0
+ defs_start = fn_s[0]
  fn_e.push(defs_end)
+
+ use hdr = str.buf_with_cap(131072)
+ use u0_pre = str.buf_with_cap(4096)
+ hdr.push(c_src[..argc_pos + 1])
+ hdr.push("extern int qq_argc; extern char **qq_argv;\n")
+ u0_pre.push("int qq_argc; char **qq_argv;\n")
 
  // Promote tiny functions without `qqit_` refs to `static inline` in `qq_common.h`
  // so cross-TU hot helpers (`vec.clear`, `v_top`, `swar_eq`, etc.) inline freely.

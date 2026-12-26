@@ -300,8 +300,9 @@ impl<'a> Walker<'a> {
                 if moved { keep = val; }
                 self.stmt_op(sid, control::binding(p, source, moved));
             }
-        } else if self.uninit(ty) { self.stmt_op(sid, op(SC_UNINIT).data(p, SC_NO, p)); }
-        else if self.facts.owns(ty) { self.stmt_op(sid, op(SC_UNINIT).data(p, SC_NO, p).flag(true)); }
+        } else {
+            self.empty_binding(sid, ty, p);
+        }
         self.check_send(sid, p, ty);
         keep
     }

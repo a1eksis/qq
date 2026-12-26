@@ -20,6 +20,17 @@ pub(super) fn binding(dst: u32, src: u32, moving: bool) -> ScfgOp {
 }
 
 impl<'a> Walker<'a> {
+    pub(super) fn empty_binding(&mut self, sid: StmtId, ty: TyId, p: u32) {
+        if self.uninit(ty) {
+            self.stmt_op(sid, op(SC_UNINIT).data(p, SC_NO, p));
+        } else if self.facts.owns(ty) {
+            self.stmt_op(sid, op(SC_UNINIT).data(p, SC_NO, p).flag(true));
+        } else if self.block != self.cfg.entry && self.facts.escape(ty) && matches!(self.c.types.get(ty), Ty::Array { .. }) {
+            // A repeated declaration starts with no loans from the previous iteration.
+            self.stmt_op(sid, op(SC_UNINIT).data(SC_NO, SC_NO, p).flag(true));
+        }
+    }
+
     // Local numbers are unique within the function, including shadowed bindings.
     pub(in crate::check::scfg) fn borrowed_payload(&self, place: u32) -> u8 {
         let Some(p) = self.cfg.places.get(place as usize) else { return 0 };

@@ -146,6 +146,22 @@ f():
     ):
         yield "array_" + name, copy + f" {storage}\n copy({args})\n", expected
 
+    # A new array starts empty on each iteration. Views copied outside the array stay live.
+    views = """put(msg str,out []str): out[0]=msg
+read():
+ src byte[1]
+"""
+    fill = "  put(src as str,a[..])\n"
+    loop = views + " for i..2:\n  a str[1]\n" + fill
+    read = "  _=a[0].len\n"
+    write = "  src[0]=1\n"
+    yield "empty_view_fresh", loop + read + write, []
+    yield "empty_view_stale", loop + write + read, [("E130", (8, 5), (6, 7), (7, 3))]
+    outer = views + " a str[1]\n" + fill[1:] + " for i..2:\n"
+    yield "empty_view_outer", outer + read + write, [("E130", (7, 5), (5, 6), (8, 3))]
+    saved = views + " v=\"\"\n for i..2:\n  a str[1]\n  if i>0: _=v.len\n"
+    yield "empty_view_saved", saved + fill + "  v=a[0]\n" + write, [("E130", (7, 13), (8, 7), (10, 3))]
+
     # A pointer slot is local even when the record it addresses is allocated.
     job = """struct Job: result uint
 struct Ticket: box *byte, result *uint

@@ -1,6 +1,6 @@
 /// Shared lowering state, place helpers, and cleanup utilities for Safety CFG lowering.
 import ast.*; import tys.*; import scfg_ir.*; import sigs; import safety_flags
-import std/vec; import drop_plan; import owned
+import std/vec; import drop_plan; import owned; import scfg_sum_util
 
 pkg struct DeferEntry: s, n, stmt uint
 pkg struct LoopEntry: brk, cont, defer_mark, local_mark uint
@@ -252,6 +252,15 @@ pkg close_target(w *LowerWalk, eid, arg_s, cal uint) uint uses alloc:
 
 // SC_COPY.place is an additional read. A fresh binding has no previous value to read.
 pkg binding_place(dst uint, moving bool) uint: if moving: dst else: NO
+
+pkg empty_binding(w *LowerWalk, sid,ty,p uint) uses alloc:
+ if safety_flags.is_uninit_ty(w.sm,ty):
+  stmt_op(w,SC_UNINIT,0,sid,p,NO,p,0,0,0,0)
+ elif is_owns_ty(w.sm,ty):
+  stmt_op(w,SC_UNINIT,0,sid,p,NO,p,0,0,0,1)
+ elif w.block!=w.cfg.entry && scfg_sum_util.is_view_ty(w.sm,ty) && w.sm.tys[ty].kind==K_ARRAY:
+  // A repeated declaration starts with no loans from the previous iteration.
+  stmt_op(w,SC_UNINIT,0,sid,NO,NO,p,0,0,0,1)
 
 _record_payload(w *LowerWalk, vid, ty uint, readonly bool) byte uses alloc:
  usage=if readonly: SC_CONST_PAYLOAD else: SC_ENUM_PAYLOAD

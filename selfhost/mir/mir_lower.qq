@@ -167,6 +167,7 @@ _expr(sm const *Sema,w *Walk,id uint) uint uses alloc:
   if !binary(ex.a): return ABSENT
   x,y=_pair(sm,w,ex.b,ex.c)
   return _bin(w,ex.a,x,y)
+ if ex.kind==EK_CHAINED: return _choose(sm,w,id,NO,NO)
  if ex.kind==EK_IF: return _conditional(sm,w,sm.ctx.ifs[ex.a])
  if ex.kind==EK_MATCH: return _match(sm,w,ex.a,ex.b,ex.c)
  if ex.kind==EK_FIELD && info.rk==RK_FIELD && w.owner.ty!=0:
@@ -183,12 +184,43 @@ _expr(sm const *Sema,w *Walk,id uint) uint uses alloc:
    if x!=ABSENT && y!=ABSENT: return w.m.add(Inst{op=INDEX ty=NUM =x =y})
  ABSENT
 
+// The checker can keep small unsigned literals narrow inside a chain.
+_chain_operand(sm const *Sema,w *Walk,id uint) uint uses alloc:
+ e=sm.ctx.exprs[id]
+ if e.kind==EK_INT && (sm.einfo[id].ty in T_U8,T_U16,T_U32): return w.m.lit(e.ival)
+ _expr(sm,w,id)
+
+// The right operand becomes the next left operand only on success.
+// Keep it in a temporary local across any control flow in the next operand.
+_chain(sm const *Sema,w *Walk,saved const []uint,ex Expr,taken,missed *uint) bool uses alloc:
+ if ex.d<2 || ex.b!=ex.d+1: return false
+ first=_chain_operand(sm,w,sm.ctx.ids[ex.a])
+ if first==ABSENT || w.m.code[first].ty!=NUM: return false
+ pos=w.locals.len; w.locals.push(first)
+ use next_scope=vec.from(w.locals[..])
+ for i..ex.d:
+  op=sm.ctx.ids[ex.c+i]
+  right=_chain_operand(sm,w,sm.ctx.ids[ex.a+i+1])
+  if !is_cmp(op) || right==ABSENT || w.m.code[right].ty!=NUM: return false
+  cmp=_bin(w,op,w.locals[pos],right)
+  if i+1==ex.d:
+   w.locals.truncate(pos)
+   w.branch(cmp,saved,taken,missed)
+  else:
+   w.locals[pos]=right
+   next=ABSENT
+   w.fork(cmp,next_scope[..],saved,&next,missed)
+   w.resolve(next,w.m.blocks.len)
+   _=w.enter(next_scope[..])
+ true
+
 // Branch directly to the selected continuation. Only a value context
 // needs to materialize the boolean and merge it into a block parameter.
 _condition(sm const *Sema,w *Walk,saved const []uint,id uint,taken,missed *uint) bool uses alloc:
  if id==NO || id>=sm.einfo.len || sm.einfo[id].fallible || sm.einfo[id].ty!=T_BOOL: return false
  ex=sm.ctx.exprs[id]
  if ex.kind==EK_UNARY && ex.a==UO_NOT: return _condition(sm,w,saved,ex.b,missed,taken)
+ if ex.kind==EK_CHAINED: return _chain(sm,w,saved,ex,taken,missed)
  if ex.kind==EK_BINARY && (ex.a in BO_LAND,BO_LOR):
   next=ABSENT
   if ex.a==BO_LAND:

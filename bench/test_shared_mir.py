@@ -142,6 +142,16 @@ inline_mix(a,b uint,take bool) uint:
 inline_order(s str,i,d uint,take bool) uint:
  keep=70+i
  keep+inline_mix(b=i/d,a=s[i] as uint,take=if i==1: take else: !take)+i+(s[0] as uint)
+
+chain_value(s str,lo,i,d uint) bool: lo<=i<(if lo==0: s[i] as uint else: 100/d)<=128
+
+chain_guard(s str,lo,i,d uint) uint:
+ if !(lo<=i<s.len): return 333
+ if d>=(s[i] as uint)>0: return 200
+ i+s.len
+
+is_xml_char(cp uint) bool:
+ cp==0x9||cp==0xa||cp==0xd||(0x20 <=cp <=0xd7ff)||(0xe000 <=cp <=0xfffd)||(0x10000 <=cp <=0x10ffff)
 """
 
 
@@ -256,6 +266,25 @@ def vectors():
             test = take if i == 1 else not take
             result = 70 + 2 * i + DATA[0] + 10 * (a + 3) + 1 + (a if test else b) + b
         yield 28, (s, i, d, take), result
+    for s, lo, i, d in ((0, 4, 1, 0), (1, 0, 0, 0), (0, 0, 1, 0),
+                        (0, 0, 2, 0), (0, 0, 0, 0), (0, 0, len(DATA), 0),
+                        (0, 1, 1, 0), (1, 1, 2, 2), (1, 1, 50, 2), (0, 1, MASK, 1)):
+        result = 0
+        if lo <= i:
+            data = b"" if s else DATA
+            middle = (100 // d if d else None) if lo else (data[i] if i < len(data) else None)
+            result = None if middle is None else int(i < middle <= 128)
+        yield 29, (s, lo, i, d), result
+    for s, lo, i, d in ((0, 2, 1, MASK), (1, 0, 0, MASK), (0, 0, len(DATA), 0),
+                        (0, 0, 0, 0), (0, 1, 2, 16), (0, 2, 2, 17), (0, 1, 1, 255)):
+        n = 0 if s else len(DATA)
+        result = 333 if not lo <= i < n else 200 if d >= DATA[i] > 0 else i + n
+        yield 30, (s, lo, i, d), result
+    spans = ((0x20, 0xd7ff), (0xe000, 0xfffd), (0x10000, 0x10ffff))
+    points = {0, 8, 9, 10, 11, 12, 13, 14, MASK}
+    points.update(x + delta for span in spans for x in span for delta in (-1, 0, 1))
+    for cp in sorted(points):
+        yield 31, (cp,), int(cp in (9, 10, 13) or any(a <= cp <= b for a, b in spans))
 
 
 def expected():
@@ -267,6 +296,8 @@ def expected():
             status = 2
         elif result is None and fid == 28:
             status = 2 if not args[2] else 1
+        elif result is None and fid == 29:
+            status = 2 if args[1] else 1
         elif result is None and fid == 23:
             status = 1 if args[1] >= len(DATA) else 2
         elif result is None and fid in (25, 26):
@@ -324,6 +355,7 @@ def main():
             "-o", driver, f"{PILOT}/mir_c11.qq")
         unsupported = (
             "unsupported(x int) int: x\n",
+            "signed_chain(x uint) bool: -7<(x as int)<7\n",
             "identity<T>(x T) T: x\n",
             "early_helper(x uint) uint:\n x!=0 else return 8\n y=x+1\n y\n"
             "early_call(x uint) uint: 100+early_helper(x)\n",
@@ -339,8 +371,8 @@ def main():
         for regs in (0, 1, 2, 8):
             output = run(driver, src, regs)
             checks = output.count("return 1;"), output.count("return 2;")
-            if checks != (11, 11):
-                raise ValueError(f"expected 11 bound checks and 11 division checks, got {checks}")
+            if checks != (12, 12):
+                raise ValueError(f"expected 12 bound checks and 12 division checks, got {checks}")
             c.write_text(output + body)
             run("clang", "-O2", "-std=c11", "-fsanitize=undefined", "-fno-sanitize-recover=all",
                 c, "-o", exe)

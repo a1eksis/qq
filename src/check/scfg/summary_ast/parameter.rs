@@ -2,6 +2,17 @@
 use super::*;
 
 impl Walk<'_> {
+    // A descriptor address may be cast back after integer arithmetic.
+    // Scalar bindings still discard the payload.
+    pub(super) fn cast_payload_type(&self, id: ExprId, inner: ExprId) -> TyId {
+        let target = self.c.ty_of(id);
+        let source = self.c.ty_of(inner);
+        if target == self.c.types.u64_
+            && let Ty::Ptr { inner, .. } = *self.c.types.get(source)
+            && (self.facts.escape(inner) || self.facts.owns(inner)) { return source; }
+        target
+    }
+
     pub(super) fn param0_ident(&self, id: ExprId) -> bool {
         matches!(self.c.expr_res.get(&id), Some(ExprRes::Local(name))
             if self.sig.params.first().is_some_and(|p| p.0 == *name)

@@ -222,7 +222,7 @@ impl Walk<'_> {
                 value
             }
             Expr::Try(base) | Expr::Unary { inner: base, .. } => self.expr(base),
-            Expr::Cast { inner, .. } => self.payload(inner, Some(self.c.ty_of(id))),
+            Expr::Cast { inner, .. } => self.payload(inner, Some(self.cast_payload_type(id, inner))),
             Expr::Index { base, idx, .. } => {
                 let _ = self.expr(idx);
                 let mut value = self.expr(base);

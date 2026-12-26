@@ -108,6 +108,14 @@ f(out *Pool) str uses alloc:
         " p=bytes(s.len)", " saved=s\n p=bytes(s.len)")
     yield "arena_saved_source", retained, [("E122", 15, 2)]
     yield "arena_returns_input", arena.replace("p[..s.len] as str", "s"), [("E122", 12, 1), ("E122", 14, 2)]
+    for name, write in (("store", "store((out as uint + n) as *str,s)"),
+                        ("copy", "memcpy((out as uint + n) as *byte,&s as const *byte,str.size)")):
+        yield "address_" + name, f"""write(out *str,s str,n uint) uses mem:
+ {write}
+run(out *str) uses mem:
+ b byte[2]=[65,66]
+ write(out,b as str,0)
+""", [("E122", 5, 2)]
     yield "descriptor_bytes", """cp(dst *byte,src []byte) uses mem: memcpy(dst,src.ptr as const *byte,src.len)
 copy(dst *str) uses mem:
  b byte[32]

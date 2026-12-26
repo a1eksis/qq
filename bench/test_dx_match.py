@@ -50,6 +50,12 @@ def cases():
     yield "guard_value", "f(v bool) uint:\n v else return true\n 1\n", [("E116", 2, 16)]
     yield "tuple_value", "f() (uint,uint): return (  true,2)\n", [("E116", 1, 28)]
     yield "inferred_return", 'f(x bool):\n if x: return true\n return "bad"\n', [("E116", 3, 9)]
+    prefix = "f(x,y bool):\n if x: return true\n "
+    for name, tail in (("if", 'if y { "yes" } else { "no" }'),
+                       ("match", 'match y { true: "yes", false: "no" }'),
+                       ("trust", 'trust { "yes" }')):
+        yield "inferred_tail_" + name, prefix + tail + "\n", [("E116", 3, 2)]
+    yield "coherent_tail", prefix + "if y { true } else { false }\n", []
     # A sibling missing its delimiter may have the same spelling as the previous binding.
     yield "sibling", '''enum V: Int(int), Other
 f(v V) int:
@@ -85,9 +91,13 @@ def main():
                                         cwd=td, env=env, capture_output=True, text=True, timeout=20)
                 assert result.returncode == int(bool(expected)), result
                 report = json.loads(result.stdout)
-                sites = [(d["code"], d["line"], d["col"]) for d in report.get("errors", [])]
+                rows = report.get("errors", [])
+                sites = [(d["code"], d["line"], d["col"]) for d in rows]
                 fixes = [(e["p"], e["s"]) for e in report.get("edits", [])]
                 assert (sites, fixes) == (expected, edits), (exe, name, sites, fixes)
+                if name.startswith("inferred_tail_"):
+                    row, = rows
+                    assert row["msg"] == "incompatible return types 'bool' and 'str'", (exe, name, row)
     print("PASS braced match diagnostics, sibling recovery and wildcard fixes in both compilers")
 
 

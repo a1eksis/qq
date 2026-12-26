@@ -9,7 +9,7 @@ _check(m const *Mir,p,result uint,order,values const []uint) uses alloc:
   assert(r.status==DONE && r.value==result && events.len==3)
   for i,e in events: assert(e.op==DROP && e.slot==order[i] && e.value==values[i])
 
-test "a flagged replacement drops the displaced owner before writing its successor":
+pkg flagged_replace() uses alloc mem io:
  src="struct V: n uint\nV.close(): n=0\nf(a,b,c V,p bool) uint:\n if p: b.close()\n else: _=a\n a=c\n a.n+=if p: 1 else: 2\n y=a\n y.n\n"
  assert(mir_source.parse(src)==none)
  m=mir_source.owned(src,"f") else { assert(false); return }
@@ -30,20 +30,20 @@ test "a flagged replacement drops the displaced owner before writing its success
   changed|=if v.op==BORROW: 1 else: 2
  assert(changed==3)
 
-test "branch locals precede outer cleanup and explicit drops clear the source":
+pkg branch_cleanup() uses alloc mem io:
  src="struct V: n uint\nV.close(): n=0\nf(a,b,c V,p bool) uint:\n x=a\n if p { z=b; z.n++; return z.n }\n drop_val(&x)\n c=b\n c.n\n"
  m=mir_source.owned(src,"f") else { assert(false); return }
  o=mir_opt.optimize(&m) else { assert(false); return }
  _check(&o,1,1,[1,0,2],[1,7,8])
  _check(&o,0,0,[0,2,1],[7,8,0])
 
-test "an unsupported call or a fresh owner declines the entire trace":
+pkg unsupported_owners() uses alloc mem io:
  src="struct V: n uint\nV.close(): n=0\nread(v V) uint: v.n\ncall(v V) uint: read(v)\nnew_value(v V) uint { v=V{n=1}; v.n }\n"
  assert(mir_source.owned(src,"read")!=none)
  assert(mir_source.owned(src,"call")==none)
  assert(mir_source.owned(src,"new_value")==none)
 
-test "a loop break closes its inner use and merges a delayed replacement":
+pkg loop_break_cleanup() uses alloc mem io:
  src="struct V: n uint\nV.close(): n=0\nf(a,b,c V,p bool) uint:\n x V\n for i..3:\n  if p&&i==1:\n   use t=a\n   t.n+=2\n   x=b\n   break\n  c.n++\n x=c\n x.n\n"
  m=mir_source.owned(src,"f") else { assert(false); return }
  o=mir_opt.optimize(&m) else { assert(false); return }
@@ -51,7 +51,7 @@ test "a loop break closes its inner use and merges a delayed replacement":
   _check(g,1,9,[0,1,2],[9,0,9])
   _check(g,0,11,[2,1,0],[11,0,7])
 
-test "an owner expression clears only the selected source":
+pkg selected_owner() uses alloc mem io:
  src="struct V: n uint\nV.close(): n=0\nf(a,b,c V,p bool) uint:\n x=if p: a else: b\n if x.n==0: return 5\n elif p: x.n++\n x.n\n"
  m=mir_source.owned(src,"f") else { assert(false); return }
  o=mir_opt.optimize(&m) else { assert(false); return }

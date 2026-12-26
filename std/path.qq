@@ -77,6 +77,19 @@ _win_ns_root(p str) bool:
  if s0 in "?",".": return _win_dos_root(p,i)
  _at_root(p,i,1)
 
+pkg win_share_root_prefix(p str) uint:
+ if p.len<2||!_sep(p[0],true)||!_sep(p[1],true): return 0
+ server,i=_seg_next(p,2)
+ // Keep device namespace forms out of the ordinary UNC walk prefix.
+ if server.len==0||server in ".","?": return 0
+ share,end=_seg_next(p,i)
+ if share.len==0: return 0
+ end
+
+pkg win_root(p str) bool:
+ if _win_ns_root(p): return true
+ p.len==3&&((p[0]>='A'&&p[0]<='Z')||(p[0]>='a'&&p[0]<='z'))&&p[1]==':'&&_sep(p[2],true)
+
 _win_dot_name(name str) bool:
  for c in name:
   if c!='.'&&c!=' ': return false
@@ -346,6 +359,13 @@ test "staging directories and recursive removal targets":
  for p in ["/","///",".","x/./","x/.."]: assert(removal_target(p,false)==none)
  for p in ["D:\\","D:/../","\\\\host\\share\\"]: assert(removal_target(p,true)==none)
  assert((removal_target("\\\\host\\share\\dir\\",true)??"")=="\\\\host\\share\\dir")
+
+test "Windows directory roots preserve drive and ordinary share roots":
+ assert(win_share_root_prefix("\\\\server\\share\\child")==14)
+ assert(win_share_root_prefix("\\\\server")==0)
+ assert(win_share_root_prefix("\\\\?\\C:\\child")==0&&win_share_root_prefix("\\\\.\\pipe\\name")==0)
+ assert(win_share_root_prefix("\\\\?\\UNC\\server\\share\\child")==0)
+ assert(win_root("C:\\")&&win_root("\\\\server\\share\\")&&win_root("\\\\?\\C:\\"))
 
 test "recursive removal rejects extended UNC roots":
  for p in ["\\\\server", "\\\\server\\share", "\\\\server\\\\share", "\\\\?\\UNC\\server", "\\\\?\\UNC\\server\\share", "\\\\?\\UNC\\server\\share\\", "//?/unc/server/share", "\\\\.\\UNC\\server\\share", "\\\\?\\C:\\", "C:\\. ", "C:\\ ", "C:\\.. ", "C:\\...", "C:\\. ."]:

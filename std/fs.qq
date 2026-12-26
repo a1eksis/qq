@@ -4,6 +4,7 @@ import std/fs_ops
 import std/fs_at
 import std/fs_walk
 import std/io
+import std/path as paths
 import std/str
 import std/vec
 
@@ -312,14 +313,17 @@ append_all(path str,data str)!open|write uses io: _write_file(path,data,3)?
 exists(path str) bool uses io: fs_ops.ok_path(path)&&file_exists(path)
 /// Removes a file or returns `io` if removal fails.
 remove(path str)!io uses io: fs_ops.ok_path(path)&&remove_file(path)==0 else io
-_make_dir_no_links(p str,end uint) bool uses io:
- abs=p[0]=='/'
- i=if abs: 1 else: 0
+_make_dir_no_links(p str,end uint,windows bool) bool uses io:
+ drive_root=if windows: _drive_root_prefix(p) else: 0
+ // This fallback walks drive and ordinary UNC roots, not device namespaces.
+ share_root=if windows: paths.win_share_root_prefix(p) else: 0
+ abs=_path_sep(p[0],windows)||drive_root!=0
+ i=if share_root!=0: share_root elif _path_sep(p[0],windows): 1 else: drive_root
  at_root=abs
  while i<end:
-  while i<end&&p[i]=='/': i++
+  while i<end&&_path_sep(p[i],windows): i++
   s=i
-  while i<end&&p[i]!='/': i++
+  while i<end&&!_path_sep(p[i],windows): i++
   if i==s: break
   seg=p[s..i]
   if seg=="..": return false
@@ -327,25 +331,44 @@ _make_dir_no_links(p str,end uint) bool uses io:
    k=sys_path_kind(p[..i])
    if k!=PK_DIR:
     // Allow signed Darwin root aliases (`/tmp`, `/var`, `/etc` -> `/private/*`) on non-fs_at hosts.
-    if !(at_root&&k==PK_LINK&&(seg in "tmp","var","etc")&&sys_path_kind("/private")==PK_DIR): return false
+    if !(k==PK_LINK&&_posix_root_alias(p,at_root,seg,windows)&&sys_path_kind("/private")==PK_DIR): return false
    at_root=false
  true
 
+_path_sep(c byte,windows bool) bool: c=='/'||(windows&&c=='\\')
+
+_drive_root_prefix(p str) uint:
+ if p.len>=3&&((p[0]>='A'&&p[0]<='Z')||(p[0]>='a'&&p[0]<='z'))&&p[1]==':'&&_path_sep(p[2],true): 3 else: 0
+
+_posix_root_alias(p str,at_root bool,seg str,windows bool) bool: !windows&&at_root&&p[0]=='/'&&(seg in "tmp","var","etc")
+_make_dir_trim_slash(p str,windows bool) str:
+ if !windows: return fs_ops.trim_slash(p)
+ if paths.win_root(p): return p
+ e=p.len
+ while e>1&&_path_sep(p[e-1],true)&&!(e==3&&_drive_root_prefix(p[..e])!=0): e--
+ p[..e]
+
+test "make_dir keeps POSIX backslashes and Windows drive roots":
+ assert(_make_dir_trim_slash("dir\\",false)=="dir\\"&&_make_dir_trim_slash("C:\\\\",true)=="C:\\")
+
 _make_dir_fallback(p str)!io uses io:
  end=p.len
+ windows=fs_at.windows()
  sep=end
- while sep>0&&p[sep-1]!='/': sep--
+ while sep>0&&!_path_sep(p[sep-1],windows): sep--
  name=p[sep..end]
  if name.len==0||name in ".",".."||name.len>255: fail io
  if sep>1:
-  if !_make_dir_no_links(p,sep-1): fail io
- elif sep==1&&p[0]!='/': fail io
+  if !_make_dir_no_links(p,sep-1,windows): fail io
+ elif sep==1&&!_path_sep(p[0],windows): fail io
  if sys_path_kind(p)!=PK_MISSING: fail io
  mkdir(p)==0&&sys_path_kind(p)==PK_DIR else io
 
-/// Creates one directory level without following symlinks. Fails with `io` if the parent is missing or `path` already exists. Use `mkdir_all` for missing parents.
+/// Creates one directory level without following symlinks in parent components. Drive roots are treated as roots.
+/// Fails with `io` if the parent is missing or `path` already exists. Use `mkdir_all` for missing parents.
 make_dir(path str)!io uses io:
- p=fs_ops.trim_slash(path)
+ windows=fs_at.windows()
+ p=_make_dir_trim_slash(path,windows)
  fs_ops.ok_path(p) else io
  if fs_at.supported():
   end=p.len

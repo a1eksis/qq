@@ -12,8 +12,7 @@ _buf_result(sm *Sema, fid, ty uint, receiver uint=NO) bool:
   if p != T_STR && !drop_snapshot.independent_scalar(sm,p): return false
  true
 
-// A numeric handle can still own storage. Only accept a read-only formatter
-// on a copyable numeric record in its defining standard module.
+// Fresh numeric storage may use only a read-only formatter.
 pkg fresh_buf_method(sc *SCtx,id uint) bool:
  sm=sc.sm; call=sm.ctx.exprs[id]
  if call.kind!=EK_CALL || call.ival!=0: return false
@@ -37,8 +36,7 @@ _returns_owner(sc *SCtx,fid,id uint) bool uses alloc mem:
  ei=sm.einfo[if base==NO: id else: base]
  ei.rk==RK_LOCAL && ei.r1<sm.fns[fid].par_n
 
-// Building an aggregate consumes its owning locals. A pointer load
-// can copy a handle even when the borrow summary is empty.
+// Aggregate construction consumes owners, while pointer loads may copy handles.
 _fresh_constructor(sc *SCtx, id uint, depth uint = 0) bool uses alloc mem:
  if depth >= 8: return false
  sm=sc.sm; ex=sm.ctx.exprs[id]; value=sm.einfo[id].ty
@@ -84,8 +82,7 @@ _local_constructor(sm *Sema, fid uint) uint:
   if base.rk!=RK_LOCAL || base.r1!=sm.einfo[last.a].r1: return NO
  init
 
-// A safe Vec/Buf producer with no trust/mem/state/extern and no aliasing inputs
-// whose storage-returning callees all resolve to standard constructors returns a fresh owner.
+// Fresh storage producers use standard constructors and non-owning inputs.
 _fresh_storage_fn(sc *SCtx, fid uint, seen *Vec<uint>) bool uses alloc:
  sm = sc.sm; f = sm.fns[fid]
  if f.ret == NO || sm.is_ptr(f.ret) || sm.vec_buf_elem(f.ret) == NO: return false
@@ -179,8 +176,7 @@ pkg computed_owner(sm *Sema,id uint) bool:
  if ex.kind==EK_CAST && sm.einfo[id].ty==sm.einfo[ex.b].ty: return computed_owner(sm,ex.b)
  ex.kind in EK_CALL,EK_ARRAY,EK_STRUCT,EK_FSTR,EK_IF,EK_MATCH,EK_TRUST,EK_CATCH,EK_COALESCE
 
-// Keep the acquired owner live while later arguments or slice bounds
-// can exit. On success the close runs after the callee writes its outputs.
+// Hold owners across exiting arguments and output writes.
 pkg pending_view(sc *SCtx,owner uint,later bool) uint uses alloc mem:
  if !sc.dl.pend_seen.has(owner): return 0
  mask=close_mask(sc,sc.sm.einfo[owner].ty)
@@ -286,8 +282,7 @@ pkg allow_close_addr(sc *SCtx, rk, fid, pi, arg, ed, ai, eival uint) uint uses a
 pkg receiver_dest(sc *SCtx,id uint) byte:
  if sc.sum.is_owning_expr(sc.sm,id) && sc.dl.pend_seen.has(id): DEST_MOVE else: DEST_READ
 
-// These standard constructors own a reference or lock even though their
-// implementations use trust or a method call. A lock's parent must stay named.
+// Standard references and locks retain ownership across trust or method calls.
 _par_owner(sm *Sema, recv uint, getter FnInfo) bool:
  if !lambda.is_par_mod(sm.ctx,getter.module): return false
  owner=sm.structs[getter.recv]; ex=sm.ctx.exprs[recv]
@@ -303,8 +298,7 @@ _par_owner(sm *Sema, recv uint, getter FnInfo) bool:
  parent=sm.structs[f.recv]
  parent.is_mono && parent.orig_mod==f.module && (parent.orig_name in "Locked","SharedLock") && sm.einfo[sm.ctx.exprs[ex.a].a].rk==RK_LOCAL
 
-// Only the direct scalar load or store consumes this pointer. Address-taking
-// and other places never enter this path.
+// Only direct scalar loads and stores consume this pointer.
 plan_deref(sc *SCtx, id uint, sid uint=NO) uses alloc mem:
  sm=sc.sm; ty=sm.einfo[id].ty; ptr=id; parent=NO
  if sc.dl.fid==NO || ty==NO || !(ty==T_BOOL || sm.is_int(ty) || sm.is_float(ty)): return
@@ -360,8 +354,7 @@ pkg warn_branches(sc *SCtx,id uint) bool uses alloc mem io:
  if ex.kind==EK_MATCH { _projection_match(sc,ex.b,ex.c,true); return true }
  false
 
-// Inspect only result tails. Named owners stay in their scopes and planned
-// producers retain the same cleanup when a later field requests diagnostics.
+// Inspect result tails while retaining owner scopes and planned cleanups.
 _projection_source(sc *SCtx, id uint, warn bool) uses alloc mem io:
  sm=sc.sm
  if !sc.sum.is_owning_expr(sm,id): return
@@ -379,6 +372,8 @@ plan_projection(sc *SCtx, id, base uint, dest byte) uint uses alloc mem io:
  root=view_coerce.field_root(sm,base)
  owner=view_coerce.slice_read_root(sm,root)
  if owner!=NO: return view_coerce.plan_slice_read(sc,id,owner,dest)
+ if dest!=DEST_PLACE && sm.ctx.exprs[root].kind==EK_INDEX && sm.einfo[id].rk==RK_FIELD && drop_snapshot.independent_scalar(sm,sm.einfo[id].ty) && sm.einfo[base].ty!=NO && sm.tys[sm.einfo[base].ty].kind==K_STRUCT:
+  temp=drop_array.plan(sc,root,id); if temp!=NO: return temp
  index = sm.ctx.exprs[id].kind == EK_INDEX; ch = root != base
  if dest != DEST_PLACE && sc.dl.fid != NO && sc.sum.is_owning_expr(sm, root):
   storage = if index: safety_field.scalar_storage(sm, sm.einfo[base].ty) else: sm.vec_buf_elem(sm.einfo[root].ty) != NO
@@ -392,8 +387,7 @@ plan_projection(sc *SCtx, id, base uint, dest byte) uint uses alloc mem io:
  if sc.warn_leaks && !sc.dl.pend_seen.has(wid): safety_view.warn_projection(sc, wid)
  NO
 
-// Receiver identity must survive dispatch, and the result must outlive it independently.
-// A static literal stored into the receiver survives all argument cleanup.
+// Only static strings may be retained by a short-lived receiver.
 _stores_static(sc *SCtx, fid, id uint) bool:
  sm=sc.sm; rows=sc.sum.stores.spans[fid]
  if rows.n==0: return true
@@ -407,9 +401,7 @@ _stores_static(sc *SCtx, fid, id uint) bool:
   pi=safety_util.arg_to_param(sm,id,i)
   if pi<63: mask&=~(1<<(pi+1))
  mask==0
-
-// An invocation borrows an existing place. For a field of a fresh
-// record or array, retain the complete owner until dispatch finishes.
+// Keep the full owner alive until the receiver call finishes.
 plan_receiver(sc *SCtx, fid, recv, id uint) uint uses alloc mem:
  sm=sc.sm
  if sc.dl.fid==NO: return NO
@@ -425,6 +417,8 @@ plan_receiver(sc *SCtx, fid, recv, id uint) uint uses alloc mem:
   while sm.ctx.exprs[base].kind in EK_FIELD,EK_INDEX:
    base=sm.ctx.exprs[base].a
    if !sc.sum.is_owning_expr(sm,base): return NO
+ elif sc.sum.mut_self[fid]==0 && (!f.fallible || drop_array.fallible_receiver_safe(sm,fid,recv)):
+  temp=drop_array.plan(sc,recv,id); if temp!=NO: return temp
  storage=safety_field.scalar_storage(sm,sm.einfo[base].ty)
  projected=base!=recv && !owned.is_invoke(sm,fid)
  if (projected || !computed_owner(sm,base)) && !fresh_base(sc,lifted_source(sm,base),storage): return NO
@@ -449,38 +443,45 @@ plan_arg_address(sc *SCtx, fid, pi, place uint) uses alloc mem:
   if i!=pi && !drop_snapshot.independent_scalar(sm,ot) && !(ot!=NO && sm.is_const_ptr(ot)): return
  if !sc.sum.closes_slot(fid,pi+1) && !fstr.may_keep_view(sc,fid,pi+1): note_temp(sc,base,sc.in_trust,false)
 
-// A view may borrow a temporary until its synchronous call or byte comparison finishes.
-plan_arg_view(sc *SCtx, call, ai, av uint) uses alloc mem io:
+// Defaults occupy argument slots after checking, even when the caller supplied none.
+pkg argumentless_receiver(sm *Sema, id uint) uint:
+ ctx=sm.ctx; a=ctx.exprs[id]
+ if a.kind!=EK_CALL || ctx.exprs[a.a].kind!=EK_FIELD: return NO
+ method=sm.einfo[a.a]
+ if method.rk!=RK_METHOD || method.r2!=0: return NO
+ for i..a.ival: if !ctx.cargs[a.d+i].is_def: return NO
+ ctx.exprs[a.a].a
+
+plan_arg_view(sc *SCtx, call, ai, av uint) uint uses alloc mem io:
  sm = sc.sm; ctx = sm.ctx
- a = ctx.exprs[av]
- if sc.dl.fid == NO: return
- // Only compiler-inserted constants count as omitted arguments.
- for i..a.ival: if !ctx.cargs[a.d + i].is_def: return
- method = sm.einfo[a.a]
- if method.rk != RK_METHOD || method.r2 != 0: return
- recv = ctx.exprs[a.a].a
- if !sc.sum.is_owning_expr(sm, recv) || sm.fns[method.r1].fallible: return
+ if sc.dl.fid == NO: return NO
+ recv=argumentless_receiver(sm,av)
+ if recv==NO: return NO
+ method=sm.einfo[ctx.exprs[av].a]
+ if !sc.sum.is_owning_expr(sm, recv) || sm.fns[method.r1].fallible: return NO
  storage = safety_field.scalar_storage(sm, sm.einfo[recv].ty)
- if !fresh_base(sc, recv, storage) && !fresh_buf_method(sc,recv): return
- if sc.sum.closes_slot(method.r1, 0) || sc.sum.stores_to_global(method.r1, 0): return
+ fresh = fresh_base(sc, recv, storage) || fresh_buf_method(sc,recv)
+ if sc.sum.closes_slot(method.r1, 0) || sc.sum.stores_to_global(method.r1, 0): return NO
  outer=ctx.exprs[call]
+ if !fresh && (outer.kind==EK_FSTR || drop_array.indexed_root(sm,recv)==NO): return NO
  if outer.kind==EK_BINARY:
   peer = if ai == 0: outer.c else: outer.b
-  if !(outer.a in BO_EQ,BO_NE) || !view_coerce.is_byte_cmp_ty(sm,sm.unwrap_opt(sm.einfo[peer].ty)): return
-  note_temp(sc,recv,sc.in_trust,false,scope=call+1)
-  return
- if outer.kind==EK_IN { note_temp(sc,recv,sc.in_trust,false); return }
- if ctx.exprs[call].kind == EK_FSTR:
+  if !(outer.a in BO_EQ,BO_NE) || !view_coerce.is_byte_cmp_ty(sm,sm.unwrap_opt(sm.einfo[peer].ty)): return NO
+ elif outer.kind == EK_FSTR:
   // The standard push copies the part before its receiver is released.
   fmt = sm.einfo[call]
-  if ai >= fmt.ord_n || !fstr.is_buf_push(sm, sm.tids[fmt.ord_s + ai]): return
- else:
-  ci = sm.einfo[ctx.exprs[call].a]
+  if ai >= fmt.ord_n || !fstr.is_buf_push(sm, sm.tids[fmt.ord_s + ai]): return NO
+ elif outer.kind != EK_IN:
+  ci = sm.einfo[outer.a]
   if ci.rk in RK_FN, RK_METHOD:
    slot = 1 + safety_util.arg_to_param(sm, call, ai)
-   if !fstr.accepts_views(sc.fc, ci.r1) || fstr.may_keep_view(sc, ci.r1, slot): return
-  elif ci.rk != RK_BUILTIN || !view_coerce.is_str_builtin_arg(ci.r1, ai): return
- note_temp(sc, recv, sc.in_trust, false)
+   if !fstr.accepts_views(sc.fc, ci.r1) || fstr.may_keep_view(sc, ci.r1, slot): return NO
+  elif ci.rk != RK_BUILTIN || !view_coerce.is_str_builtin_arg(ci.r1, ai): return NO
+ // Membership is scoped per item.
+ site = if outer.kind == EK_BINARY: call else: NO
+ if !fresh: return drop_array.plan(sc,recv,site)
+ note_temp(sc,recv,sc.in_trust,false,scope=if site==NO: 0 else: site+1)
+ recv
 
 // plan_receiver excludes escaping results and stores through arguments.
 // Keep &f"..." in the caller only for read-only, non-transferring calls.

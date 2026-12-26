@@ -417,7 +417,9 @@ impl Checker<'_> {
         }
         // Link implicit drops before re-running safety so cleanup effects propagate first.
         let drop_state = self.link_implicit_drops(arena, ctx);
-        if (indirect || drop_state) && !self.drops.implicit.owners.is_empty() && !self.diags.has_errors() {
+        let e130_only = self.diags.items.iter().filter(|d| d.level == crate::span::Level::Error).all(|d| d.code == "E130");
+        if (indirect || drop_state) && !self.drops.implicit.owners.is_empty() && e130_only {
+            self.diags.items.retain(|d| d.level != crate::span::Level::Error || d.code != "E130");
             let sum = self.compute_summaries(arena);
             self.drops.implicit = Plans::default();
             let warn_leaks = std::mem::take(&mut self.warn_leaks); // The first pass reported each projection.

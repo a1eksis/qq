@@ -465,7 +465,7 @@ impl Checker<'_> {
             Some(ExprRes::Fn(f) | ExprRes::MethodCall { func: f, .. } | ExprRes::PushFStr { push_fn: f, .. }) => sum.globals.fn_mut_mask(*f),
             Some(ExprRes::IfaceCall { iface, method, .. }) => sum.globals.iface_mut_mask(*iface, *method),
             Some(ExprRes::ExternFn(eid)) => if self.externs[eid.0 as usize].effects.0 & Effects::STATE.0 != 0 { GLOB_ANY_BIT } else { 0 },
-            Some(ExprRes::Builtin(Builtin::DropVal(Some(cf)))) => sum.globals.fn_mut_mask(*cf),
+            Some(ExprRes::Builtin(Builtin::DropVal(Some(cf)))) => self.close_globals_mask(sum, *cf),
             _ => {
                 let ct = self.expr_ty[callee.0 as usize];
                 if ct != NO_TY && matches!(self.types.get(ct), Ty::FnPtr { .. } | Ty::Closure { .. }) { sum.globals.fnptr_mut_mask(ct) } else { 0 }

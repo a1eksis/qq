@@ -151,7 +151,7 @@ impl Checker<'_> {
                     self.invalidate_arena_owner(st, *bind_vid, None, Some(*span));
                 }
                 for (vid, path) in targets { self.close_vid(*cid, *vid, path, *span, sc, st, "close", cid.0 | (1 << 30), None); }
-                if let Some(cf) = self.known_close_fn(inner) { self.invalidate_globals(sc, st, sum.globals.fn_mut_mask(cf), None, cid.0 | (1 << 30), *span); }
+                if let Some(cf) = self.known_close_fn(inner) { self.invalidate_globals(sc, st, self.close_globals_mask(sum, cf), None, cid.0 | (1 << 30), *span); }
             }
             Cleanup::Defer { sid, in_trust, managed, managed_paths, .. } => {
                 for v in managed { st.deferred.remove(v); }

@@ -69,13 +69,14 @@ impl Checker<'_> {
         let mut owner = self.view_parts(arena, id).1;
         if owner == id && self.expr_ty[id.0 as usize] == self.types.str_
             && let Some(&ExprRes::MethodCall { recv, .. }) = self.expr_res.get(&id) { owner = recv; }
+        let owner = self.indexed_array_root(arena, owner).unwrap_or(owner);
         matches!(self.drops.implicit.temps.get(&owner), Some((_, super::implicit::Temp::Pending))).then_some(owner)
     }
 
     pub(super) fn plan_cmp_views(&mut self, arena: &Arena, sc: &SCtx, sum: &SafetySummaries, id: ExprId, lhs: ExprId, rhs: ExprId) {
         let bytes = self.is_str_cmp(self.expr_ty[lhs.0 as usize], self.expr_ty[rhs.0 as usize]);
         for (ai, arg) in [lhs, rhs].into_iter().enumerate() {
-            self.plan_arg_view(arena, sc, sum, id, ai, arg);
+            let _ = self.plan_arg_view(arena, sc, sum, id, ai, arg);
             if bytes { self.plan_owner_view(arena, sc, sum, id, ai, self.view_parts(arena, arg), self.types.str_, false); }
         }
     }
@@ -83,7 +84,7 @@ impl Checker<'_> {
     pub(super) fn plan_in_list_view(&mut self, arena: &Arena, sc: &SCtx, sum: &SafetySummaries, id: ExprId, val: ExprId, items: &[ExprId]) {
         if !self.is_byte_cmp_ty(self.expr_ty[val.0 as usize]) { return; }
         for (ai, arg) in std::iter::once(val).chain(items.iter().copied()).enumerate() {
-            self.plan_arg_view(arena, sc, sum, id, ai, arg);
+            let _ = self.plan_arg_view(arena, sc, sum, id, ai, arg);
             self.plan_owner_view(arena, sc, sum, id, ai, self.view_parts(arena, arg), self.types.str_, false);
         }
     }
@@ -291,18 +292,18 @@ impl Checker<'_> {
         if let Expr::AddrOf(place) = *arena.get_expr(arg).0 {
             self.plan_arg_address(arena, sc, sum, call, pi, place);
         }
-        self.plan_arg_view(arena, sc, sum, call, ai, arg);
+        let planned_owner = self.plan_arg_view(arena, sc, sum, call, ai, arg);
         let (source, owner) = self.view_parts(arena, arg);
         let pt = self.view_param_type(source, callee, self.expr_res.get(&call), pi);
         self.plan_owner_view(arena, sc, sum, call, ai, (source, owner), pt, self.writable_slice(source, arg, pt));
-        (if source == arg { pt } else { NO_TY }, owner)
+        (if source == arg { pt } else { NO_TY }, planned_owner.unwrap_or(owner))
     }
 
     // A later argument can exit through this cleanup. On success its
     // mutations take effect after the callee has written any outputs.
     pub(super) fn pending_view(&self, sc: &mut SCtx, sum: &SafetySummaries, owner: ExprId, later: bool) -> u64 {
         let Some(&(method, super::implicit::Temp::Pending)) = self.drops.implicit.temps.get(&owner) else { return 0 };
-        let mask = sum.globals.fn_mut_mask(method);
+        let mask = self.close_globals_mask(sum, method);
         if later && mask != 0 { self.pending_receiver(sc, owner, sum); }
         mask
     }

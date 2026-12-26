@@ -38,7 +38,10 @@ impl Lowerer<'_> {
         if c.types.is_slice_like(c.ty_of(id)) && let Some(&ExprRes::MethodCall { mut recv, .. }) = c.expr_res.get(&id) {
             loop {
                 if matches!(c.drops.implicit.temps.get(&recv), Some((_, Temp::Pending))) { return; }
-                let crate::ast::Expr::Field { base, .. } = *c.program.arena.get_expr(recv).0 else { break };
+                let base = match *c.program.arena.get_expr(recv).0 {
+                    crate::ast::Expr::Field { base, .. } | crate::ast::Expr::Index { base, .. } => base,
+                    _ => break,
+                };
                 recv = base;
             }
         }

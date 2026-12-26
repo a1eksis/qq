@@ -8,6 +8,7 @@ mod compat;
 mod consts;
 mod defaults;
 mod destruction;
+mod destruction_masks;
 mod drop_borrow;
 mod drop_fresh;
 mod drop_projection;

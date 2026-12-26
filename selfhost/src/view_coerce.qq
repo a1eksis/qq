@@ -189,11 +189,11 @@ is_str_builtin_arg(bid, pi uint) bool:
 // itself needs no implicit coercion and still evaluates its own bounds.
 pkg plan_call_view(sc *SCtx, call, callee, ai, pi, arg uint) (uint, uint) uses alloc mem io:
  sm=sc.sm
- if sm.ctx.exprs[arg].kind==EK_CALL && sm.einfo[arg].ty==T_STR: drop_projection.plan_arg_view(sc,call,ai,arg)
+ indexed=if sm.ctx.exprs[arg].kind==EK_CALL && sm.einfo[arg].ty==T_STR: drop_projection.plan_arg_view(sc,call,ai,arg) else: NO
  source,owner=_view_parts(sm,arg)
  pt=if sm.einfo[call].rk==RK_PUSH_FSTR: NO else: view_param_type(sm,source,callee,pi)
  plan_owner_view(sc,call,ai,source,owner,pt,writable_slice(sm,source,arg,pt))
- (if source==arg: pt else: NO,owner)
+ (if source==arg: pt else: NO,if indexed==NO: owner else: indexed)
 
 /// Keep the temporary owner of an implicit view or explicit slice until dispatch.
 plan_owner_view(sc *SCtx, call, ai, source, arg, pt uint, writable bool=false) uses alloc mem io:
@@ -235,7 +235,7 @@ plan_owner_view(sc *SCtx, call, ai, source, arg, pt uint, writable bool=false) u
 
 _plan_byte(sc *SCtx, id, ai, arg uint, cmp bool) uses alloc mem io:
  sm=sc.sm
- if sm.ctx.exprs[arg].kind==EK_CALL && sm.einfo[arg].ty==T_STR: drop_projection.plan_arg_view(sc,id,ai,arg)
+ if sm.ctx.exprs[arg].kind==EK_CALL && sm.einfo[arg].ty==T_STR: _=drop_projection.plan_arg_view(sc,id,ai,arg)
  if cmp:
   source,owner=_view_parts(sm,arg)
   plan_owner_view(sc,id,ai,source,owner,T_STR)
@@ -255,9 +255,10 @@ plan_in_list_view(sc *SCtx, id, val, it_s, it_n uint) uses alloc mem io:
 _byte_owner(sm *Sema,id uint) uint:
  _,owner=_view_parts(sm,id)
  if owner==id && sm.einfo[id].ty==T_STR:
-  ex=sm.ctx.exprs[id]
-  if ex.kind==EK_CALL && ex.ival==0 && sm.einfo[ex.a].rk==RK_METHOD && sm.ctx.exprs[ex.a].kind==EK_FIELD: return sm.ctx.exprs[ex.a].a
- owner
+  recv=drop_projection.argumentless_receiver(sm,id)
+  if recv!=NO: owner=recv
+ root=drop_array.indexed_root(sm,owner)
+ if root==NO: owner else: root
 
 _byte_cleanup(sc *SCtx,id uint,later bool) uint uses alloc mem:
  if !sc.fc.global_close || sc.dl.pend_seen.len==0 || !is_byte_cmp_ty(sc.sm,sc.sm.einfo[id].ty): return NO

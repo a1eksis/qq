@@ -6,7 +6,7 @@ impl Checker<'_> {
     // cleanup. Its close may invalidate a global read by an outer defer.
     pub(in crate::check) fn pending_receiver(&self, sc: &mut SCtx, owner: ExprId, sum: &SafetySummaries) -> Option<(ExprId, usize)> {
         let &(method, Temp::Pending) = self.drops.implicit.temps.get(&owner)? else { return None };
-        if sum.globals.fn_mut_mask(method) == 0 { return None; }
+        if self.close_globals_mask(sum, method) == 0 { return None; }
         let scope = sc.cleanups.last_mut()?;
         let depth = scope.len();
         scope.push(Cleanup::Pending(owner, sc.in_trust));
@@ -22,7 +22,7 @@ impl Checker<'_> {
 
     pub(in crate::check) fn invalidate_temp(&mut self, arena: &Arena, id: ExprId, sum: &SafetySummaries, sc: &mut SCtx, st: &mut State) {
         if let Some(&(method, _)) = self.drops.implicit.temps.get(&id) {
-            self.invalidate_globals(sc, st, sum.globals.fn_mut_mask(method), None, id.0 | (1 << 30), arena.get_expr(id).1);
+            self.invalidate_globals(sc, st, self.close_globals_mask(sum, method), None, id.0 | (1 << 30), arena.get_expr(id).1);
         }
     }
 
@@ -53,7 +53,7 @@ impl Checker<'_> {
 
     pub(super) fn invalidate_drop(&mut self, sc: &mut SCtx, st: &mut State, sum: &SafetySummaries, idx: usize, key: u32, span: Span) {
         if let Some(method) = self.drops.implicit.owners[idx].method {
-            self.invalidate_globals(sc, st, sum.globals.fn_mut_mask(method), None, key, span);
+            self.invalidate_globals(sc, st, self.close_globals_mask(sum, method), None, key, span);
         }
     }
 

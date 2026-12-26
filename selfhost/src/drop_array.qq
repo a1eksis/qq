@@ -1,0 +1,36 @@
+/// Keep a fresh array owner alive through an independent projection.
+import ast.*; import tys.*
+
+pkg indexed_root(sm const *Sema, id uint) uint:
+ id=view_coerce.field_root(sm,id)
+ while true:
+  ex=sm.ctx.exprs[id]
+  if ex.kind!=EK_INDEX || ex.flag: return NO
+  ty=sm.einfo[ex.a].ty
+  if ty==NO || sm.tys[ty].kind!=K_ARRAY: return NO
+  id=view_coerce.field_root(sm,ex.a)
+  if sm.ctx.exprs[id].kind!=EK_INDEX: return id
+ NO
+
+pkg plan(sc *safety_state.SCtx, id uint, site uint=NO) uint uses alloc mem:
+ if sc.dl.fid==NO: return NO
+ sm=sc.sm; root=indexed_root(sm,id)
+ if root==NO || !sc.sum.is_owning_expr(sm,root) || !drop_projection.fresh_base(sc,root,false): return NO
+ scope=if site==NO || sm.einfo[site].fallible: 0 else: site+1
+ drop_live.note_temp(sc,root,sc.in_trust,false,scope=scope)
+ root
+
+pkg fallible_receiver_safe(sm *Sema, fid, recv uint) bool uses alloc:
+ if safety_util.contains_mut_ptr0(sm,sm.einfo[recv].ty): return false
+ f=sm.fns[fid]
+ for pi..f.par_n:
+  ty=sm.unwrap_opts(sm.fparams[f.par_s+pi].ty)
+  if ty!=T_BOOL && !sm.is_int(ty) && !sm.is_float(ty): return false
+ true
+
+// Call lowering must retain pending cleanup on the indexed receiver's owner.
+pkg pending_receiver(sm *Sema, recv uint) bool uses mem:
+ root=view_coerce.field_root(sm,recv)
+ if drop_plan.pending_cf(sm,root)!=NO: return true
+ owner=indexed_root(sm,root)
+ owner!=NO && drop_plan.pending_cf(sm,owner)!=NO

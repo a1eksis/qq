@@ -71,7 +71,7 @@ impl Checker<'_> {
             Expr::FStr(ps) => {
                 for (i, p) in ps.iter().enumerate() {
                     let FPart::Expr(x, _) = p else { continue };
-                    self.plan_arg_view(arena, sc, sum, id, i, *x);
+                    let _ = self.plan_arg_view(arena, sc, sum, id, i, *x);
                     self.plan_fstr_part(arena, sc, sum, *x);
                     self.safety_expr(arena, *x, sum, sc, st, self.receiver_dest(*x, sum));
                 }
@@ -261,7 +261,7 @@ impl Checker<'_> {
                 let arg = args[0].value;
                 if let Some(f) = cf {
                     self.close_explicit(arena, id, arg, sum, sc, st);
-                    self.invalidate_globals(sc, st, sum.globals.fn_mut_mask(*f), None, id.0 | (1 << 30), span);
+                    self.invalidate_globals(sc, st, self.close_globals_mask(sum, *f), None, id.0 | (1 << 30), span);
                     self.note_param_close(arg, sc, st);
                 } else { self.safety_expr(arena, arg, sum, sc, st, Dest::Read); }
                 return false;

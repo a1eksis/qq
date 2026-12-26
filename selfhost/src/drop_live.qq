@@ -105,10 +105,40 @@ note_temp(sc *SCtx, eid uint, in_trust, is_discard bool, is_index bool=false, sc
  lc.pends.push(PendDrop{fid=lc.fid eid=eid ty=ty fi=ex.file ln=ex.line col=ex.col
   in_trust=in_trust is_discard=is_discard is_index=is_index is_guard=is_guard scope=scope as word store=store})
 
+pkg close_fn_mask(sc *SCtx,root uint) uint uses alloc mem:
+ if drop_plan.helper_idx(sc.sm,root)==NO: return sc.sum.globals.fn_mut_mask(root)
+ work=vec.new<uint>(); seen=vec.new<uint>(); work.push(root); mask=0
+ while fid=work.pop():
+  if safety_util.has_u(&seen,fid): continue
+  seen.push(fid); hi=drop_plan.helper_idx(sc.sm,fid)
+  if hi!=NO:
+   cs=sc.sm.drops.h_cs[hi]; cn=sc.sm.drops.h_cn[hi]
+   for i..cn: work.push(sc.sm.drops.h_cp[cs+i])
+  elif fid<sc.sum.globals.fn_mut.len: mask|=sc.sum.globals.fn_mut[fid]
+ mask
+
 pkg close_mask(sc *SCtx,ty uint) uint uses alloc mem:
  if !sc.fc.global_close: return 0
- cf=drop_plan.known_close_fn(sc.sm,ty)
- if cf==NO: 0 else: sc.sum.globals.fn_mut_mask(cf)
+ sm=sc.sm; cf=drop_plan.known_close_fn(sm,ty)
+ if cf!=NO: return close_fn_mask(sc,cf)
+ work=vec.new<uint>(); seen=vec.new<uint>(); work.push(ty); mask=0
+ while root=work.pop():
+  if root==NO || root>=sm.tys.len || safety_util.has_u(&seen,root): continue
+  seen.push(root); cf=drop_plan.known_close_fn(sm,root)
+  if cf!=NO { mask|=close_fn_mask(sc,cf); continue }
+  if drop_plan.explicit_close(sm,root): continue
+  t=sm.tys[root]
+  if t.kind==K_OPT || (t.kind==K_ARRAY && t.b>0): work.push(t.a)
+  elif t.kind==K_STRUCT:
+   if safety_flags.is_uninit_struct(sm,t.a): continue
+   s=sm.structs[t.a]
+   for i..s.f_n: work.push(sm.sfields[s.f_s+i].ty)
+  elif t.kind==K_ENUM:
+   e=sm.enums[t.a]
+   for i..e.v_n:
+    v=sm.evars[e.v_s+i]
+    for j..v.f_n: work.push(sm.vfields[v.f_s+j].ty)
+ mask
 
 pkg invalidate_mask(sc *SCtx,st *State,ty,key,fi,ln,col uint) uses alloc mem io:
  mask=close_mask(sc,ty)

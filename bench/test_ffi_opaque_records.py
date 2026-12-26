@@ -249,11 +249,14 @@ def main():
     parser.add_argument("--qq", type=Path, default=ROOT / "bin/qq")
     parser.add_argument("--seed", type=Path, default=ROOT / "target/release/qqc")
     parser.add_argument("--sanitize", action="store_true")
+    parser.add_argument("--require-cxx", action="store_true", help="require G++ or Clang++")
     args = parser.parse_args()
     cc_list = [cc for cc in ("gcc", "clang") if shutil.which(cc)]
     cxx_list = [cc for cc in ("g++", "clang++") if shutil.which(cc)]
     if not cc_list or not shutil.which("pkg-config"):
         parser.error("GCC or Clang and pkg-config with sqlite3 are required")
+    if args.require_cxx and not cxx_list:
+        parser.error("--require-cxx requires G++ or Clang++")
 
     with tempfile.TemporaryDirectory(prefix="qq-opaque-records-") as temp:
         root = Path(temp)

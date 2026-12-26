@@ -50,7 +50,11 @@ def check_text_output(qq: Path, compiler: str, linker: str) -> None:
         assert "link_pkg_config_io" in p.stderr and marker.exists(), p.stderr
 
 
-def check(qq: Path) -> None:
+def check(qq: Path, *, require_native_tools: bool = False) -> None:
+    compiler = shutil.which("clang")
+    linker = shutil.which("ld")
+    if require_native_tools and not (compiler and linker):
+        raise SystemExit("paired pkg-config checks require clang and ld")
     if shutil.which("pkg-config") or shutil.which("pkgconf"):
         with tempfile.TemporaryDirectory(prefix="qq-link-header-only-") as tmp:
             root = Path(tmp)
@@ -63,8 +67,6 @@ def check(qq: Path) -> None:
             (root / "main.qq").write_text("main() int: 0\n")
             run(qq, ["run", "-t", "native", "main.qq"], root, env)
 
-    compiler = shutil.which("clang")
-    linker = shutil.which("ld")
     if compiler and linker:
         check_text_output(qq, compiler, linker)
         with tempfile.TemporaryDirectory(prefix="qq-link-pkgconf-fallback-") as tmp:
@@ -156,6 +158,13 @@ def check(qq: Path) -> None:
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--qq", type=Path, default=ROOT / "bin" / "qq")
+    parser.add_argument("--qqc", type=Path, help="also check an isolated Stage 0 compiler")
     args = parser.parse_args()
-    check(args.qq.resolve())
+    if args.qqc is not None:
+        if not all(tool.is_file() for tool in (args.qq, args.qqc)):
+            parser.error("both compiler paths must name files")
+        if args.qq.samefile(args.qqc):
+            parser.error("need distinct Stage 0 and Selfhost compilers")
+        check(args.qqc.resolve(), require_native_tools=True)
+    check(args.qq.resolve(), require_native_tools=args.qqc is not None)
     print("PASS pkg-config fallback and failure diagnostics")

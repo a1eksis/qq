@@ -145,3 +145,27 @@ test "json ObjIter scans compact key delimiters across word boundaries":
   assert(it.next()==none&&it.ok())
  bad=obj_iter("{\"latency_ms\":1,}")
  assert(bad.next()==none&&!bad.ok())
+
+
+unsigned_value(raw str) ?uint:
+ n=str.parse_u64_strict(raw) !_: return none
+ n
+
+compare_unsigned(src str,count uint,valid bool) uses panic:
+ a=obj_iter(src)
+ b=obj_iter(src)
+ seen=0
+ while a.next() as raw:
+  member=b.next_span_with_u64() else trap()
+  ks,ke,vs,ve,num=member
+  assert(src[ks..ke]==raw.0&&src[vs..ve]==raw.1)
+  assert(num==unsigned_value(raw.1))
+  seen++
+ assert(seen==count&&b.next_span_with_u64()==none&&a.ok()==valid&&b.ok()==valid)
+
+test "JSON unsigned member spans preserve numeric grammar and overflow":
+ compare_unsigned("{\"a\":0,\"b\":9,\"c\":18446744073709551615,\"d\":18446744073709551616,\"e\":9999999999999999999999999}",5,true)
+ compare_unsigned("{ \"a\" : 9223372036854775808, \"b\" : 0.10 , \"c\" : -0 , \"d\" :5 }",4,true)
+ compare_unsigned("{\"a\":17,\"b\":23e+2,\"c\":4,\"\\u0064\":77,\"e\":\"42\",\"f\":null}",6,true)
+ compare_unsigned("{\"a\":0,\"b\":01,\"c\":1}",1,false)
+ compare_unsigned("{\"a\":9,\"b\":23e+,\"c\":1}",1,false)

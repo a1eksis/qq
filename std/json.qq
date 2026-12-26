@@ -251,7 +251,7 @@ obj_get(json,key str) ?str:
 obj_get_pair(json,a,b str) ?(str,str):
  if spans=jx.pair_spans(json,a,b): return (json[spans.0..spans.1],json[spans.2..spans.3])
  it=obj_iter(json); xs=0; xe=0; ys=0; ye=0; fx=false; fy=false; same=a==b
- while it._next_span():
+ while it._next_span<bool>():
   if !fx&&(if it._special: _key_eq(json[it._ks..it._ke],a) else: it._ke-it._ks==a.len&&json[it._ks..it._ke]==a):
    xs=it._vs; xe=it._ve; fx=true
    if same { ys=xs; ye=xe; fy=true }
@@ -279,11 +279,11 @@ obj_iter(s str) ObjIter:
  ObjIter{_src=s _pos=p}
 /// Returns `true` if no syntax error has been encountered by this iterator.
 ObjIter.ok() bool: !_err
-/// Advances to the next member span or marks the iterator malformed.
-ObjIter._next_span() bool:
- if _done: return false
+// Raw callers request bool and omit numeric work after specialization.
+ObjIter._next_span<R>() R:
+ if _done: return if R.kind=="bool": false else: none
  s=_src; p=_pos; n=s.len
- if p>=n||s[p]!='"': return _fail()
+ if p>=n||s[p]!='"' { _fail(); return if R.kind=="bool": false else: none }
  start=p+1
  if n>=8&&n-start>=3:
   w=jx.pair_window(s,start)
@@ -311,16 +311,18 @@ ObjIter._next_span() bool:
   if e!=0:
    v=e+2
    if v<n:
-    end=jx.pair_plain_end(s,v)
+    number=if R.kind=="bool": false else: (none as ?uint)
+    end=if R.kind=="bool": jx.pair_plain_end(s,v) else: jx.pair_uint_end(s,v,&number)
     if end!=0&&end<n:
      if s[end]==','&&n-end>1&&s[end+1]=='"':
       _ks=start; _ke=e; _vs=v; _ve=end; _special=false; _pos=end+1
-      return true
+      return if R.kind=="bool": true else: (start,e,v,end,number)
      if s[end]=='}'&&end==n-1:
       _ks=start; _ke=e; _vs=v; _ve=end; _special=false; _pos=n; _done=true
-      return true
- _next_span_slow()
-
+      return if R.kind=="bool": true else: (start,e,v,end,number)
+ if R.kind=="bool": _next_span_slow()
+ elif _next_span_slow(): (_ks,_ke,_vs,_ve,jx.strict_uint(s[_vs.._ve]))
+ else: none
 ObjIter._next_span_slow() bool:
  p=_pos; n=_src.len; kstart=0; kend=0; special=false; vstart=0; ve=0
  trust:
@@ -351,11 +353,12 @@ ObjIter._next_span_slow() bool:
    else: return _fail()
  _pos=p; _ks=kstart; _ke=kend; _vs=vstart; _ve=ve; _special=special
  true
-
 /// Advances to the next `(key, val)` pair, or returns `none` at end or on malformed JSON.
 ObjIter.next() ?(str,str):
- if !_next_span(): return none
+ if !_next_span<bool>(): return none
  (_src[_ks.._ke],_src[_vs.._ve])
+/// Returns `(key_start, key_end, value_start, value_end, number)` or `none`. The half-open byte ranges refer to the original input, with quotes excluded from the raw key. `number` holds an unsigned decimal integer if it fits in `uint`. Check `.ok()` after exhaustion.
+ObjIter.next_span_with_u64() ?(uint,uint,uint,uint,?uint): _next_span<?(uint,uint,uint,uint,?uint)>()
 /// Streams each `(key, val)` pair of a top-level JSON object without allocating (`key` is unquoted raw interior, `val` is raw JSON slice). Use `obj_iter` for allocating loops.
 obj_each(json str,visit Fn(str,str) bool) bool:
  it=obj_iter(json)

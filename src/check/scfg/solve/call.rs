@@ -51,8 +51,7 @@ fn effect(c: &Checked, cfg: &Scfg, st: &mut State, facts: &Facts, pid: u32, eid:
     if !pointer && !owner_slice && !closes { return; }
     let vector = !closes && expr_ty(c, eid).is_some_and(|ty| receiver::direct_vector_field(c, pk, ty));
     let strings = !closes && eid != SC_NO && reach::string_array(c, ek, ExprId(eid));
-    let mut frontier = vec![pk];
-    if rk != pk { frontier.push(rk); }
+    let mut frontier = if pk == rk { vec![pk] } else { vec![pk, rk] };
     let initial = frontier.len();
     let mut index = 0;
     while index < frontier.len() {
@@ -372,11 +371,12 @@ pub(super) fn transfer_call(c: &Checked, cfg: &Scfg, st: &mut State, facts: &Fac
             if slot.close_p && callee.is_some() && matches!(c.types.get(c.ty_of(arg.expr)), Ty::Ptr { .. } | Ty::Iface(_))
                 && captured_close::check(c, cfg, st, arg_place(i), Some(arg.expr), op.span, emit_it, out) { continue; }
             if slot.close_p || (slot.mut_p && !arena_ty(c, c.ty_of(arg.expr))) {
-                if pi == 0 && !slot.close_p && cs.mut_p0_fmask != 0
-                    && cs.mut_p0_fmask & (1 << 63) == 0 && callee.is_some()
-                    && parameter::precise(c, cfg, st, arg_place(i), arg.expr) {
-                    parameter::mutated(cfg, st, arg_place(i), cs.mut_p0_fmask, op.span, shared && swap, expr_key(c, cfg, arg.expr, 0));
-                } else { effect(c, cfg, st, facts, arg_place(i), arg.expr.0, op.span, slot.mut_p, slot.close_p, false, before_result); }
+                let fields = if pi == 0 && !slot.close_p && callee.is_some() { cs.mut_p0_fmask } else { 0 };
+                if fields != 0 && fields & (1 << 63) == 0 && parameter::precise(c, cfg, st, arg_place(i), arg.expr) {
+                    parameter::mutated(cfg, st, arg_place(i), fields, op.span, shared && swap, expr_key(c, cfg, arg.expr, 0));
+                } else if slot.close_p || !parameter::retained_write(c, cfg, st, arg_place(i), arg.expr, fields, op.span) {
+                    effect(c, cfg, st, facts, arg_place(i), arg.expr.0, op.span, slot.mut_p, slot.close_p, false, before_result);
+                }
             }
             if slot.mut_p || slot.scalar_mut || slot.close_p { st.kill_splits(place_key(cfg, arg_place(i))); }
         }

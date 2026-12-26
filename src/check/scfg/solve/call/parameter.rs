@@ -1,6 +1,28 @@
 //! Apply direct first-parameter field effects without invalidating siblings.
 use super::*;
 
+// The argument copy can carry only retained string fields. The helper
+// still writes the incoming record, even when that copy has no root edge.
+pub(super) fn retained_write(c: &Checked, cfg: &Scfg, st: &mut State, src: u32, expression: ExprId, fields: u64, span: ScfgSpan) -> bool {
+    let key = expr_key(c, cfg, expression, 0);
+    if root_kind(key) != SC_ROOT_PARAM || root_only(key) != key { return false; }
+    let slot = place_key(cfg, src);
+    let mut seen = false;
+    for &d in st.source_deps(slot).filter(|d| d.physical()) {
+        if !retained_param(c, cfg, slot, key, expression.0, d) { return false; }
+        seen = true;
+    }
+    if !seen || !copy::incoming_parameter(c, cfg, st, expression, key) { return false; }
+    if fields == 0 || fields & (1 << 63) != 0 {
+        st.inval_except(key, key, span, false);
+    } else {
+        for i in 0..63 {
+            if fields & (1 << i) != 0 { st.inval_except(compose_field(key, i), key, span, false); }
+        }
+    }
+    true
+}
+
 pub(super) fn precise(c: &Checked, cfg: &Scfg, st: &State, src: u32, expression: ExprId) -> bool {
     let key = place_key(cfg, src);
     if key == u64::MAX || !matches!(c.types.get(c.ty_of(expression)), Ty::Ptr { .. }) { return false; }

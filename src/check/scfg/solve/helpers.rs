@@ -142,6 +142,18 @@ pub(super) fn input_string(c: &Checked, cfg: &Scfg, d: Dep) -> bool {
     cfg.function(c).and_then(|f| f.params.get(i)).is_some_and(|p| matches!(c.types.get(p.1), Ty::Str))
 }
 
+// Argument copies keep the field selector but use a temporary as their root.
+// Only a direct record parameter supplies the field type for both places.
+pub(super) fn retained_param(c: &Checked, cfg: &Scfg, slot: u64, key: u64, eid: u32, mut d: Dep) -> bool {
+    if root_kind(key) != SC_ROOT_PARAM || root_only(key) != key || field_tag(d.place) == 0
+        || !matches!(c.expr_res.get(&ExprId(eid)), Some(ExprRes::Local(_))) { return false; }
+    if root_only(d.place) != key {
+        if root_kind(slot) != SC_ROOT_TEMP || slot != root_only(slot) || root_only(d.place) != slot { return false; }
+        d.place = key | (d.place ^ slot);
+    }
+    string_field(c, cfg, d)
+}
+
 pub(super) fn string_field(c: &Checked, cfg: &Scfg, d: Dep) -> bool {
     let field = field_tag(d.place);
     if !(1..=31).contains(&field) || d.place & (1 << 52) != 0 || root_kind(d.place) != SC_ROOT_PARAM

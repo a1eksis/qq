@@ -452,7 +452,8 @@ pub(super) fn check_alias(c: &Checked, cfg: &Scfg, st: &State, facts: &Facts, su
         table::reads(c, cfg, st, arg.expr, group, &mut vals);
         if (ref_ty(c, ty) || is_view_ty(c, ty)) && key != u64::MAX {
             for d in st.deps.iter().filter(|d| (reach::matches(d.place, place_key(cfg, pid)) || reach::matches(d.place, direct)) && d.physical()) {
-                let dep_mut = dep_mut && !(strings && d.place == direct) && !(d.kind == 0 && matches!(c.types.get(ty), Ty::Ptr { inner, .. } if matches!(c.types.get(*inner), Ty::Struct(_))));
+                let dep_mut = dep_mut && (slot.close_p || !retained_param(c, cfg, place_key(cfg, pid), direct, arg.expr.0, *d))
+                    && !(strings && d.place == direct) && !(d.kind == 0 && matches!(c.types.get(ty), Ty::Ptr { inner, .. } if matches!(c.types.get(*inner), Ty::Struct(_))));
                 let slot_address = write::direct_slot_dep(c, arg.expr, d) || (scalar_slot_write && d.kind == 1);
                 vals.push(AliasPlace { key: d.target, group, mutable: dep_mut, expr: Some(arg.expr), slot_address });
                 for key in reach::targets(&st.deps, d.target, reach::Edges::Fields) {

@@ -82,7 +82,7 @@ fn retained_target(c: &Checked, cfg: &Scfg, base: ExprId, field: u32, target: u6
 
 // An incoming pointer can retain another object's backing without pointing to that object.
 // Rebinding its slot or taking its address leaves the possible pointees unknown.
-fn incoming_parameter(c: &Checked, cfg: &Scfg, st: &State, base: ExprId, key: u64) -> bool {
+pub(super) fn incoming_parameter(c: &Checked, cfg: &Scfg, st: &State, base: ExprId, key: u64) -> bool {
     if root_kind(key) != SC_ROOT_PARAM || key != root_only(key) || st.is_addressed(key)
         || !matches!(c.program.arena.get_expr(base).0, Expr::Ident(_)) { return false; }
     let slot = (key & 0x00ff_ffff) as usize;

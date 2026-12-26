@@ -28,6 +28,33 @@ f(s str) uses alloc:
     yield "set_subslice", descriptor + " v.set(0,v.as_slice()[0][..1])\n", "alias"
     yield "array", prefix + " v.push([v.as_slice()[0]][0])\n", "alias"
     yield "branch", prefix + ' v.push(if s.len>0: v.as_slice()[0] else: "a")\n', "alias"
+    record = """import std/vec
+struct Out: name str, texts vec.Vec<str>, ids vec.Vec<uint>
+"""
+    for name, store, call in (("field", "out.name=part", "put(part,out)"),
+                              ("vector", "out.texts.push(part)", "out.add(part)")):
+        helper = ("put(s str,out *Out) uses alloc: out.ids.push(s.len)" if name == "field"
+                  else "Out.add(s str) uses alloc: ids.push(s.len)")
+        yield "retained_record_" + name, record + f"""{helper}
+parse(raw str,out *Out,i uint) uses alloc:
+ for j..2:
+  part=raw[i..]
+  if j==0: {store}
+  else: {call}
+""", "pass"
+    for args, call in (("s str,out *Out", "s,out"), ("out *Out,s str", "out,s")):
+        yield "stored_write_" + call[0], record + f"""put({args}) uses alloc: out.ids.push(s.len)
+parse(s str,out *Out) uses alloc:
+ out.name=s
+ xs=out.ids.as_slice()
+ put({call})
+ _=xs.len
+""", "write"
+    yield "retained_table_argument", record + """put(s str,out *Out) uses alloc: out.texts.push(s)
+parse(s str,out *Out) uses alloc:
+ out.texts.push(s)
+ put(out.texts.as_slice()[0],out)
+""", "alias"
     yield "retained_fields", """import std/vec
 struct Out: ids vec.Vec<uint>, name str, texts vec.Vec<str>
 parse(raw str,out *Out) uses alloc:
@@ -159,7 +186,7 @@ def main():
             expected = Counter()
             if kind in ("alias", "stale"):
                 expected["E132", last - int(kind == "stale"), 2] += 1
-            if kind == "stale":
+            if kind in ("stale", "write"):
                 expected["E130", last, 4] += 1
             try:
                 reports = [run(b, path.relative_to(ROOT), kind == "pass")[0] for b in binaries]

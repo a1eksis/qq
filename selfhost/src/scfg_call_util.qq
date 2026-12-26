@@ -25,9 +25,9 @@ pkg receiver_keys(sm *Sema, cfg const *Scfg, st const *ScfgState, op ScfgOp, out
    if sm.is_ptr(ty): ty=sm.tys[ty].a
    sid=sm.tys[ty].a; fid=resolved_callee_fid(sm,op.origin_expr)
    vector=fid<sm.fns.len && sm.fns[fid].recv==sid && sm.fns[fid].module==sm.structs[sid].module
- slot_keys(sm,cfg,st,op.place,expr,out,vector)
+ slot_keys(sm,cfg,st,op.place,expr,out,vector,true)
 
-pkg slot_keys(sm *Sema, cfg const *Scfg, st const *ScfgState, pid, expr uint, out *Vec<uint>, vector bool=false) uses alloc:
+pkg slot_keys(sm *Sema, cfg const *Scfg, st const *ScfgState, pid, expr uint, out *Vec<uint>, vector bool=false, method bool=false) uses alloc:
  out.clear()
  out.push(place_key(cfg, pid))
  expr_key=if expr!=NO: expr_place_key(sm, cfg.fn_id, expr) else: NO
@@ -46,6 +46,7 @@ pkg slot_keys(sm *Sema, cfg const *Scfg, st const *ScfgState, pid, expr uint, ou
   k=out[i]; i++
   base=slot_base(&st.deps,k)
   for d in st.deps:
+   if method && (k==out[0] || k==expr_key) && retained_param(sm,cfg,out[0],expr_key,expr,d): continue
    if vector && ((d.place==k && d.kind==0 && input_string(sm,cfg,d)) ||
                  (k==out[0] && key_root_only(d.place)==key_root_only(k) && string_field(sm,cfg,d))): continue
    target=slot_target(k,d,base)
@@ -208,6 +209,23 @@ pkg receiver_returned(sm *Sema, cfg const *Scfg, st *ScfgState, sum const *ScfgS
    efl=if is_lt: 0 as byte else: 4 as byte
    pend.push(ScfgDep{place=dst target=fk gen=0 origin=op.span kind=0 flags=efl})
  for pi..pend.len { d=pend[pi]; _=st.add_dep(d.place, d.target, d.gen, d.origin, d.kind, d.flags, d.storage_place, d.storage_tail) }
+ true
+
+// Retained string fields can be the only dependencies on the argument copy.
+// The helper still writes the incoming record.
+pkg retained_write(sm *Sema, cfg const *Scfg, st *ScfgState, src,expr,fields uint, sp ScfgSpan) bool uses alloc:
+ key=expr_place_key(sm,cfg.fn_id,expr)
+ if key_root_kind(key)!=SC_ROOT_PARAM || key_root_only(key)!=key: return false
+ slot=place_key(cfg,src); seen=false
+ use deps=vec.new<ScfgDep>(); collect_source_deps(&st.deps,slot,&deps)
+ for d in deps:
+  if !dep_physical(d): continue
+  if !retained_param(sm,cfg,slot,key,expr,d): return false
+  seen=true
+ if !seen || !incoming_parameter(sm,cfg,st,expr,key): return false
+ if fields==0 || (fields & (1<<63))!=0: st.invalidate_deps_on_except(key,key,sp,false)
+ else:
+  for i..63: if (fields & (1<<i))!=0: st.invalidate_deps_on_except(compose_field_key(key,i),key,sp,false)
  true
 
 pkg param_precise(sm *Sema, cfg const *Scfg, st const *ScfgState, src_pid, expr uint) bool uses alloc:

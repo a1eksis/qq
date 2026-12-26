@@ -18,26 +18,27 @@ pub(super) fn receiver_keys(c: &Checked, cfg: &Scfg, st: &State, op: ScfgOp) -> 
             f.recv == Some(sid) && f.module == c.types.structs[sid.0 as usize].module
         })
     });
-    collect_keys(c, cfg, st, op.place, expr, vector)
+    collect_keys(c, cfg, st, op.place, expr, vector, true)
 }
 
 pub(super) fn slot_keys(c: &Checked, cfg: &Scfg, st: &State, pid: u32, expression: Option<ExprId>) -> Vec<u64> {
-    collect_keys(c, cfg, st, pid, expression, false)
+    collect_keys(c, cfg, st, pid, expression, false, false)
 }
 
-fn collect_keys(c: &Checked, cfg: &Scfg, st: &State, pid: u32, expression: Option<ExprId>, vector: bool) -> Vec<u64> {
+fn collect_keys(c: &Checked, cfg: &Scfg, st: &State, pid: u32, expression: Option<ExprId>, vector: bool, method: bool) -> Vec<u64> {
     let mut keys = vec![place_key(cfg, pid)];
-    if let Some(id) = expression {
-        let expression_key = alias::expr_key(c, cfg, id, 0);
-        if expression_key != u64::MAX && !keys.contains(&expression_key) { keys.push(expression_key); }
-    }
-    if !expression.is_some_and(|id| has_ptr_base(c, id.0)) { return keys; }
+    let Some(id) = expression else { return keys };
+    let expression_key = alias::expr_key(c, cfg, id, 0);
+    if expression_key != u64::MAX && expression_key != keys[0] { keys.push(expression_key); }
+    if !has_ptr_base(c, id.0) { return keys; }
     let mut index = 0;
     while index < keys.len() {
         let key = keys[index];
         index += 1;
         let base = slot_base(&st.deps, key);
         for &d in &st.deps {
+            if method && (key == keys[0] || key == expression_key)
+                && retained_param(c, cfg, keys[0], expression_key, id.0, d) { continue; }
             // A retained string shares the lifetime of the input bytes.
             if vector && (d.place == key && d.kind == 0 && input_string(c, cfg, d)
                 || key == keys[0] && root_only(d.place) == root_only(key) && string_field(c, cfg, d)) { continue; }

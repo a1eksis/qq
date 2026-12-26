@@ -46,8 +46,18 @@ def exercise(compiler, work):
         good = check(compiler, work, src.replace("@take", ".take()"), ["test", "-t", "interp"])
         assert good.returncode == 0 and "1 passed" in good.stdout, (good.stdout, good.stderr)
     blocked = check(compiler, work, GUARD, ["check", "--json"])
-    assert blocked.returncode == 1 and any(e["code"] == "E123" and "managed" in e["msg"]
-                                         for e in json.loads(blocked.stdout)["errors"]), blocked
+    report = json.loads(blocked.stdout)
+    assert blocked.returncode == 1 and report["ok"] is False, blocked
+    errors = report["errors"]
+    assert [(e["code"], e["file"], e["line"], e["col"], e["msg"]) for e in errors] == [
+        ("E123", str(work / "main.qq"), 5, 2,
+         "cannot move 'b' while a 'defer' needs it (borrow it or let the new owner handle cleanup)"),
+        ("E123", str(work / "main.qq"), 4, 8, "use of moved owning value 'b'"),
+    ], (compiler, errors)
+    assert errors[0]["origin"] == {
+        "file": str(work / "main.qq"), "line": 4, "col": 2, "reason": "cleanup scheduled here", "chain": [],
+    }, (compiler, errors)
+    assert "origin" not in errors[1], (compiler, errors)
     print(f"PASS {compiler.name} field transfers and managed return")
 
 

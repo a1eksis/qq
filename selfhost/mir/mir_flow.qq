@@ -1,0 +1,52 @@
+/// All scalar consumers use the same verified plan. Each arm executes its
+/// own parallel copy schedule before transferring control to the target.
+import mir_ir.*; import mir_alloc.*; import mir_source; import mir_opt; import mir_locations
+import std/fs; import std/io; import std/os; import std/str
+
+_route<T>(g *T,p const *Plan,r Route,e Edge,next uint) uses alloc:
+ for i in r.first..r.end:
+  mv=p.moves[i]; g.move(mv.src,mv.dst)
+ g.jump(e.target,next)
+
+_emit<T>(g *T,m const *Mir,p const *Plan) bool uses alloc:
+ if !mir_locations.valid(m,p) || !g.start(m,p): return false
+ for i..m.blocks[0].params:
+  ty=m.code[i].ty
+  if !(ty in NUM,BIT,TEXT): return false
+  g.argument(i,ty,p.steps[i].dst)
+ g.body()
+ for bi,b in m.blocks:
+  g.block(bi)
+  for id in b.first+b.params..b.end:
+   s=p.steps[id]
+   if s.save!=ABSENT: g.move(s.dst,s.save)
+   if !g.step(m.code[id],s): return false
+  t=b.term; tail=p.tails[bi]
+  if t.kind==RET: g.result(tail.value)
+  elif t.kind==JUMP: _route(g,p,tail.yes,t.yes,bi+1)
+  else:
+   mark=g.condition(tail.value)
+   _route(g,p,tail.yes,t.yes,ABSENT)
+   if !g.otherwise(mark): return false
+   _route(g,p,tail.no,t.no,bi+1)
+ g.finish()
+
+// Publish the module only after all functions have passed replay and
+// every displacement, frame size and target-specific limit is known.
+pkg driver<T>(target *T,limit uint) int uses io alloc mem:
+ if os.argc()!=3: return 2
+ regs=str.parse_u64(os.argv(2)) !_: return 2
+ if regs>limit: return 2
+ use src=fs.read_all(os.argv(1)) !_: return 2
+ functions=mir_source.parse(src.as_str()) else return 1
+ use out=str.buf_new()
+ target.header(&out,functions.len)
+ for fid..functions.len:
+  o=mir_opt.optimize(&functions[fid]) else return 1
+  p=allocate(&o,regs) else return 1
+  use g=target.function(fid)
+  if !_emit(&g,&o,&p): return 1
+  g.append(&out,fid)
+ target.complete(&out)
+ if !io.write_all_fd(1,out.as_str()): return 2
+ 0

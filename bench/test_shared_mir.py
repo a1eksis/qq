@@ -52,6 +52,14 @@ change(s,t str) uint:
  a
 divide(s str,i,d uint) uint: (i/d)+(s[i] as uint)
 choose(b bool,v uint) uint: if b: v else: ~v
+nested(n uint) uint:
+ s=0
+ for i..n:
+  if i==4: continue
+  for j..n:
+   if j>i: break
+   if (i+j)&1==0: s+=i^j
+ s
 """
 
 
@@ -94,6 +102,8 @@ def vectors():
         yield 5, (x, y, z), (2 * (x + y) * (y + z) ^ x) + y * z
         yield 6, (x, y), (((x << (y & 63)) & MASK) ^ (x >> (y & 63))) // (y | 1)
         yield 9, (0, n, d), n // d + DATA[n] if d and n < len(DATA) else None
+        if k < 15:
+            yield 11, (n,), sum(i ^ j for i in range(n) if i != 4 for j in range(i + 1) if (i + j) % 2 == 0)
     yield 7, (0,), sum(DATA)
     yield 7, (1,), 0
     yield 8, (0, 0), sum(DATA)
@@ -106,17 +116,22 @@ def vectors():
     yield 10, (MASK, 7), None
 
 
-def harness():
-    rows = []
+def expected():
     for fid, args, result in vectors():
-        fields = ",".join(f"UINT64_C({arg})" for arg in args)
         status = 0
         if result is None and (fid == 10 or (fid == 8 and args[0] >= 2)):
             status = 3
         elif result is None:
             # f3 indexes before dividing, f9 divides before indexing.
             status = 1 if fid == 8 or (fid == 3 and args[1] >= len(DATA)) or args[2] else 2
-        rows.append(f"{{f{fid},{{{fields}}},{status},UINT64_C({(result or 0) & MASK})}}")
+        yield fid, args, status, (result or 0) & MASK
+
+
+def harness():
+    rows = []
+    for fid, args, status, result in expected():
+        fields = ",".join(f"UINT64_C({arg})" for arg in args)
+        rows.append(f"{{f{fid},{{{fields}}},{status},UINT64_C({result})}}")
     body = """
 #include <stddef.h>
 #if __STDC_HOSTED__

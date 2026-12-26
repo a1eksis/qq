@@ -1,15 +1,15 @@
 /// Emit a checked scalar plan as leaf functions. Each encoder supplies
 /// register operations, branch fixups and a bounded ABI frame. All targets
 /// process the same edge moves and return the first failing check.
-import mir_ir.*; import mir_source; import mir_opt; import mir_alloc.*; import mir_locations
-import std/fs; import std/str; import std/io; import std/os; import std/vec
+import mir_ir.*; import mir_flow; import mir_alloc.*; import std/str; import std/vec
 
 struct Patch: off, label uint
 struct Function<T>:
  cpu T
  regs, blocks uint
  fix Vec<Patch>
-Function<T>.close() uses alloc { cpu.close(); fix.close() }
+ labels Vec<uint>
+Function<T>.close() uses alloc { cpu.close(); fix.close(); labels.close() }
 
 Function<T>.read(loc,scratch uint) uint uses alloc:
  if loc<regs: return cpu.reg(loc)
@@ -28,16 +28,12 @@ Function<T>.move(src,dst uint) uses alloc:
 
 Function<T>.exit(off,code uint) uses alloc: fix.push(Patch{=off label=blocks+code})
 
-Function<T>.route(p const *Plan,r Route,e Edge,next uint) uses alloc:
- for i in r.first..r.end:
-  mv=p.moves[i]
-  move(mv.src,mv.dst)
- if e.target!=next:
-  off=cpu.jump()
-  fix.push(Patch{=off label=e.target})
+Function<T>.jump(target,next uint) uses alloc:
+ if target==next: return
+ off=cpu.jump()
+ fix.push(Patch{=off label=target})
 
 Function<T>.step(v Inst,s Step) bool uses alloc:
- if s.save!=ABSENT: move(s.dst,s.save)
  dst=if s.dst<regs: cpu.reg(s.dst) else: cpu.tmp(0)
  if v.op==LIT: cpu.literal(dst,v.x)
  elif binary(v.op):
@@ -59,41 +55,35 @@ Function<T>.step(v Inst,s Step) bool uses alloc:
  write(s.dst,dst)
  true
 
-Function<T>.emit(m const *Mir,p const *Plan) bool uses alloc:
- if !mir_locations.valid(m,p): return false
+Function<T>.start(m const *Mir,p const *Plan) bool uses alloc:
  regs=p.regs; blocks=m.blocks.len
- count=m.blocks[0].params
- if !cpu.start(regs,p.slots,count): return false
- use labels=vec.zeros<uint>(blocks+4)
- for i..count:
-  ty=m.code[i].ty
-  if !(ty in NUM,BIT,TEXT): return false
-  off=cpu.argument(i,ty)
-  if ty!=NUM: exit(off,BAD)
-  write(p.steps[i].dst,cpu.tmp(0))
- cpu.begin_body()
- for bi,b in m.blocks:
-  labels[bi]=cpu.pos()
-  for id in b.first+b.params..b.end:
-   if !step(m.code[id],p.steps[id]): return false
-  t=b.term; tail=p.tails[bi]
-  if t.kind==RET:
-   x=read(tail.value,cpu.tmp(0)); cpu.output(x)
-   off=cpu.jump(); exit(off,DONE)
-  elif t.kind==JUMP: route(p,tail.yes,t.yes,bi+1)
-  else:
-   x=read(tail.value,cpu.tmp(0)); other=cpu.if_zero(x)
-   route(p,tail.yes,t.yes,ABSENT)
-   here=cpu.pos()
-   if !cpu.patch(other,here): return false
-   route(p,tail.no,t.no,bi+1)
+ if !cpu.start(regs,p.slots,m.blocks[0].params): return false
+ labels.reset_zeros(blocks+4)
+ true
+
+Function<T>.argument(i,ty,dst uint) uses alloc:
+ off=cpu.argument(i,ty)
+ if ty!=NUM: exit(off,BAD)
+ write(dst,cpu.tmp(0))
+
+Function<T>.body() uses alloc: cpu.begin_body()
+Function<T>.block(bi uint) { at=cpu.pos(); labels[bi]=at }
+Function<T>.result(src uint) uses alloc:
+ x=read(src,cpu.tmp(0)); cpu.output(x)
+ off=cpu.jump(); exit(off,DONE)
+Function<T>.condition(src uint) uint uses alloc:
+ x=read(src,cpu.tmp(0)); cpu.if_zero(x)
+Function<T>.otherwise(off uint) bool:
+ here=cpu.pos(); cpu.patch(off,here)
+
+Function<T>.finish() bool uses alloc:
  // Share one cleanup sequence. Only emit statuses used by this function.
  used=0
  for f in fix: if f.label>=blocks: used|=1<<(f.label-blocks)
  use exits=vec.new<uint>()
  while used!=0:
   status=ctz(used); used&=used-1
-  labels[blocks+status]=cpu.pos()
+  at=cpu.pos(); labels[blocks+status]=at
   cpu.status(status)
   if used!=0: exits.push(cpu.jump())
  cleanup=cpu.pos()
@@ -111,24 +101,15 @@ pkg words(out *str.Buf,code const []word) uses alloc:
   out.push_u64(w as uint)
   if i%8==7 || i+1==code.len: out.push_byte('\n')
 
-// The system linker binds symbols after all displacements are final.
-// Buffer the whole module so a declined function cannot leak partial output.
+Function<T>.append(out *str.Buf,fid uint) uses alloc:
+ out.push(f".globl f{fid}\n.type f{fid},@function\nf{fid}:\n")
+ cpu.assembly(out)
+ out.push(f".size f{fid},.-f{fid}\n")
+
+struct Target<T>: create Fn() T uses alloc
+Target<T>.header(out *str.Buf,n uint) uses alloc: out.push(".text\n")
+Target<T>.function(fid uint) Function<T> uses alloc: Function<T>{cpu=create()}
+Target<T>.complete(out *str.Buf) uses alloc: out.push(".section .note.GNU-stack,\"\",@progbits\n")
 pkg driver<T>(limit uint,create Fn() T uses alloc) int uses io alloc mem:
- if os.argc()!=3: return 2
- regs=str.parse_u64(os.argv(2)) !_: return 2
- if regs>limit: return 2
- use src=fs.read_all(os.argv(1)) !_: return 2
- functions=mir_source.parse(src.as_str()) else return 1
- use out=str.buf_new()
- out.push(".text\n")
- for fid..functions.len:
-  o=mir_opt.optimize(&functions[fid]) else return 1
-  p=allocate(&o,regs) else return 1
-  use g=Function<T>{cpu=create()}
-  if !g.emit(&o,&p): return 1
-  out.push(f".globl f{fid}\n.type f{fid},@function\nf{fid}:\n")
-  g.cpu.assembly(&out)
-  out.push(f".size f{fid},.-f{fid}\n")
- out.push(".section .note.GNU-stack,\"\",@progbits\n")
- io.print(out.as_str())
- 0
+ target=Target<T>{=create}
+ mir_flow.driver(&target,limit)

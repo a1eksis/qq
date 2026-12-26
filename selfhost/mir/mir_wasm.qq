@@ -1,0 +1,138 @@
+/// Standalone wasm32 scalar module. The four i32 arguments are the output
+/// address, argument address, view table address and view count. Each view
+/// is two little-endian u32 words. The result status matches the native ABI.
+import ast; import wasm_enc as w; import mir_flow; import mir_ir.*; import mir_alloc.*; import std/str
+
+OUT=0; ARGS=1; TABLE=2; COUNT=3; PC=4; VIEW=5; MEMORY=6; FIRST=7
+struct Emit:
+ b str.Buf
+ blocks, current, nested uint
+ cyclic bool
+Emit.close() uses alloc: b.close()
+
+Emit.fail_if(status uint) uses alloc:
+ w.op(&b,w.IF); w.op(&b,w.VOID)
+ w.i32c_u(&b,status); w.op(&b,w.RET); w.op(&b,w.END)
+
+// Widen addresses before adding lengths so the checks cannot wrap.
+Emit.widen(id uint) uses alloc { w.lget(&b,id); w.op(&b,w.I64_ZEXT32) }
+Emit.range_end() uses alloc:
+ w.op(&b,w.I64_ADD); w.lget(&b,MEMORY); w.op(&b,w.I64_GT_U); fail_if(BAD)
+
+Emit.start(m const *Mir,p const *Plan) bool uses alloc:
+ blocks=m.blocks.len
+ locals=p.regs+p.slots+1
+ if locals+FIRST>50000 || blocks>10000: return false
+ for bi,bb in m.blocks:
+  for arm..edges(bb.term): if edge_at(bb.term,arm).target<=bi: cyclic=true
+ w.uleb(&b,2)
+ w.uleb(&b,2); w.op(&b,w.I32)
+ w.uleb(&b,locals+1); w.op(&b,w.I64)
+ w.mem_size(&b); w.op(&b,w.I64_ZEXT32); w.i64c(&b,16); w.op(&b,w.I64_SHL); w.lset(&b,MEMORY)
+ widen(OUT); w.i64c(&b,8); range_end()
+ if m.blocks[0].params>0:
+  widen(ARGS); w.i64c(&b,m.blocks[0].params*8); range_end()
+ for i..m.blocks[0].params:
+  if m.code[i].ty==TEXT:
+   widen(TABLE); widen(COUNT); w.i64c(&b,3); w.op(&b,w.I64_SHL); range_end()
+   break
+ true
+
+Emit.view(src uint) uses alloc:
+ w.lget(&b,TABLE); w.lget(&b,FIRST+src); w.op(&b,w.I32_WRAP)
+ w.i32c(&b,3); w.op(&b,w.I32_SHL); w.op(&b,w.I32_ADD); w.lset(&b,VIEW)
+Emit.length() uses alloc { w.lget(&b,VIEW); w.mem_op(&b,w.I64_LD32_U,2,4) }
+
+Emit.argument(i,ty,dst uint) uses alloc:
+ w.lget(&b,ARGS); w.mem_op(&b,w.I64_LD,3,i*8); w.lset(&b,FIRST+dst)
+ if ty==BIT:
+  w.lget(&b,FIRST+dst); w.i64c(&b,1); w.op(&b,w.I64_GT_U); fail_if(BAD)
+ elif ty==TEXT:
+  w.lget(&b,FIRST+dst); widen(COUNT); w.op(&b,w.I64_GE_U); fail_if(BAD)
+  view(dst); w.lget(&b,VIEW); w.mem_op(&b,w.I64_LD32_U,2,0); length(); range_end()
+
+// Forward edges branch to the end of an enclosing block. Only graphs
+// with a backward edge need a loop and a table of re-entry labels.
+Emit.body() uses alloc:
+ if cyclic { w.op(&b,w.LOOP); w.op(&b,w.VOID) }
+ for i..blocks:
+  if i!=0 || cyclic { w.op(&b,w.BLOCK); w.op(&b,w.VOID) }
+ if cyclic:
+  w.lget(&b,PC); w.op(&b,w.BR_TABLE); w.uleb(&b,blocks)
+  for i..blocks: w.uleb(&b,i)
+  w.uleb(&b,0)
+
+Emit.block(bi uint) uses alloc:
+ current=bi
+ if bi!=0 || cyclic: w.op(&b,w.END)
+Emit.condition(src uint) uint uses alloc:
+ w.lget(&b,FIRST+src); w.op(&b,w.I32_WRAP); w.op(&b,w.IF); w.op(&b,w.VOID)
+ nested=1; 0
+Emit.otherwise(mark uint) bool uses alloc { w.op(&b,w.END); nested=0; true }
+Emit.jump(target,next uint) uses alloc:
+ if target==next: return
+ if target>current: w.br(&b,target-current-1+nested)
+ else:
+  w.i32c_u(&b,target); w.lset(&b,PC)
+  w.br(&b,blocks-current-1+nested)
+
+Emit.move(src,dst uint) uses alloc { w.lget(&b,FIRST+src); w.lset(&b,FIRST+dst) }
+Emit.step(v Inst,s Step) bool uses alloc:
+ if v.op==LIT: w.i64c(&b,v.x)
+ elif v.op in LENGTH,INDEX:
+  view(s.x)
+  if v.op==LENGTH: length()
+  else:
+   if v.proof==CHECKED:
+    w.lget(&b,FIRST+s.y); length(); w.op(&b,w.I64_GE_U); fail_if(BOUNDS)
+   w.lget(&b,VIEW); w.mem_op(&b,w.I32_LD,2,0); w.lget(&b,FIRST+s.y)
+   w.op(&b,w.I32_WRAP); w.op(&b,w.I32_ADD); w.mem_op(&b,w.I64_LD8_U,0,0)
+ elif binary(v.op):
+  if can_trap(v.op) && v.proof==CHECKED:
+   w.lget(&b,FIRST+s.y); w.op(&b,w.I64_EQZ); fail_if(DIV_ZERO)
+  ops=[w.I64_EQ,w.I64_NE,w.I64_LT_U,w.I64_LE_U,w.I64_GT_U,w.I64_GE_U,
+       w.I64_OR,w.I64_XOR,w.I64_AND,w.I64_SHL,w.I64_SHR_U,w.I64_ADD,w.I64_SUB,
+       w.I64_MUL,w.I64_DIV_U,w.I64_REM_U]
+  w.lget(&b,FIRST+s.x); w.lget(&b,FIRST+s.y); w.op(&b,ops[v.op-ast.BO_EQ])
+  if ast.is_cmp(v.op): w.op(&b,w.I64_ZEXT32)
+ else: return false
+ w.lset(&b,FIRST+s.dst)
+ true
+
+Emit.result(src uint) uses alloc:
+ w.lget(&b,OUT); w.lget(&b,FIRST+src); w.mem_op(&b,w.I64_ST,3,0)
+ w.i32c(&b,0); w.op(&b,w.RET)
+Emit.finish() bool uses alloc:
+ if cyclic { w.op(&b,w.END); w.op(&b,w.UNREACHABLE) }
+ w.op(&b,w.END)
+ true
+Emit.append(out *str.Buf,fid uint) uses alloc mem: w.put_body(out,&b)
+
+struct Target: count uint
+Target.header(out *str.Buf,n uint) uses alloc { count=n; w.uleb(out,n) }
+Target.function(fid uint) Emit uses alloc: Emit{b=str.buf_new()}
+Target.complete(out *str.Buf) uses alloc mem:
+ use code=out.take()
+ w.put_header(out)
+ use sec=str.buf_new()
+ w.uleb(&sec,1); w.op(&sec,0x60); w.uleb(&sec,4)
+ for i..4: w.op(&sec,w.I32)
+ w.uleb(&sec,1); w.op(&sec,w.I32)
+ w.section(out,w.SEC_TYPE,&sec); sec.clear()
+ w.uleb(&sec,count)
+ for i..count: w.uleb(&sec,0)
+ w.section(out,w.SEC_FUNC,&sec); sec.clear()
+ w.uleb(&sec,1); w.uleb(&sec,0); w.uleb(&sec,1)
+ w.section(out,w.SEC_MEM,&sec); sec.clear()
+ w.uleb(&sec,count+1); w.put_exp(&sec,"memory",2,0)
+ use name=str.buf_new()
+ for i..count:
+  name.clear(); name.push_byte('f'); name.push_u64(i)
+  w.put_exp(&sec,name.as_str(),0,i)
+ w.section(out,w.SEC_EXPORT,&sec)
+ // Keep the emitted instructions independent of the production peepholes.
+ w.op(out,w.SEC_CODE); w.put_body(out,&code)
+
+main() int uses io alloc mem:
+ target=Target{}
+ mir_flow.driver(&target,64)

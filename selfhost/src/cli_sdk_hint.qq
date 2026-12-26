@@ -68,12 +68,16 @@ _valid(name str) bool:
  for b in name: if !str.is_alnum(b): return false
  true
 
+_module_file(sp *Pool,name str) str uses io alloc mem:
+ dir=cli_aux.find_cli_std_dir(sp)
+ if dir.len==0: return ""
+ join2(sp,pkg_cache.join_raw(sp,dir,name),".qq")
+
 pkg module_exists(name str) bool uses io alloc mem:
  if !_valid(name): return false
  use sp=pool_new()
- dir=cli_aux.find_cli_std_dir(&sp)
- if dir.len==0: return false
- fs.is_file(join2(&sp,pkg_cache.join_raw(&sp,dir,name),".qq"))
+ file=_module_file(&sp,name)
+ file.len>0 && fs.is_file(file)
 
 _selector(raw str,fold bool=false) str:
  if raw.len<=4||raw[3]!='/': return ""
@@ -116,6 +120,11 @@ pkg from_search(raw str,paths const *Vec<str>) uses io alloc:
  _print(names[..hints.len])
 
 pkg load_docs(sp *Pool,ctx *ast.Ctx,files *Vec<str>) bool uses io alloc mem:
+ for i..files.len:
+  arg=files[i]; name=_selector(arg)
+  if name.len==0 || str.ends_with(arg,".qq") || fs.path_kind(arg)!=fs.PK_DIR: continue
+  file=_module_file(sp,name)
+  if file.len>0 && fs.path_kind(file)==fs.PK_FILE: files[i]=file
  if load.load_files(ctx,files): return true
  if ctx.diags.len!=1||ctx.diags[0].code!="E001": return false
  // Only annotate the loader's unreadable root, not a later root or a failed import.

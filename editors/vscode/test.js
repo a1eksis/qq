@@ -63,6 +63,7 @@ _count(values Vec<Shade>) uint:
     assert.match(enumContext, style === 3 ? /return Weight_Light/ : /return Weight\.Light/)
     assert.match(enumContext, style === 1 ? /Ink\(shade=Shade\.Light, weight=Weight\.Heavy\)/ : style === 3 ? /shade: Shade_Light, weight: Weight_Heavy/ : /shade: Shade\.Light, weight: Weight\.Heavy/)
     assert.match(enumContext, style === 1 ? /for shade in shades:[\s\S]*Shade\.Light/ : style === 2 ? /for \(const shade of shades\)[\s\S]*Shade\.Light/ : /for _, shade := range shades[\s\S]*Shade_Light/)
+    require('./reading/str.test')(read, preview, style)
     const effectfulChain = read(`_bump(x *uint) uint:\n *x += 1\n *x\n_chain(x *uint) bool:\n 0 < _bump(x) <= 3\n`, style)
     if (style === 1) assert.match(effectfulChain.text, /0 < _bump\(x\) <= 3/)
     else {

@@ -1,0 +1,58 @@
+/// Read explicit std/str predicates on plain text values.
+import ast.*
+import view_expr.*
+import view_names
+
+// Python membership reverses the operands. Keep calls, indexing and conversions
+// in source order, including the implicit conversion from a buffer to a string.
+_text(use v *View,id uint) bool:
+ with tree
+ e=exprs[id]
+ if e.kind==EK_STR: return str.is_utf8(e.s)
+ if e.kind!=EK_IDENT: return false
+ b=v.binding(e.s) else return false
+ b.ty<tys.len&&tys[b.ty].kind==TE_NAMED&&tys[b.ty].s=="str"
+
+_standard(use v *View,f Expr) bool:
+ with tree
+ ns=""
+ if f.kind==EK_FIELD:
+  base=exprs[f.a]
+  if base.kind!=EK_IDENT: return false
+  ns=base.s
+ elif f.kind!=EK_IDENT: return false
+ if view_scope.implicit(v)||view_names.std_module(v,ns,f.s,true)!="str": return false
+ // The file reader cannot resolve an ambiguous import or a user type named str.
+ symbol=if ns.len>0: ns else: f.s
+ for m in imports:
+  if m.kind==IK_ALL&&m.path!="std/str": return false
+  if import_alias(m)==symbol&&(ns.len==0||m.path!="std/str"): return false
+  for i..m.item_n:
+   name=imp_items[m.item_s+i].name
+   if name=="str"||name==symbol&&(ns.len>0||m.path!="std/str"): return false
+ for d in decls:
+  if d.name=="str"&&d.kind in DK_STRUCT,DK_ENUM,DK_IFACE: return false
+  if d.name==symbol&&d.kind in DK_FN,DK_EXTERN: return false
+ for decl in fndecls:
+  for i..decl.tp_n: if strs[decl.tp_s+i]=="str": return false
+  for i..decl.rtp_n: if strs[decl.rtp_s+i]=="str": return false
+ true
+
+pkg predicate(use v *View,e Expr,outer uint,negative bool=false) bool uses alloc:
+ with tree
+ f=exprs[e.a]
+ if !(f.s in "starts_with","ends_with","contains")||negative&&f.s!="contains": return false
+ if e.c!=0||tree.explicit_args(&e)!=2: return false
+ a=cargs[e.d];b=cargs[e.d+1]
+ if a.has_name||b.has_name||!_text(v,a.val)||!_text(v,b.val)||!_standard(v,f): return false
+ if lang==PY&&f.s=="contains":
+  if outer>=3: v.put("(")
+  v.expr(b.val);v.put(if negative: " not in " else: " in ");v.expr(a.val)
+  if outer>=3: v.put(")")
+ else:
+  v.expr(a.val,11)
+  if f.s=="contains": v.put(".includes(")
+  elif f.s=="starts_with": v.put(if lang==PY: ".startswith(" else: ".startsWith(")
+  else: v.put(if lang==PY: ".endswith(" else: ".endsWith(")
+  v.hint(view_layout.ARGS);v.expr(b.val);v.hint(view_layout.END);v.put(")")
+ true

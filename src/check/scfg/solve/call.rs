@@ -162,19 +162,9 @@ pub(super) fn receiver(c: &Checked, op: ScfgOp) -> Option<ExprId> {
     if let Expr::Field { base, .. } = c.program.arena.get_expr(*callee).0 { Some(*base) } else { None }
 }
 
-fn inline_storage(c: &Checked, ty: crate::types::TyId, depth: u8) -> bool {
-    if depth >= 8 { return true; }
-    let ty = match *c.types.get(ty) { Ty::Ptr { inner, .. } => inner, _ => ty };
-    match *c.types.get(ty) {
-        Ty::Array { .. } => true,
-        Ty::Struct(s) => c.types.structs[s.0 as usize].fields.iter().any(|f| inline_storage(c, f.ty, depth + 1)),
-        _ => false,
-    }
-}
-
 fn non_owning_record(c: &Checked, facts: &Facts, id: ExprId) -> bool {
     let ty = match *c.types.get(c.ty_of(id)) { Ty::Ptr { inner, .. } => inner, _ => c.ty_of(id) };
-    matches!(c.types.get(ty), Ty::Struct(_)) && !facts.owns(ty) && !inline_storage(c, ty, 0)
+    matches!(c.types.get(ty), Ty::Struct(_)) && !facts.owns(ty) && !receiver::inline_storage(c, ty, 0)
 }
 
 fn preserve_pointer_return(c: &Checked, eid: u32) -> bool {
@@ -287,7 +277,12 @@ pub(super) fn transfer_call(c: &Checked, cfg: &Scfg, st: &mut State, facts: &Fac
     let recv = receiver(c, op);
     let args = actual_args(c, op.origin_expr);
     let arg_place = |i: usize| cfg.values.get(op.aux as usize + i).copied().unwrap_or(SC_NO);
-    if emit_it && st.trust == 0 { assign::check_slots(c, cfg, st, op, out); }
+    if emit_it && st.trust == 0 {
+        if cs.glob_p & 1 != 0 && op.place != SC_NO && let Some(id) = recv.filter(|id| !namespace_expr(c, *id)) {
+            receiver::global_receiver(c, cfg, st, op, id, out);
+        }
+        assign::check_slots(c, cfg, st, op, out);
+    }
     let view_arg = |arg: super::super::args::ActualArg| is_view_expr(c, arg.expr.0)
         || super::super::args::parameter_ty(c, op.origin_expr, arg.param).is_some_and(|ty| is_view_ty(c, ty));
     // A reset can be a scalar write. Expire the previous allocations before installing a fresh return.

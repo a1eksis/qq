@@ -236,6 +236,47 @@ pub(super) fn returned(c: &Checked, cfg: &Scfg, st: &mut State, facts: &Facts, s
     true
 }
 
+pub(super) fn inline_storage(c: &Checked, ty: crate::types::TyId, depth: u8) -> bool {
+    if depth >= 8 { return true; }
+    let ty = match *c.types.get(ty) { Ty::Ptr { inner, .. } => inner, _ => ty };
+    match *c.types.get(ty) {
+        Ty::Array { .. } => true,
+        Ty::Struct(s) => c.types.structs[s.0 as usize].fields.iter().any(|f| inline_storage(c, f.ty, depth + 1)),
+        _ => false,
+    }
+}
+
+// The receiver itself is borrowed. An explicit by-value argument has its own
+// storage in this frame, whereas self and incoming pointers refer to the caller.
+fn frame_storage(c: &Checked, cfg: &Scfg, key: u64) -> bool {
+    if root_kind(key) != SC_ROOT_PARAM { return local_temp(key); }
+    let slot = key & 0x00ff_ffff;
+    slot != 0 && slot < SC_CAPTURE_BASE && cfg.function(c).and_then(|f| f.params.get(slot as usize - 1))
+        .is_some_and(|p| !matches!(c.types.get(p.1), Ty::Ptr { .. }))
+}
+
+pub(super) fn global_receiver(c: &Checked, cfg: &Scfg, st: &State, op: ScfgOp, id: ExprId, out: &mut Vec<Diag>) {
+    let key = place_key(cfg, op.place);
+    if !has_ptr_base(c, id.0) {
+        if frame_storage(c, cfg, key) { emit(out, diag(DIAG_ESCAPE, cfg, key, op.span, op.span, op.span)); }
+        return;
+    }
+    // A pointer field publishes its pointee, never the intermediate pointer slots.
+    let ptr = matches!(c.types.get(c.ty_of(id)), Ty::Ptr { .. });
+    if let Some((keys, first, _)) = assign::selection(c, cfg, &st.deps, op.place, true, ptr) && first > 0 {
+        if let Some(&target) = keys[first..].iter().find(|&&k| k != key && frame_storage(c, cfg, k)) {
+            emit(out, diag(DIAG_ESCAPE, cfg, target, op.span, op.span, op.span));
+        }
+        return;
+    }
+    // Explicit dereferences can be materialized into a temporary without a loan.
+    let expr = alias::expr_key(c, cfg, id, 0);
+    if let Some(d) = st.deps.iter().find(|d| (d.place == key || d.place == expr)
+        && d.lifetime() && (local_temp(d.target) || d.address && frame_storage(c, cfg, d.target))) {
+        emit(out, diag(DIAG_ESCAPE, cfg, d.target, op.span, d.origin, op.span));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

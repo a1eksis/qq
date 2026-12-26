@@ -73,7 +73,7 @@ MEM_CAST=1 as byte
 MEM_UNALIGNED=2 as byte
 ARR_CONST=1 as byte
 ARR_PACKED=2 as byte
-struct ExprInfo: ty, rk, r1, r2, r3, r4, iface_impl uint, fallible bool, arr_flags, mem_ops, array_slot byte, closure_arm word, err_s, err_n, ord_s, ord_n uint
+struct ExprInfo: ty uint, rk, iface_impl word, r1, r2, r3, r4 uint, fallible bool, arr_flags, mem_ops, array_slot byte, closure_arm word, err_s, err_n, ord_s, ord_n uint
 struct StmtInfo: var_id, var2_id, var_ty, extra uint, is_new, flag bool, closure_arm word
 struct PatBind: var_id, ty uint
 struct PatInfo: vid, b_s, b_n uint, is_const, is_str bool
@@ -172,11 +172,14 @@ Sema.mk_struct(sid uint) uint uses alloc mem:
 Sema.mk_enum(eid uint) uint uses alloc mem: _intern_u((6 << 32) | eid, K_ENUM, eid, 0, false)
 Sema.mk_iface(iid uint) uint uses alloc mem: _intern_u((7 << 32) | iid, K_IFACE, iid, 0, false)
 
-Sema.intern_iface_impl(iid uint, sid uint, fids *Vec<uint>) uint uses alloc mem:
- k = (iid << 32) | sid
- if idx = iimpl_map.get(k): return idx
- fs = push_tids(fids); idx = iimpls.len
- iimpls.push(IfaceImpl{=iid sid fids_s=fs fids_n=fids.len}); iimpl_map.set(k, idx); idx
+pkg Sema.add_iface_impl(iid, sid uint, fids *Vec<uint>, at SourceLoc) uint uses alloc mem io:
+ // ExprInfo reserves NO for an absent implementation.
+ idx = iimpls.len
+ if idx >= NO:
+  err_code(ctx,"E116",at.file,at.line,at.col,"too many interface implementations")
+  return NO
+ fs = push_tids(fids)
+ iimpls.push(IfaceImpl{=iid sid fids_s=fs fids_n=fids.len}); iimpl_map.set((iid << 32) | sid, idx); idx
 
 clos_ret(t Ty) uint: t.c & 0xffffffff
 clos_eff(t Ty) uint: t.c >> 32
@@ -264,7 +267,7 @@ Sema._callback_site(id uint) uses alloc:
  callback_sites.grow_zeros(i+1)
  callback_sites[i]|=1<<(id&63)
 
-pkg Sema.set_callback(id,rk,fid uint) uses alloc:
+pkg Sema.set_callback(id uint, rk word, fid uint) uses alloc:
  _callback_site(id)
  einfo[id].rk=rk; einfo[id].r1=fid
 

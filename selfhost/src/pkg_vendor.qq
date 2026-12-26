@@ -2,9 +2,6 @@
 
 import pkg_cache.*; import pkg_lock.*; import pool.*
 
-pkg present(sp *Pool,root,name,sha str) bool uses io alloc mem:
- fs.path_kind(join_raw(sp,join_raw(sp,root,"vendor"),name))!=fs.PK_MISSING || fs.path_kind(pkg_cache_dir(sp,sha))!=fs.PK_MISSING
-
 /// A published package must match its pin even when a cache entry also exists.
 pkg verified(sp *Pool,root,name,sha str,err *str,allow_missing bool=false) str uses io alloc mem:
  base=join_raw(sp,root,"vendor")
@@ -21,17 +18,33 @@ pkg verified(sp *Pool,root,name,sha str,err *str,allow_missing bool=false) str u
 /// Stage each missing tree next to its destination and check the copied bytes.
 pkg publish(sp *Pool,root str,pins const *Vec<LockedPkg>,err *str) bool uses io alloc mem:
  dest=join_raw(sp,root,"vendor")
- if fs.path_kind(dest)==fs.PK_MISSING:
-  fs.make_dir(dest) !_ { *err="vendor_mkdir"; return false }
- if !require_real_dir(sp,dest,err): return false
+ missing=fs.path_kind(dest)==fs.PK_MISSING
+ if !missing&&!require_real_dir(sp,dest,err): return false
+ pending=vec.new<uint>()
  for i..pins.len:
+  kind=if missing: fs.PK_MISSING else: fs.path_kind(join_raw(sp,dest,pins[i].name))
+  if kind==fs.PK_DIR: continue
+  if kind!=fs.PK_MISSING { *err=join2(sp,"vendor_not_dir:",pins[i].name); return false }
+  pending.push(i)
+ // Locked resolution has already matched these pins to active dependencies.
+ if pending.len>0:
+  for i..pins.len:
+   p=&pins[i]
+   if !str.starts_with(p.source,"path:"): continue
+   local=p.source[5..]
+   src=if path.is_abs(local): local else: join_raw(sp,root,local)
+   if pkg_tree_output.affects_source(sp,src,dest) { *err=join2(sp,"vendor_inside_source:",p.name); return false }
+ cache=if pending.len>0: check_cache_parents(sp,false,err) else: ""
+ if pending.len>0&&cache.len==0: return false
+ if missing:
+  fs.make_dir(dest) !_ { *err="vendor_mkdir"; return false }
+  if !require_real_dir(sp,dest,err): return false
+ for i in pending:
   p=&pins[i]
   dst=join_raw(sp,dest,p.name)
-  if fs.path_kind(dst)==fs.PK_DIR: continue
-  if fs.path_kind(dst)!=fs.PK_MISSING { *err=join2(sp,"vendor_not_dir:",p.name); return false }
   stage=join_raw(sp,dest,join3(sp,p.name,".tmp.",random_hex(sp)))
   fs.make_dir(stage) !_ { *err=join2(sp,"vendor_mkdir:",p.name); return false }
-  if !copy_tree_safe(sp,pkg_cache_dir(sp,p.sha),stage,err)||hash_dir(sp,stage,err)!=p.sha:
+  if !copy_tree_safe(sp,join_raw(sp,cache,p.sha),stage,err)||hash_dir(sp,stage,err)!=p.sha:
    _=fs.remove_all(stage)
    if (*err).len==0: *err=join2(sp,"vendor_copy:",p.name)
    return false

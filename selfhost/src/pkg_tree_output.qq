@@ -1,0 +1,32 @@
+/// Detect output that would change the files included in a package snapshot.
+import pool.*
+
+// A new output may have several missing parents. Resolve the existing prefix
+// first so aliases and relative paths refer to the same source directory.
+_future(sp *Pool,p str,win bool) str uses io alloc mem:
+ cur=p
+ if win&&str.contains(cur,"\\") { sep=str.replace_all(cur,"\\","/"); cur=sp.take(&sep) }
+ // Retain the drive when a relative path has no existing parent yet.
+ if win&&source_path.has_drive(cur)&&source_path.volume(cur)==0: cur=join3(sp,cur[..2],"./",cur[2..])
+ tail=""
+ while true:
+  real=pkg_cache.canon(sp,cur)
+  if real.len>0: return source_path.logical(sp,pkg_cache.join_raw(sp,real,tail),win)
+  parent=source_path.parent(cur,win)
+  if parent==cur: return ""
+  tail=pkg_cache.join_raw(sp,path.base(cur),tail)
+  cur=parent
+ ""
+
+pkg affects_source(sp *Pool,src,dst str) bool uses io alloc mem:
+ root=pkg_cache.canon(sp,src)
+ if root.len==0: return false
+ win=source_path.volume(root)>0
+ out=_future(sp,dst,win)
+ if out.len<root.len: return false
+ if win:
+  if !str.eq_ignore_ascii(out[..root.len],root): return false
+  if out.len>root.len&&root[root.len-1]!='/'&&out[root.len]!='/': return false
+ elif !pkg_cache.path_within(out,root): return false
+ rel=str.strip_prefix(out[root.len..],"/")
+ !pkg_cache.ignored_parent(rel)&&!pkg_cache.is_ignored(path.base(rel))

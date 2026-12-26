@@ -10,7 +10,7 @@ _join_raw(sp *Pool,a,b str) str uses alloc mem:
  if a[a.len-1]=='/': return join2(sp,a,b)
  join3(sp,a,"/",b)
 
-pkg cache_root_alias(sp *Pool,parent,part str) str uses io alloc mem:
+_cache_root_alias(sp *Pool,parent,part str) str uses io alloc mem:
  if parent!="/"||!(part=="tmp"||part=="var"): return ""
  target=if part=="tmp": "/private/tmp" else: "/private/var"
  resolved=fs.real_path(_join_raw(sp,parent,part)) !_: return ""
@@ -18,20 +18,27 @@ pkg cache_root_alias(sp *Pool,parent,part str) str uses io alloc mem:
  if resolved.as_str()!=target||fs.path_kind(target)!=fs.PK_DIR: return ""
  sp.dup(target)
 
-pkg check_cache_chain(sp *Pool,p str,err *str) bool uses io alloc mem:
+// Walk the original components before returning a path safe to create.
+pkg checked_root(sp *Pool,p str,err *str) str uses io alloc mem:
  win=source_path.on_windows()
- if win&&_drive_relative(p) { *err=join2(sp,"cache_ambiguous_path:",p); return false }
+ if win&&_drive_relative(p) { *err=join2(sp,"cache_ambiguous_path:",p); return "" }
  scan=sp.dup(p)
  if win&&str.contains(p,"\\") { b=str.replace_all(p,"\\","/"); scan=sp.take(&b) }
  vol=if win: source_path.volume(scan) else: 0; i=0; cur=""
  if vol>0:
   n=if vol==2: 3 else: vol
   cur=sp.dup(scan[..n]); i=n
- elif scan.len>0&&scan[0]=='/' { cur="/"; i=1 }
+ elif scan.len>0&&scan[0]=='/':
+  if win:
+   root=fs.real_path("\\") !_ { *err="cache_root_fail"; return "" }
+   defer: root.close()
+   cur=source_path.logical(sp,root.as_str(),true)
+  else: cur="/"
+  i=1
  else:
-  cwd=fs.real_path(".") !_ { *err="cwd_fail"; return false }
+  cwd=fs.real_path(".") !_ { *err="cwd_fail"; return "" }
   defer: cwd.close()
-  cur=sp.dup(cwd.as_str())
+  cur=if win: source_path.logical(sp,cwd.as_str(),true) else: sp.dup(cwd.as_str())
  while i<scan.len:
   while i<scan.len&&scan[i]=='/': i++
   if i>=scan.len: break
@@ -40,19 +47,19 @@ pkg check_cache_chain(sp *Pool,p str,err *str) bool uses io alloc mem:
   part=scan[st..i]
   if part==".": continue
   if part=="..":
-   if fs.path_kind(cur)!=fs.PK_DIR { *err=join2(sp,"not_dir:",cur); return false }
-   cur=if cur=="/"||source_path.volume(cur)==cur.len||(source_path.volume(cur)==2&&cur.len==3): cur else: str.path_dir(cur)
+   if fs.path_kind(cur)!=fs.PK_DIR { *err=join2(sp,"not_dir:",cur); return "" }
+   cur=source_path.parent(cur,win)
    continue
-  if win&&!path.is_safe_rel(part) { *err=join2(sp,"cache_bad_path:",part); return false }
+  if win&&!path.is_safe_rel(part) { *err=join2(sp,"cache_bad_path:",part); return "" }
   parent=cur
   cur=_join_raw(sp,cur,part)
   kind=fs.path_kind(cur)
   if kind==fs.PK_LINK:
-   alias=cache_root_alias(sp,parent,part)
+   alias=_cache_root_alias(sp,parent,part)
    if alias.len>0 { cur=alias; continue }
-   *err=join2(sp,"symlink:",cur); return false
-  if kind!=fs.PK_MISSING&&kind!=fs.PK_DIR { *err=join2(sp,"not_dir:",cur); return false }
- true
+   *err=join2(sp,"symlink:",cur); return ""
+  if kind!=fs.PK_MISSING&&kind!=fs.PK_DIR { *err=join2(sp,"not_dir:",cur); return "" }
+ cur
 
 test "cache path drive roots distinguish absolute and relative forms":
  assert(_drive_relative("C:")&&_drive_relative("c:cache"))
@@ -60,6 +67,6 @@ test "cache path drive roots distinguish absolute and relative forms":
 
 test "cache temp aliases are limited to root components":
  sp=pool_new()
- assert(cache_root_alias(&sp,"/private","tmp")=="")
- assert(cache_root_alias(&sp,"/","other")=="")
+ assert(_cache_root_alias(&sp,"/private","tmp")=="")
+ assert(_cache_root_alias(&sp,"/","other")=="")
  sp.close()

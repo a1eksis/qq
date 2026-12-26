@@ -258,7 +258,7 @@ fn cache_alias(path: &Path) -> Option<PathBuf> {
 #[cfg(not(target_os = "macos"))]
 fn cache_alias(_path: &Path) -> Option<PathBuf> { None }
 
-fn validate_cache_chain(path: &Path) -> Result<(), String> {
+fn checked_cache_root(path: &Path) -> Result<PathBuf, String> {
     let raw = path.as_os_str().to_string_lossy();
     let bytes = raw.as_bytes();
     if cfg!(windows) && bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':'
@@ -310,12 +310,18 @@ fn validate_cache_chain(path: &Path) -> Result<(), String> {
             }
         }
     }
-    Ok(())
+    Ok(current)
 }
 
 fn cache_path(pin: &str) -> Result<PathBuf, String> {
-    let cache = cache_dir();
-    validate_cache_chain(&cache)?;
+    let configured = cache_dir();
+    let checked = checked_cache_root(&configured)?;
+    // Rooted Windows paths without a volume keep the working drive or share.
+    let cache = if cfg!(windows) && configured.has_root() && !configured.is_absolute() {
+        checked
+    } else {
+        configured
+    };
     let base = cache.join("sha256");
     let path = base.join(pin);
     for p in [&cache, &base, &path] {

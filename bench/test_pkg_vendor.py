@@ -2,6 +2,7 @@
 """Check member-specific dependency chains and replay vendored locks in both compilers."""
 import argparse
 import json
+import os
 from pathlib import Path
 import subprocess
 import tempfile
@@ -150,12 +151,92 @@ def aliases(p):
     command(p, "info", "second", fail="vendor_drift:second")
 
 
+def workspace_output(p):
+    # Build from a member whose local dependency contains the workspace.
+    for relative, allowed in (("suite", False), ("ignored/target/suite", True)):
+        p.select(f"{relative}/app")
+        ws = p.app.parent
+        library = ws.parent.parent if allowed else ws
+        source = p.app.relative_to(library)
+        p.lock = ws / "qq.lock"
+        p.config.update(QQ_CACHE=str(p.base / "outside-cache"), QQ_CACHE_DIR=str(p.base / "outside-checks"))
+        workspace = '[workspace]\nmembers=["app"]\n'
+        if library != ws:
+            ws.joinpath("qq.toml").write_text(workspace)
+        library.joinpath("qq.toml").write_text(manifest("suite", V, {}, workspace if library == ws else ""))
+        (p.app / "src/main.qq").write_text("main() int: 0\n")
+        dep = "/".join([".."] * len(source.parts))
+        p.doc.write_text(manifest("app", V, {"common": V}) + f'suite={{path="{dep}"}}\n')
+        p.sync(common=V, suite=V)
+        if not allowed:
+            command(p, "vendor", cwd=p.app / "src", fail="vendor_inside_source:suite")
+            assert not (ws / "vendor").exists()
+        else:
+            for _ in range(2):
+                assert command(p, "vendor", cwd=p.app / "src") == {"ok": True, "n": 2}
+            assert {entry.name for entry in (ws / "vendor").iterdir()} == {"common", "suite"}
+        command(p, "sync", "--locked", cwd=p.app / "src")
+
+
+def cache_output(p):
+    p.select()
+    p.doc.write_text('[deps]\nunits={path="../units"}\n')
+    (p.app / "src/main.qq").write_text("import units\nmain() int: units.value()\n")
+    units = p.base / "units"
+    units.mkdir()
+    (units / "qq.toml").write_text(manifest("units", V, {}))
+    (units / "lib.qq").write_text("value() int: 9\n")
+    for cache, error in (
+        (str(units / ".cache"), "cache_inside_source"),
+        (f"{units}/target//../leak", f"not_dir:{(units / 'target').as_posix()}"),
+        (f"{units}/.git///./../leak", f"not_dir:{(units / '.git').as_posix()}"),
+        ("../units/targeted/cache", "cache_inside_source"),
+    ):
+        p.config["QQ_CACHE"] = cache
+        p.cmd("sync", fail=error)
+        assert not (p.app / cache).exists()
+    for name in ("target", ".git", "targeted", "leak"):
+        assert not (units / name).exists()
+    sibling = p.base / "units-sibling"
+    p.config["QQ_CACHE"] = f"{sibling}/missing/../cache"
+    error = f"not_dir:{(sibling / 'missing').as_posix()}"
+    command(p, "cache", "dir", fail=error)
+    p.cmd("sync", fail=error)
+    assert not sibling.exists()
+    (sibling / "anchor").mkdir(parents=True)
+    p.config["QQ_CACHE"] = f"{sibling}/anchor//../cache"
+    p.sync(units=V)
+    assert (sibling / "cache/sha256").is_dir()
+    old = p.lock.read_bytes()
+    p.config["QQ_CACHE"] = str(units / "target/cache")
+    p.sync(units=V)
+    assert p.lock.read_bytes() == old
+    assert (units / "target/cache/sha256").is_dir()
+    p.config["QQ_CACHE"] = f"{units}/target//../leak"
+    p.cmd("sync", fail="cache_inside_source")
+    assert not (units / "leak").exists()
+
+
+def cache_pinned(p):
+    p.select(common=V)
+    p.sync(common=V)
+    p.registry.rename(p.base / "offline")
+    p.config["QQ_CACHE"] = f"{p.app}/src//../cache"
+    p.sync(common=V)
+    p.check()
+    if os.name != "nt":
+        alias = p.base / "linked-cache"
+        alias.symlink_to(p.cache, target_is_directory=True)
+        p.config["QQ_CACHE"] = str(alias)
+        command(p, "sync", fail=f"symlink:{alias}")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--qq", type=Path, default=ROOT / "bin/qq")
     parser.add_argument("--qqc", type=Path, default=ROOT / "target/release/qqc")
     args = parser.parse_args()
-    for case in why, vendor, shared_pin, aliases:
+    for case in why, vendor, shared_pin, aliases, workspace_output, cache_output, cache_pinned:
         with tempfile.TemporaryDirectory(prefix="qq-vendor-") as d:
             case(Project(Path(d).resolve(), args.qq.resolve(), args.qqc.resolve()))
         print(case.__name__, "PASS")

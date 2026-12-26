@@ -94,9 +94,13 @@ cache_root(sp *Pool) str uses io alloc mem:
   if profile.len > 0 && source_path.on_windows(): home = profile
  join_raw(sp, home, ".qq/pkg")
 
-pkg_cache_dir(sp *Pool, hash str) str uses io alloc mem:
- r = cache_root(sp)
- join_raw(sp, join_raw(sp, r, "sha256"), hash)
+pkg_cache_dir(sp *Pool, hash str, err ?*str=none) str uses io alloc mem:
+ detail = ""
+ base = check_cache_parents(sp, true, &detail)
+ if base.len == 0:
+  if out=err: *out=detail
+  return ""
+ join_raw(sp, base, hash)
 
 _put_le64(buf []byte, v uint):
  x = v
@@ -298,14 +302,8 @@ copy_tree_safe(sp *Pool, src str, dst str, err *str, depth uint = 0) bool uses i
  true
 
 check_cache_parents(sp *Pool, allow_missing bool, err *str) str uses io alloc mem:
- r = cache_root(sp)
- if !pkg_cache_paths.check_cache_chain(sp,r,err): return ""
- if r=="/tmp"&&fs.path_kind(r)==fs.PK_LINK:
-  alias=pkg_cache_paths.cache_root_alias(sp,"/","tmp")
-  if alias.len>0: r=alias
- if r=="/var"&&fs.path_kind(r)==fs.PK_LINK:
-  alias=pkg_cache_paths.cache_root_alias(sp,"/","var")
-  if alias.len>0: r=alias
+ r=pkg_cache_paths.checked_root(sp,cache_root(sp),err)
+ if r.len==0: return ""
  rk = fs.path_kind(r)
  if rk == fs.PK_LINK || (rk != fs.PK_MISSING && rk != fs.PK_DIR):
   *err = join2(sp, "symlink:", r)
@@ -350,13 +348,14 @@ _mkdir_p(path str) bool uses io:
 /// Verifies `expected_sha` (if non-empty, must be valid 64-hex & match), then atomically stores in cache.
 store_dir(sp *Pool, src str, expected_sha str, err *str, replace str="", after str="") str uses io alloc mem state:
  if expected_sha.len > 0 && !is_valid_sha256(expected_sha) { *err = "bad_expected_sha"; return "" }
+ base = check_cache_parents(sp, true, err)
+ if base.len == 0: return ""
+ if pkg_tree_output.affects_source(sp,src,base) { *err = "cache_inside_source"; return "" }
  // For a manifest edit validate the original pin against the staged copy.
  editing=replace.len>0
  hex=if editing && expected_sha.len>0: expected_sha else: hash_dir(sp,src,err)
  if hex.len == 0: return ""
  if expected_sha.len > 0 && hex != expected_sha { *err = join2(sp, "sha_mismatch:", hex[..12]); return "" }
- base = check_cache_parents(sp, true, err)
- if base.len == 0: return ""
  if fs.path_kind(base) == fs.PK_MISSING:
   if !_mkdir_p(base) || !require_real_dir(sp, base, err):
    if (*err).len == 0: *err = "mkdir_cache"
@@ -449,14 +448,15 @@ print_err(msg str, as_json bool, code int) int uses io alloc:
 
 cmd_cache(sp *Pool, sub str, as_json bool) int uses io alloc mem:
  act = if sub.len == 0: "dir" else: sub
- r = cache_root(sp)
+ err = ""
  if act in "dir", "path":
+  r = cache_root(sp)
+  if pkg_cache_paths.checked_root(sp,r,&err).len==0: return print_err(err,as_json,1)
   if as_json:
    sb = str.buf_new(); sb.push("{\"dir\":"); json.push_str(&sb, r); sb.push_byte('}')
    io.println(sb.as_str())
   else: io.println(r)
   return 0
- err = ""
  if act == "ls":
   base = check_cache_parents(sp, true, &err)
   if base.len == 0: return print_err(err, as_json, 1)

@@ -1,0 +1,26 @@
+import std/json
+import std/str
+
+strict_uint(s str) ?uint:
+ value=str.parse_u64_strict(s) !_: return none
+ value
+
+check(src str) uses panic:
+ raw=json.obj_iter(src); typed=json.obj_iter(src)
+ while raw.next() as item:
+  ks,ke,vs,ve,num=typed.next_span_with_u64() else trap()
+  assert(src[ks..ke]==item.0&&src[vs..ve]==item.1)
+  expect=strict_uint(item.1)
+  assert(num==expect)
+ assert(typed.next_span_with_u64()==none&&raw.ok()==typed.ok())
+
+test "JSON unsigned member word scan keeps tails, separators, and overflow":
+ for digits in ["0","1","90","819","4058","23456","988765","7654321","12345678","123456789","9223372036854775808","18446744073709551615","18446744073709551616","9999999999999999999999999"]:
+  buf=str.buf_from("{\"short\":"); buf.push(digits); buf.push_byte('}')
+  check(buf.as_str())
+  buf.truncate(buf.len-1); buf.push(",\"long_member\":"); buf.push(digits); buf.push(",\"z\":false}")
+  check(buf.as_str())
+ for malformed in ["{\"x\":000}","{\"x\":1289x}","{\"x\":1.}","{\"x\":67890123e+}"]:
+  check(malformed)
+ for nested in ["{\"x\":234567.5}","{\"x\":123456789e+2}","{ \"x\" : 4972 }","{\"café\":1234,\"x\":-7}","{\"\\u006b\":12345,\"other\":{\"v\":12}}"]:
+  check(nested)

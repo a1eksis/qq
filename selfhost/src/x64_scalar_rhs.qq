@@ -1,0 +1,73 @@
+/// Evaluate a bounded tree of pure integer operations in scratch registers.
+
+import ast.*; import tys.*; import x64_asm.*; import x64_gen.*; import x64_reg
+
+_wide(ty uint) bool: ty == T_U64 || ty == T_I64
+_alu(op uint) bool: op in BO_ADD, BO_SUB, BO_MUL, BO_AND, BO_OR, BO_XOR
+
+_pure(g *XGen, eid uint) bool:
+ _wide(g.sm.einfo[eid].ty) && drop_plan.expr_acts(g.sm, eid).1 == 0 && !drop_plan.has_temp(g.sm, eid)
+
+_const(g *XGen, eid uint) bk_util.OptU:
+ e = g.sm.einfo[eid]; k = g.sm.ctx.exprs[eid].kind
+ if (k != EK_INT && e.rk != RK_CONST) || !_pure(g, eid): return bk_util.OptU{}
+ bk_util.const_u64(g.sm, eid)
+
+_src(g *XGen, eid uint) uint:
+ if !_pure(g, eid): return 0
+ r = x64_reg.pinned_of(g, eid); if r != 0: return r
+ c = _const(g, eid); if c.ok: return x64_opt2.find_hc(g, c.v)
+ 0
+
+_fit(g *XGen, eid, spare uint, fuel *uint) bool uses mem:
+ if *fuel == 0 || !_pure(g, eid): return false
+ *fuel -= 1
+ sm = g.sm; ex = sm.ctx.exprs[eid]; e = sm.einfo[eid]
+ if (ex.kind == EK_IDENT && e.rk == RK_LOCAL) || _const(g, eid).ok: return true
+ if ex.kind == EK_UNARY && ex.a in UO_NEG, UO_BNOT: return _fit(g, ex.b, spare, fuel)
+ if ex.kind != EK_BINARY: return false
+ c = _const(g, ex.c)
+ if ex.a in BO_SHL, BO_SHR: return c.ok && _fit(g, ex.b, spare, fuel)
+ if !_alu(ex.a) || !_fit(g, ex.b, spare, fuel): return false
+ (c.ok && x64_opt.fits_i32(c.v)) || _src(g, ex.c) != 0 || (spare > 0 && _fit(g, ex.c, spare - 1, fuel))
+
+_emit_i(g *XGen, op, r, c uint) uses alloc:
+ if op == BO_ADD: g.a.add_i(r, c as int)
+ elif op == BO_SUB: g.a.sub_i(r, c as int)
+ elif op == BO_MUL:
+  if c in 2, 3, 5, 9: g.a.lea_idx(r, r, r, if c == 2: 0 elif c == 3: 1 elif c == 5: 2 else: 3, 0)
+  elif c != 1: g.a.imul_i(r, r, c as int)
+ elif op == BO_AND: g.a.and_i(r, c as int)
+ elif op == BO_OR: g.a.or_i(r, c as int)
+ else: g.a.xor_i(r, c as int)
+
+_emit(g *XGen, eid uint, regs const []uint) uses alloc:
+ sm = g.sm; ex = sm.ctx.exprs[eid]; e = sm.einfo[eid]; dst = regs[0]
+ c = _const(g, eid)
+ if c.ok:
+  r = x64_opt2.find_hc(g, c.v)
+  if r == 0: g.a.mov_ri64(dst, c.v) else: g.a.mov_rr(dst, r)
+  return
+ if ex.kind == EK_IDENT { ld_loc(g, dst, e.r1, e.ty); return }
+ if ex.kind == EK_BINARY && x64_opt3.try_emit_bin_to_reg(g, eid, e.ty, dst): return
+ _emit(g, ex.b, regs)
+ if ex.kind == EK_UNARY { if ex.a == UO_NEG: g.a.neg(dst) else: g.a.not_(dst); return }
+ rc = _const(g, ex.c)
+ if ex.a == BO_SHL { g.a.shl_i(dst, rc.v); return }
+ if ex.a == BO_SHR { if e.ty == T_I64: g.a.sar_i(dst, rc.v) else: g.a.shr_i(dst, rc.v); return }
+ if rc.ok && x64_opt.fits_i32(rc.v) { _emit_i(g, ex.a, dst, rc.v); return }
+ src = _src(g, ex.c)
+ if src == 0 { _emit(g, ex.c, regs[1..]); src = regs[1] }
+ x64_opt4.emit_alu_reg(g, ex.a, dst, src, e.ty)
+
+pkg try_emit(g *XGen, op, lhs, rhs, ty uint) bool uses alloc mem:
+ if !g.release || g.debug || !_wide(ty) || !_alu(op): return false
+ if !(g.sm.ctx.exprs[rhs].kind in EK_BINARY, EK_UNARY): return false
+ fuel = 18
+ if !_fit(g, rhs, 2, &fuel) || x64_reg.has_blk_expr(g.sm, lhs): return false
+ // These three registers are outside the local register pool on both ABIs.
+ regs uint[3] = [RCX, R10, R11]
+ x64_expr.emit_val(g, lhs, 0)
+ _emit(g, rhs, regs[..])
+ x64_opt4.emit_alu_reg(g, op, RAX, RCX, ty)
+ true

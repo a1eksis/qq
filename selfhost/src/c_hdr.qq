@@ -355,14 +355,27 @@ emit_header(sm *Sema, p const *AbiPlan, is_dll bool) str uses alloc mem:
  b.push("\n#ifdef __cplusplus\n}\n#endif\n")
  sm.ctx.sp.dup(b.as_str())
 
+_push_def_name(b *str.Buf, prefix, name str) uses alloc:
+ if name.len == 0: return
+ plain = true; segment_start = true
+ for ch in name:
+  if ch < ' ' || ch == '"': return
+  // Lowercase names avoid DEF keywords. GNU tools read digit-led components as numbers.
+  if !('a'<=ch<='z' || (ch in '.', '-', '_') || (!segment_start && str.is_digit(ch))): plain = false
+  segment_start = ch == '.'
+ b.push(prefix)
+ if !plain: b.push_byte('"')
+ b.push(name)
+ if !plain: b.push_byte('"')
+ b.push_byte('\n')
+
 /// Emits a Windows Module-Definition `.def` export table for `-t dll`.
 emit_def(sm *Sema, p const *AbiPlan, lib_name str) str uses alloc mem:
  use b = str.buf_with_cap(128)
- if lib_name.len > 0 && !str.contains(lib_name, "\"") && !str.contains(lib_name, " ") && !str.contains(lib_name, "\n") && !str.contains(lib_name, "\r"):
-  b.push("LIBRARY "); b.push(lib_name); b.push_byte('\n')
+ _push_def_name(&b, "LIBRARY ", lib_name)
  b.push("EXPORTS\n")
  for i..p.fids.len:
-  b.push("    "); b.push(sm.fns[p.fids[i]].name); b.push_byte('\n')
+  _push_def_name(&b, "    ", sm.fns[p.fids[i]].name)
  sm.ctx.sp.dup(b.as_str())
 
 _emit_static_asserts(p const *AbiPlan, sm const *Sema, b *str.Buf) uses alloc:

@@ -242,6 +242,56 @@ int main(void) {
         subprocess.run([binary], check=True, timeout=30)
 
 
+def check_dll_def_name(exe: Path, directory: Path) -> list[str]:
+    directory.mkdir()
+    source = directory / "library.qq"
+    source.write_text(
+        "increment(value int) int: value + 1\n"
+        "LIBRARY(value int) int: increment(value) + 1\n",
+        encoding="utf-8",
+    )
+    cc = shutil.which("x86_64-w64-mingw32-gcc")
+    objdump = shutil.which("x86_64-w64-mingw32-objdump")
+    readobj = shutil.which("llvm-readobj")
+    import_tools = [
+        (tool, flags)
+        for tool, flags in (("x86_64-w64-mingw32-dlltool", ()), ("llvm-dlltool", ("-m", "i386:x86-64")))
+        if shutil.which(tool)
+    ]
+    can_link = cc and (objdump or readobj) and import_tools
+    inspect = [objdump, "-p"] if objdump else [readobj, "--coff-imports"]
+    for stem, quote in (
+        ("arithmetic_tools", False),
+        ("arithmetic tools", True),
+        ("arithmetic.2", True),
+        ("arithmetic.LIBRARY", True),
+    ):
+        link = quote and can_link
+        dll = stem + ".dll"
+        output = directory / (dll if link else stem + ".c")
+        built = run(exe, ["build", "-t", "dll", "--emit-header", "--emit-def", "-o", str(output), str(source)])
+        assert built.returncode == 0 and output.is_file(), (exe, built.stdout, built.stderr)
+        definition = output.with_suffix(".def").read_text(encoding="utf-8")
+        library = f'"{dll}"' if quote else dll
+        assert definition == f'LIBRARY {library}\nEXPORTS\n    increment\n    "LIBRARY"\n', definition
+        if not link:
+            continue
+        consumer = output.with_suffix(".c")
+        consumer.write_text(
+            f'#include "{stem}.h"\nint main(void) {{ return increment(4) != 5 || LIBRARY(4) != 6; }}\n',
+            encoding="utf-8",
+        )
+        import_line = ("DLL Name: " if objdump else "Name: ") + dll
+        for tool, flags in import_tools:
+            archive = directory / f"{stem}-{tool}.a"
+            binary = directory / f"{stem}-{tool}.exe"
+            subprocess.run([tool, *flags, "-d", output.with_suffix(".def"), "-l", archive], check=True, timeout=30)
+            subprocess.run([cc, "-std=c11", consumer, archive, "-o", binary], check=True, timeout=30)
+            imports = subprocess.check_output([*inspect, binary], text=True, timeout=30, env=dict(os.environ, LC_ALL="C"))
+            assert import_line in [line.strip() for line in imports.splitlines()], imports
+    return [tool for tool, _ in import_tools] if can_link else ["DEF"]
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--qqc", type=Path, default=ROOT / "target/release/qqc")
@@ -305,10 +355,14 @@ def main() -> None:
                     raise SystemExit(f"Stage0 and Selfhost diagnostics differ for {name}: {results}")
 
         if os.name != "nt" and args.only != "stage0":
-            check_c_header_names(args.qq.resolve(), directory / "header-selfhost")
+            paths = [("selfhost", args.qq.resolve())]
             if args.only == "both":
                 forwarding = seed_copy(directory / "forwarding", args.qqc.resolve(), forward_to=args.qq.resolve())
-                check_c_header_names(forwarding, directory / "header-stage0-dispatch")
+                paths.append(("stage0-dispatch", forwarding))
+            for route, compiler in paths:
+                check_c_header_names(compiler, directory / f"header-{route}")
+                tools = check_dll_def_name(compiler, directory / f"dll-{route}")
+                print(f"PASS {route} DLL basename with {', '.join(tools)}")
 
         runtime = ", ".join(abi_targets) if abi_targets else "no C ABI runtime toolchain"
         print(f"PASS extern FFI checks across {', '.join(name for name, _ in compilers)}, {len(GOOD)} safe, {len(BAD)} rejected, {len(UNRESOLVED)} no-cascade, ABI runtime {runtime}")

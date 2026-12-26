@@ -323,3 +323,33 @@ env_join_into(a *Env, b *Env) uses alloc:
   if av.lo != bv.lo || av.hi != bv.hi || av.slo != bv.slo || av.shi != bv.shi || av.tn.val != bv.tn.val || av.tn.mask != bv.tn.mask:
    a.vals[i] = v_join(*av, *bv)
  a.over = a.over || b.over; a.br = a.br || b.br
+
+// Exact unsigned order for guards over at most eight scalar keys.
+// A row holds all successors, so transitivity never fills a work list.
+pkg struct GuardOrder: le,ne uint[8]
+
+GuardOrder._link(x,y uint):
+ suffix=le[y]|(1<<y)
+ for i..8:
+  if i==x||(le[i]&(1<<x))!=0: le[i]|=suffix
+
+pkg GuardOrder.assume(x,r,y uint):
+ if r in R_LTU,R_NE: ne[x]|=1<<y
+ if r in R_LTU,R_LEU,R_EQ: _link(x,y)
+ if r==R_EQ: _link(y,x)
+
+pkg GuardOrder.contradiction() bool:
+ for i..8:
+  bits=ne[i]&(le[i]|(1<<i))
+  while bits!=0:
+   j=ctz(bits)
+   if i==j||(le[j]&(1<<i))!=0: return true
+   bits&=bits-1
+ false
+
+// Equating the indices forces a known distinct pair into the same cycle.
+pkg GuardOrder.proves(x,y uint,distinct bool) bool:
+ if !distinct: return x==y||(le[x]&(1<<y))!=0
+ copy=*self
+ copy.assume(x,R_EQ,y)
+ copy.contradiction()

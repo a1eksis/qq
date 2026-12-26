@@ -2,23 +2,22 @@
 //! A failed proof leaves the original call conflict intact.
 use super::*;
 use crate::ast::BinOp;
-use crate::verify::range::{Limits, Rel, State as Domain, Val};
-
-const LIMITS: Limits = Limits { rels: 48, conds: 0, slots: 0, steps: 64 };
+use crate::verify::{GuardOrder, Rel};
 
 #[derive(Default)]
 struct Proof {
     keys: [u64; 8],
-    facts: Domain,
+    len: usize,
+    facts: GuardOrder,
 }
 
 impl Proof {
-    fn slot(&mut self, key: u64) -> Option<u32> {
-        let n = self.facts.vals.len();
-        if let Some(i) = self.keys[..n].iter().position(|&k| k == key) { return Some(i as u32); }
+    fn slot(&mut self, key: u64) -> Option<usize> {
+        let n = self.len;
+        if let Some(i) = self.keys[..n].iter().position(|&k| k == key) { return Some(i); }
         *self.keys.get_mut(n)? = key;
-        self.facts.vals.push(Val::TOP);
-        Some(n as u32)
+        self.len += 1;
+        Some(n)
     }
 }
 
@@ -77,7 +76,8 @@ impl Guard<'_> {
             (Ge, true) | (Lt, false) => (b, Rel::LeU, a),
             _ => return None,
         };
-        proof.facts.add_rel(x, r, y, LIMITS).then_some(())
+        proof.facts.assume(x, r, y);
+        Some(())
     }
 }
 
@@ -107,7 +107,8 @@ pub(super) fn prove(c: &Checked, cfg: &Scfg, st: &State, root: u64, a: u64, b: u
         if edge.target != edge.target2 {
             if edge.flags != SC_GUARD || guard.assume(&mut proof, ExprId(edge.aux), block == edge.target, 6).is_none() { break; }
             let (Some(x), Some(y)) = (proof.slot(a), proof.slot(if a == b { root } else { b })) else { break };
-            if proof.facts.check_rel(x, if indices { Rel::Ne } else { Rel::LeU }, y) == Some(true) { return true; }
+            if proof.facts.contradiction() { break; }
+            if proof.facts.proves(x, y, indices) { return true; }
         }
         block = edge.block;
     }

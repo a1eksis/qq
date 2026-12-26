@@ -4,13 +4,14 @@ import verify_rel; import verify_smt.*
 
 struct Proof:
  keys uint[8]
- facts Env
+ len uint
+ facts verify_rel.GuardOrder
 
-Proof._slot(key uint) uint uses alloc:
- n=facts.vals.len
+Proof._slot(key uint) uint:
+ n=len
  for i..n: if keys[i]==key: return i
  if n==8: return NO
- keys[n]=key; facts.vals.push(v_top()); n
+ keys[n]=key; len++; n
 
 struct Guard:
  sm *Sema
@@ -30,7 +31,7 @@ Guard._operand(id uint) uint:
  NO
 
 // Require every leaf to be pure, even on the right of a short circuit.
-Guard._assume(p *Proof, id uint, truth bool, depth uint) bool uses alloc:
+Guard._assume(p *Proof, id uint, truth bool, depth uint) bool:
  if depth==0 || id>=sm.ctx.exprs.len: return false
  e=sm.ctx.exprs[id]
  if e.kind==EK_CHAINED:
@@ -43,17 +44,18 @@ Guard._assume(p *Proof, id uint, truth bool, depth uint) bool uses alloc:
   return _assume(p,e.b,truth,depth-1) && _assume(p,e.c,truth,depth-1)
  _compare(p,e.a,e.b,e.c,truth)
 
-Guard._compare(p *Proof, cmp, lhs, rhs uint, truth bool) bool uses alloc:
+Guard._compare(p *Proof, cmp, lhs, rhs uint, truth bool) bool:
  if !is_cmp(cmp): return false
  x=_operand(lhs); y=_operand(rhs)
  if x==NO || y==NO: return false
  a=p._slot(x); b=p._slot(y)
  if a==NO || b==NO: return false
  op=if truth: cmp else: verify_rel.inv_bo(cmp)
- if op in BO_GT,BO_GE: return verify_rel.env_add_rel(&p.facts,b,if op==BO_GT: R_LTU else: R_LEU,a)
- verify_rel.env_add_rel(&p.facts,a,verify_rel.bo_rel(op,false),b)
+ if op in BO_GT,BO_GE: p.facts.assume(b,if op==BO_GT: R_LTU else: R_LEU,a)
+ else: p.facts.assume(a,verify_rel.bo_rel(op,false),b)
+ true
 
-pkg prove(sm *Sema, cfg const *Scfg, st const *ScfgState, root, a, b uint, indices bool) bool uses alloc:
+pkg prove(sm *Sema, cfg const *Scfg, st const *ScfgState, root, a, b uint, indices bool) bool:
  if st.current_op==0 || st.current_op>cfg.ops.len || st.is_addressed(a) || st.is_addressed(b) || (indices && a==b): return false
  end=st.current_op-1; stop=end; block=cfg.ops[end].block
  use p=Proof{}
@@ -76,7 +78,7 @@ pkg prove(sm *Sema, cfg const *Scfg, st const *ScfgState, root, a, b uint, indic
   if edge.target!=edge.target2:
    if edge.flags!=SC_GUARD || !g._assume(&p,edge.aux,block==edge.target,6): break
    x=p._slot(a); y=p._slot(if a==b: root else: b)
-   if x==NO || y==NO: break
-   if verify_rel.env_check_rel(&p.facts,x,if indices: R_NE else: R_LEU,y)==CM_TRUE: return true
+   if x==NO || y==NO || p.facts.contradiction(): break
+   if p.facts.proves(x,y,indices): return true
   block=edge.block
  false

@@ -25,7 +25,14 @@ set(a *uint, b uint) uint:
 """
 SWAP = "swap(&s[i],&s[j])"
 MERGE = "merge(s[..i],s[j..])"
+# A long weak chain fills a bounded relation table. The strict middle
+# link must distinguish both earlier keys from e, in either insertion order.
+CHAIN = "a<=b<=c<=d<=e<=f<=g && g<=h && a!=b"
+PRESSURE = "(((i<=s.len && i!=s.len) && (j<=s.len && j!=s.len)) && ((i<=k && j<=k) && (i<k && i==j)))"
 ACCEPT = (
+    f"if {PRESSURE}: swap(&s[j],&s[k])",
+    f"if {CHAIN} && d!=e: swap(&s[b],&s[e])",
+    f"if d!=e && {CHAIN}: swap(&s[c],&s[e])",
     f"if i<j: {SWAP}",
     "if i<j: swap(b=&s[j],a=&s[i])",
     f"if i!=j: {SWAP}",
@@ -47,6 +54,9 @@ ACCEPT = (
     "for t in 0..s.len if t<j: swap(&s[t],&s[j])",
 )
 REJECT = (
+    f"if {PRESSURE}: swap(&s[i],&s[j])",
+    f"if {CHAIN} && d!=e: swap(&s[b],&s[d])",
+    f"if {CHAIN} && d!=e: swap(&s[e],&s[h])",
     f"if i<=j: {SWAP}",
     f"if i!=k && k<=j: {SWAP}",
     f"i<=j else return\n {SWAP}",
@@ -102,7 +112,7 @@ def main():
             source = HEADER
             expected = []
             for i, body in enumerate(cases):
-                source += f"probe{i}(s []uint,i,j,k uint):\n {body}\n"
+                source += f"probe{i}(s []uint,i,j,k,a,b,c,d,e,f,g,h uint):\n {body}\n"
                 if name == "reject":
                     expected.append(("E132", source.count("\n")))
             path.write_text(source)

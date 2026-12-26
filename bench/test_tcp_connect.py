@@ -258,10 +258,19 @@ def test_client(command, have_ipv6, have_dual_stack_name):
             assert (result.returncode, result.stdout, result.stderr) == (42, b"", b""), result
     if have_dual_stack_name:
         # Resolution order varies. The only listening candidate is IPv6.
-        with bind_loopback(socket.AF_INET6, listen=True) as listener:
-            # Keep the IPv4 destination on this port closed to new connections.
-            with bind_loopback(socket.AF_INET, listener.getsockname()[1]):
-                exchange(command, listener, "localhost", "timed")
+        attempts = 8
+        for attempt in range(attempts):
+            with bind_loopback(socket.AF_INET6, listen=True) as listener:
+                # The IPv6 ephemeral port can already be in use on IPv4.
+                try:
+                    refusal = bind_loopback(socket.AF_INET, listener.getsockname()[1])
+                except OSError as exc:
+                    if exc.errno != errno.EADDRINUSE or attempt + 1 == attempts:
+                        raise
+                    continue
+                with refusal:
+                    exchange(command, listener, "localhost", "timed")
+                break
     print(f"PASS {command[0]} {command[1] if len(command) > 1 else 'generated C11'} TCP loopback", flush=True)
 
 

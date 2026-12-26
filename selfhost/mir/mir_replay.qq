@@ -34,26 +34,6 @@ _inst(m const *Mir,b Block,id uint) bool:
 
 _empty(e Edge) bool: e.target==0 && e.first==0 && e.count==0
 
-// The instruction and argument arenas must each be covered exactly once.
-// A block's first incoming edge must be forward, so no orphan SCC can hide
-// behind a back edge. Other incoming edges can target any non-entry block.
-_layout(m const *Mir) bool:
- if m.blocks.len==0 || !(m.result in NUM,BIT): return false
- next=0
- for b in m.blocks:
-  if b.first!=next || b.end<next || b.end>m.code.len || b.params>b.end-next: return false
-  for id in next..b.end:
-   if id<m.blocks[0].params && m.code[id].ty==PENDING: return false
-   if !_inst(m,b,id): return false
-  t=b.term
-  if t.kind==RET:
-   if !_value(m,b,t.value,b.end,m.result) || !_empty(t.yes) || !_empty(t.no): return false
-  elif t.kind==JUMP:
-   if t.value!=0 || !_empty(t.no): return false
-  elif t.kind!=BRANCH || !_value(m,b,t.value,b.end,BIT): return false
-  next=b.end
- next==m.code.len
-
 // An index bound refers to the exact sibling text parameter.
 pkg length(v Inst) bool: v.op==LENGTH || (v.op==PARAM && v.proof==LEN_OF)
 _bounded(v Inst) bool: length(v) || (v.op==PARAM && v.proof==LE_LEN)
@@ -264,19 +244,35 @@ pkg replay(m const *Mir,v Inst,rs const []Range) bool:
  if v.op in BO_DIV,BO_REM: return rs[v.y].lo!=0
  (v.op in BO_ADD,BO_SUB,BO_MUL) && _no_wrap(v.op,rs[v.x],rs[v.y])
 
+// A local witness reads only validated instructions from its block.
+// Incoming claims and ownership still have to pass their separate checks.
 pkg verify(m const *Mir) ?VerifiedMir uses alloc:
- if !_layout(m): return none
- if !_incoming(m): return none
+ if m.blocks.len==0 || !(m.result in NUM,BIT): return none
+ entry=m.blocks[0].params
+ next=0
  has_owners=false
  use rs=vec.new<Range>()
- for id,v in m.code:
-  if linear(v.ty): has_owners=true
-  if v.op==PARAM || v.proof==CHECKED: continue
-  if v.proof==RANGE:
-   // Unoptimized bodies need no interval table. Each requested prefix
-   // uses only the earlier instructions already checked by this pass.
-   if rs.cap==0: rs.reserve(m.code.len)
-   while rs.len<id: advance(&rs,m.code[rs.len])
-  if !replay(m,v,rs[..]): return none
+ for b in m.blocks:
+  if b.first!=next || b.end<next || b.end>m.code.len || b.params>b.end-next: return none
+  for id in next..b.end:
+   v=m.code[id]
+   if (id<entry && v.ty==PENDING) || !_inst(m,b,id): return none
+   if linear(v.ty): has_owners=true
+   if v.op==PARAM || v.proof==CHECKED: continue
+   if v.proof==RANGE:
+    // Only a requested prefix needs intervals. Every earlier instruction
+    // has already passed its local shape and proof checks.
+    if rs.cap==0: rs.reserve(m.code.len)
+    while rs.len<id: advance(&rs,m.code[rs.len])
+   if !replay(m,v,rs[..]): return none
+  t=b.term
+  if t.kind==RET:
+   if !_value(m,b,t.value,b.end,m.result) || !_empty(t.yes) || !_empty(t.no): return none
+  elif t.kind==JUMP:
+   if t.value!=0 || !_empty(t.no): return none
+  elif t.kind!=BRANCH || !_value(m,b,t.value,b.end,BIT): return none
+  next=b.end
+ // Validate exact edge coverage and reject orphan cycles.
+ if next!=m.code.len || !_incoming(m): return none
  if has_owners && !mir_loans.check(m): return none
  VerifiedMir{body=m}

@@ -156,9 +156,9 @@ def test_c11_and_native_debuginfo(qq: str, td: Path):
     b1 = td / "nat_g1"
     b2 = td / "nat_g2"
     r1 = run([qq, "build", "-t", "native", "-g", "-o", str(b1), str(p)])
+    # Relocate the SDK with its private dependencies.
     sdk = td / "renamed-sdk"
-    sdk.mkdir()
-    shutil.copyfile(ROOT / "std" / "math.qq", sdk / "math.qq")
+    shutil.copytree(ROOT / "std", sdk, symlinks=True)
     r2 = subprocess.run([qq, "build", "-t", "native", "-g", "-o", str(b2), str(p)], cwd=ROOT,
                         env=dict(os.environ, QQ_STD=str(sdk)), capture_output=True, text=True)
     assert r1.returncode == 0 and r2.returncode == 0, r1.stderr + r2.stderr

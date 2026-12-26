@@ -346,14 +346,22 @@ impl Checker<'_> {
         choice.report(self, "E115", span, format!("struct '{}' has no field '{name}'", self.types.display(ty)));
     }
 
+    fn visible_enum_module(&self, from: usize, eid: EnumId) -> Option<usize> {
+        let en = &self.types.enums[eid.0 as usize];
+        let name = en.generic_origin.as_ref().map_or(en.name.as_str(), |(_, n, _)| n);
+        (en.module < self.modules.len() && !self.hidden(from, en.module, name)).then_some(en.module)
+    }
+
     pub(super) fn suggest_member(&mut self, ctx: &FnCtx, span: Span, ty: TyId, name: &str, call: bool) {
         let mut choice = Choice::new(name);
+        let mut enum_id = None;
         let record = self.types.source_record(ty);
         if let Some((sid, _)) = record {
             choice.fields(self, ctx, sid, call);
         } else if !call && (self.types.is_slice_like(ty) || matches!(self.types.get(ty), Ty::Array { .. })) {
             choice.add("len"); choice.add("ptr");
         } else if call && let Some((eid, _)) = self.types.enum_id_of(ty) {
+            enum_id = Some(eid);
             for ((id, n), fid) in &self.enum_method_map {
                 if *id == eid && !self.method_hidden(ctx.module, *fid, n) { choice.add(n); }
             }
@@ -371,6 +379,8 @@ impl Checker<'_> {
                 let info = &self.types.structs[sid.0 as usize];
                 let base = info.generic_origin.as_ref().map_or(&info.name, |(_, n, _)| n);
                 if !self.hidden(ctx.module, info.module, base) { Self::std_hint(self.std_name(info.module), &mut msg); }
+            } else if let Some(module) = enum_id.and_then(|id| self.visible_enum_module(ctx.module, id)) {
+                Self::std_hint(self.std_name(module), &mut msg);
             }
         }
         choice.report(self, "E109", span, msg);
@@ -382,25 +392,27 @@ impl Checker<'_> {
         choice.report(self, "E107", span, format!("unknown enum variant '{name}'"));
     }
 
-    pub(super) fn suggest_variant(&mut self, span: Span, name: &str, eid: Option<EnumId>) {
+    fn suggest_variant(&mut self, span: Span, name: &str, target: Option<(EnumId, usize)>) {
         let mut choice = Choice::new(name);
-        if let Some(id) = eid {
+        let mut msg = format!("unknown enum variant '{name}'");
+        if let Some((id, module)) = target {
             for v in &self.types.enums[id.0 as usize].variants { choice.add(&v.name); }
+            if choice.needs_guide() { Self::std_hint(self.std_name(module), &mut msg); }
         }
-        choice.report(self, "E107", span, format!("unknown enum variant '{name}'"));
+        choice.report(self, "E107", span, msg);
     }
 
     pub(super) fn checked_variant(&mut self, ctx: &FnCtx, eid: EnumId, name: &str, span: Span) -> Option<(EnumId, usize)> {
         let idx = self.types.enums[eid.0 as usize].variant_index(name);
-        if ctx.report && idx.is_none() {
-            let e = &self.types.enums[eid.0 as usize];
-            if !self.hidden(ctx.module, e.module, &e.name) { self.suggest_variant(span, name, Some(eid)); }
+        if ctx.report && idx.is_none() && let Some(module) = self.visible_enum_module(ctx.module, eid) {
+            self.suggest_variant(span, name, Some((eid, module)));
         }
         idx.map(|i| (eid, i))
     }
 
-    pub(super) fn suggest_dot(&mut self, span: Span, name: &str, expected: Option<TyId>) {
+    pub(super) fn suggest_dot(&mut self, from: usize, span: Span, name: &str, expected: Option<TyId>) {
         let eid = expected.and_then(|t| if let Ty::Enum(e) = self.types.get(t) { Some(*e) } else { None });
-        self.suggest_variant(span, name, eid);
+        let target = eid.and_then(|id| self.visible_enum_module(from, id).map(|mi| (id, mi)));
+        self.suggest_variant(span, name, target);
     }
 }

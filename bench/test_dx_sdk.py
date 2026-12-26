@@ -57,6 +57,37 @@ def check(qq, qqc, work):
     expected = [(i, s.index("&") + 1) for i, s in enumerate(packed.splitlines(), 1)
                 if "&" in s and not s.startswith("aligned(")]
     tools = (qq, qqc) if qqc else (qq,)
+    (sdk / "one/mode.qq").write_text("enum Round: HalfEven, HalfUp\nRound.apply() uint: 1\n", encoding="utf-8")
+    enum_source = ("import std/one/mode as api\n"
+                   "enum Round: HalfEven, HalfUp\n"
+                   "sdk_method(r api.Round): r.missing()\n"
+                   "sdk_variant() api.Round: api.Round.Bankers\n"
+                   "sdk_context() api.Round: .Bankers\n"
+                   "local_method(r Round): r.missing()\n"
+                   "local_variant() Round: .Bankers\n"
+                   "method_typo(r api.Round): r.aply()\n"
+                   "variant_typo() api.Round: .HalfUpx\n")
+    (work / "enum.qq").write_text(enum_source, encoding="utf-8")
+    guide = " (see 'qq std one/mode')"
+    method = "type 'Round' has no method 'missing'"
+    variant = "unknown enum variant 'Bankers'"
+    expected_enum = [
+        (3, 28, "E109", method + guide),
+        (4, 36, "E107", variant + guide),
+        (5, 27, "E107", variant + guide),
+        (6, 26, "E109", method),
+        (7, 25, "E107", variant),
+        (8, 29, "E109", "type 'Round' has no method 'aply' (try 'apply')"),
+        (9, 28, "E107", "unknown enum variant 'HalfUpx' (try 'HalfUp')"),
+    ]
+    for tool in tools:
+        rows = run(tool, "check", "--json", "enum.qq")["errors"]
+        assert [(e["line"], e["col"], e["code"], e["msg"]) for e in rows] == expected_enum, rows
+        assert all(e["file"] == "enum.qq" for e in rows), rows
+        assert all("suggest" not in e for e in rows[:-2]), rows
+        for e, typo, fix in zip(rows[-2:], ("aply", "HalfUpx"), ("apply", "HalfUp"), strict=True):
+            at = enum_source.index(typo)
+            assert e["suggest"] == {"p": [at, at + len(typo)], "s": fix}, e
     if os.name == "posix":
         # Adding .qq would exceed the component limit, but the literal SDK file fits.
         leaf = "x" * 255

@@ -327,7 +327,7 @@ impl Checker<'_> {
         if let Some((eid, idx)) = self.resolve_dot_variant(ctx.module, vname, exp_in) {
             self.finish_enum_val(ctx, id, eid, idx, as_callee, span)
         } else {
-            if ctx.report { self.suggest_dot(span, vname, exp_in); }
+            if ctx.report { self.suggest_dot(ctx.module, span, vname, exp_in); }
             self.types.error
         }
     }

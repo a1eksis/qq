@@ -343,7 +343,7 @@ const_mismatch(sm *Sema, name str, cv consts.CVal, cty, fi, ln, col uint, bad_ra
  false
 
 member(fc *chk.FnCtx,ex Expr,bt uint,call bool) uses io mem alloc:
- c=Choice{want=ex.s}; sm=fc.sm; sid=sm.source_record(bt)
+ c=Choice{want=ex.s}; sm=fc.sm; sid=sm.source_record(bt); eid=NO
  if sid!=NO: c=_fields(c,fc,sid,call)
  elif !call&&(sm.is_slice_like(bt)||sm.tys[bt].kind==K_ARRAY):
   c=_add(c,"len"); c=_add(c,"ptr")
@@ -368,15 +368,18 @@ member(fc *chk.FnCtx,ex Expr,bt uint,call bool) uses io mem alloc:
    s=&sm.structs[sid]
    base=if s.is_mono: s.orig_name else: s.name
    if s.module!=NO && !imports.hidden(sm.ctx,fc.module,s.module,base): end=std_suffix(sm.ctx,std_name(sm.ctx,s.module))
+  elif eid!=NO: end=std_suffix(sm.ctx,std_name(sm.ctx,imports.visible_enum_module(sm,fc.module,eid)))
  _report(sm.ctx,ex,c,"E109",prefix.as_str(),end)
 
 variant(fc *chk.FnCtx,ex Expr,eid uint) uses io mem alloc:
- c=Choice{want=ex.s}; sm=fc.sm
+ c=Choice{want=ex.s}; sm=fc.sm; end="'"
  if eid!=NO:
-  en=&sm.enums[eid]
-  if !imports.hidden(sm.ctx,fc.module,en.module,en.name):
+  mi=imports.visible_enum_module(sm,fc.module,eid)
+  if mi!=NO:
+   en=&sm.enums[eid]
    for i..en.v_n: c=_add(c,sm.evars[en.v_s+i].name)
- _report(sm.ctx,ex,c,"E107","unknown enum variant '")
+   if _needs_guide(c): end=std_suffix(sm.ctx,std_name(sm.ctx,mi))
+ _report(sm.ctx,ex,c,"E107","unknown enum variant '",end)
 
 ctor(fc *chk.FnCtx,ex Expr,dl Decl) uses io mem alloc:
  c=Choice{want=ex.s}; ctx=fc.sm.ctx

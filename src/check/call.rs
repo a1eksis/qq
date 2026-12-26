@@ -35,7 +35,7 @@ impl Checker<'_> {
             Expr::DotIdent(vname) => {
                 let exp_in = self.unwrap_exp(expected);
                 if let Some((eid, idx)) = self.resolve_dot_variant(ctx.module, vname, exp_in) { return self.check_enum_ctor(ctx, eid, idx, &call); }
-                if ctx.report { self.suggest_dot(arena.get_expr(*callee).1, vname, exp_in); }
+                if ctx.report { self.suggest_dot(ctx.module, arena.get_expr(*callee).1, vname, exp_in); }
                 self.check_args_untyped(ctx, &call)
             }
             Expr::Field { base, name } => self.check_field_call(ctx, *base, name, &call),

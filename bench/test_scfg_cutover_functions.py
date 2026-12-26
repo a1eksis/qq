@@ -3,15 +3,18 @@
 from __future__ import annotations
 
 import argparse
+from contextlib import redirect_stderr, redirect_stdout
+from io import StringIO
+import json
 from pathlib import Path
 import tempfile
 
 if __package__:
     from .cases import Case
-    from .safety_cfg_cutover import ROOT, GateError, check_expectation, function_coverage, invoke
+    from .safety_cfg_cutover import ROOT, GateError, check_expectation, function_coverage, invoke, main as cutover_main
 else:
     from cases import Case
-    from safety_cfg_cutover import ROOT, GateError, check_expectation, function_coverage, invoke
+    from safety_cfg_cutover import ROOT, GateError, check_expectation, function_coverage, invoke, main as cutover_main
 
 
 def cases():
@@ -73,6 +76,44 @@ def missing_body_control(folder):
     raise GateError("imported functions covered a missing root function")
 
 
+def selfhost_inventory(root, pair):
+    project = root / "selfhost" / "src"
+    project.mkdir(parents=True)
+    fixtures = root / "bench" / "cases"
+    fixtures.mkdir(parents=True)
+    (fixtures / "__init__.py").write_text("def build_cases():\n    return []\n", encoding="utf-8")
+    roots = ("main.qq", "view.qq", "verify_mc_rv64_amo_test.qq", "extra_test.qq")
+    for name in roots:
+        (project / name).write_text("f() uint: 1\n", encoding="utf-8")
+    helper = project / "helper.qq"
+    helper.write_text("value() uint: 1\n", encoding="utf-8")
+    args = ["--qq", str(pair[0]), "--selfhost", str(pair[1]), "--root", str(root), "--group", "selfhost"]
+
+    def run(*filters):
+        with redirect_stdout(StringIO()) as output, redirect_stderr(StringIO()):
+            status = cutover_main([*args, *filters])
+        return status, json.loads(output.getvalue())
+
+    status, report = run()
+    if status != 1 or report["ok"] or report["failed"]:
+        raise GateError(f"unparsed project file escaped inventory: status {status}, ok {report['ok']}")
+    inventory = report["selfhost_inventory"]
+    missing = [helper.relative_to(root).as_posix()]
+    want = dict(parsed=len(roots), missing=missing)
+    if inventory != {"source_files": len(roots) + 1, "compilers": {"stage0": want, "selfhost": want}}:
+        raise GateError(f"wrong missing-file evidence {inventory}")
+
+    status, report = run("-k", "main.qq")
+    if status or report["complete"] or "selfhost_inventory" in report:
+        raise GateError("filtered Selfhost run claimed full source coverage")
+
+    (project / "main.qq").write_text("import helper\nf() uint: helper.value()\n", encoding="utf-8")
+    status, report = run()
+    want = dict(parsed=len(roots) + 1, missing=[])
+    if status or report["selfhost_inventory"]["compilers"] != {"stage0": want, "selfhost": want}:
+        raise GateError("imported helper was not credited to the Selfhost source inventory")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--stage0", type=Path, required=True)
@@ -112,6 +153,13 @@ def main():
             except GateError as error:
                 print("FAIL", name, error)
                 failures += 1
+        try:
+            selfhost_inventory(folder / "selfhost_source_inventory", pair)
+            print("PASS Selfhost source inventory")
+        except GateError as error:
+            print("FAIL Selfhost source inventory", error)
+            failures += 1
+        total += 1
     print(f"Function coverage passed {total - failures}/{total} paired cases")
     return int(failures != 0)
 

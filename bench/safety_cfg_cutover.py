@@ -202,6 +202,7 @@ def run_entry(entry, binaries, root, folder, timeout):
             fixture_paths = {(root / expected_file).resolve()}
     # The compiler entry checks a project. The other entries check individual roots.
     project = source.parent.resolve() if case.name == "selfhost/src/main.qq" else None
+    selfhost_sources = root / "selfhost" / "src" if entry.group == "selfhost" else None
 
     @cache
     def is_local(filename):
@@ -236,6 +237,11 @@ def run_entry(entry, binaries, root, folder, timeout):
                 if marker["frontend_ok"]:
                     item["root_globals_checked"] = globals_by_file[source.resolve()]
                     item["root_functions_checked"] = functions[source.resolve()][2]
+                    if selfhost_sources is not None:
+                        item["parsed_selfhost_files"] = sorted(
+                            path.relative_to(root).as_posix() for path in functions
+                            if path.is_relative_to(selfhost_sources)
+                        )
                 check_fixture(case, rows, status, is_local, item)
                 item["ok"] = True
             except GateError as error:
@@ -262,6 +268,17 @@ def run_entry(entry, binaries, root, folder, timeout):
                         "stage0": first, "selfhost": second,
                     })
     return result
+
+
+def selfhost_inventory(root, results, labels):
+    expected = {path.relative_to(root).as_posix() for path in (root / "selfhost" / "src").rglob("*.qq")
+                if path.is_file()}
+    compilers = {}
+    for label in labels:
+        parsed = {path for result in results if result["group"] == "selfhost"
+                  for path in result.get("compilers", {}).get(label, {}).get("parsed_selfhost_files", ())}
+        compilers[label] = {"parsed": len(expected & parsed), "missing": sorted(expected - parsed)}
+    return {"source_files": len(expected), "compilers": compilers}
 
 
 def main(argv=None):
@@ -324,11 +341,20 @@ def main(argv=None):
                         print(f"FAIL {entry.group}/{entry.case.name}", file=sys.stderr, flush=True)
         results.sort(key=lambda result: (result["group"], result["case"]))
         failed = sum(not result["ok"] for result in results)
-        complete = not args.k and groups == set(GROUPS) and len(results) == len(all_entries)
+        inventory = None
+        inventory_ok = True
+        if "selfhost" in groups and not args.k:
+            inventory = selfhost_inventory(root, results, binaries)
+            for label, item in inventory["compilers"].items():
+                if item["missing"]:
+                    inventory_ok = False
+                    print(f"FAIL Selfhost source inventory for {label}: {len(item['missing'])} missing",
+                          file=sys.stderr, flush=True)
+        complete = inventory_ok and not args.k and groups == set(GROUPS) and len(results) == len(all_entries)
         if any(hashlib.sha256(path.read_bytes()).hexdigest() != hashes[label]
                for label, path in binaries.items()):
             raise GateError("a compiler executable changed during the gate")
-        report = {"ok": failed == 0, "static_gate_passed": failed == 0 and complete,
+        report = {"ok": failed == 0 and inventory_ok, "static_gate_passed": failed == 0 and complete,
                   "cutover_ready": False, "complete": complete,
                   "runtime_verified": False, "fuzz_verified": False, "selected": len(selected),
                   "total": len(all_entries), "passed": len(results) - failed, "failed": failed,
@@ -336,6 +362,8 @@ def main(argv=None):
                   "groups": dict(Counter(entry.group for entry in selected)),
                   "compilers": {label: {"path": str(path), "sha256": hashes[label]}
                                 for label, path in binaries.items()}, "results": results}
+        if inventory is not None:
+            report["selfhost_inventory"] = inventory
     except (GateError, OSError) as error:
         report = {"ok": False, "static_gate_passed": False, "cutover_ready": False,
                   "complete": False, "error": str(error),

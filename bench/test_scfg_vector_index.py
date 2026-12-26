@@ -17,6 +17,9 @@ f(s str) uses alloc:
  v.push("x")
 """
     descriptor = prefix.replace('"x"', 's')
+    yield "external_slices", prefix + " v.push(s[..1])\n v.push(s[1..])\n", "pass"
+    yield "external_loop", prefix + " for i..s.len: v.push(s[i..])\n v.push(s[..])\n", "pass"
+    yield "same_table_after_external", prefix + " v.push(s[..1])\n v.push(v.as_slice()[0])\n", "alias"
     yield "literal", prefix + " v.push(v.as_slice()[0])\n", "alias"
     yield "descriptor", descriptor + " v.set(0,v.as_const_slice()[0])\n", "alias"
     yield "pointer", prefix + " p=&v\n v.push(p.as_slice()[0])\n", "alias"

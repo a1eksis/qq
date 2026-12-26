@@ -245,12 +245,15 @@ pub(super) fn local_store(c: &Checked, cfg: &Scfg, deps: &[Dep], dst: u32) -> bo
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn check_self(st: &State, cfg: &Scfg, dst: u64, src: u64, owner: bool, span: ScfgSpan, emit_it: bool, out: &mut Vec<Diag>) {
-    if !emit_it || !owner || dst == u64::MAX || src == u64::MAX || st.trust != 0 || root_kind(dst) == SC_ROOT_TEMP { return; }
+    if emit_it && owner { check_owner(st, cfg, dst, src, false, span, out); }
+}
+pub(super) fn check_owner(st: &State, cfg: &Scfg, dst: u64, src: u64, local_elements: bool, span: ScfgSpan, out: &mut Vec<Diag>) {
+    if dst == u64::MAX || src == u64::MAX || st.trust != 0 || root_kind(dst) == SC_ROOT_TEMP { return; }
     let dr = root_only(dst);
     for d in &st.deps {
         if d.place != src || !d.physical() { continue; }
         if overlap(d.target, dst) { emit(out, diag(DIAG_SELF_BORROW, cfg, dr, span, d.origin, span)); return; }
-        if st.deps.iter().any(|a| a.place == dst && a.physical() && matches!(a.kind, 1 | 2) && overlap(a.target, d.target)) { emit(out, diag(DIAG_SELF_ALIAS, cfg, dr, span, d.origin, span)); return; }
+        if st.deps.iter().any(|a| a.place == dst && (!local_elements || a.address) && a.physical() && matches!(a.kind, 1 | 2) && overlap(a.target, d.target)) { emit(out, diag(DIAG_SELF_ALIAS, cfg, dr, span, d.origin, span)); return; }
     }
 }
 // A definite replacement through an alias reopens the selected field as well.

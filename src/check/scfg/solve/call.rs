@@ -445,10 +445,12 @@ pub(super) fn transfer_call(c: &Checked, cfg: &Scfg, st: &mut State, facts: &Fac
             for d in &mut st.deps { if d.place == dk { d.address = false; } }
         }
     }
-    if mut_recv && recv.is_some_and(|id| facts.owns(c.ty_of(id))) {
+    if emit_it && mut_recv && recv.is_some_and(|id| facts.owns(c.ty_of(id))) {
         for (i, arg) in args.clone().enumerate().take(op.target as usize) {
             if view_arg(arg) && !recv.is_some_and(|id| byte_buffer_method(c, id)) {
-                assign::check_self(st, cfg, place_key(cfg, op.place), place_key(cfg, arg_place(i)), true, op.span, emit_it, out);
+                // Retained elements can share a source without pointing into the vector's storage.
+                let elements = local_vector_storage(c, cfg, st, op, recv);
+                assign::check_owner(st, cfg, place_key(cfg, op.place), place_key(cfg, arg_place(i)), elements, op.span, out);
             }
         }
     }

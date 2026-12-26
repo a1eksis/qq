@@ -251,7 +251,17 @@ can_inline_fn(g *RGen, cur_fn, fid uint, is_m bool) bool:
  ok = ok && f.par_n <= 4 && f.nlocals <= 6 && f.body_n >= 1 && f.body_n <= 6 && (f.ret == T_VOID || is_scalar(g.sm, f.ret))
  if ok && !g.is_raw && (bk_util.is_run_proc_stderr(g.sm, &f) || cgen_proc.is_capture_proc(g.sm, &f) || test_hooks.is_thread(&f)): ok = false
  if ok { for i..f.par_n { if !is_scalar(g.sm, g.sm.fparams[f.par_s + i].ty) { ok = false; break } } }
- if ok { b = 40; ok = _inl_stmts_ok(g.sm, f.body_s, f.body_n, &b, true) }
+ if ok:
+  sm = g.sm; b = 40; ok = _inl_stmts_ok(sm, f.body_s, f.body_n, &b, true)
+  // A wide load can have a large expression tree and a short instruction sequence.
+  if !ok && b == 0 && g.a.rv64 && g.release && !g.is_raw && f.recv == NO && f.body_n == 1 && f.nlocals == f.par_n:
+   st = sm.ctx.stmts[sm.ctx.ids[f.body_s]]
+   if st.kind in SK_EXPR,SK_RETURN && st.a != NO && sm.einfo[st.a].ty == f.ret:
+    ex = sm.ctx.exprs[st.a]
+    if ex.kind == EK_BINARY && ex.a == BO_OR:
+     bl = bk_util.or_load(sm, ex.b, ex.c, f.ret, &g.elid, g.unchecked); fl = bl.first
+     if bl.width == 8 && !bl.big && fl.bkind == K_PTR && fl.brk == RK_LOCAL && fl.br1 < f.par_n && fl.delta <= 2047 && (fl.ilid == NO || fl.ilid < f.par_n):
+      b = 96; ok = _inl_stmts_ok(sm, f.body_s, f.body_n, &b, true)
  g.fn_inl[fid] = if ok: 2 else: 1
  ok && (f.recv != NO) == is_m
 

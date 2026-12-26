@@ -3,7 +3,9 @@ import ast; import lex; import prs; import chk; import verify; import verify_con
 _elid_into(sm *tys.Sema, live *Vec<bool>, div_only, assume bool, out *Vec<bool>) uses alloc { use con = verify_contract.ConElid{req=vec.new<uint>() ens=vec.new<uint>()}; verify.compute_elidable_ex(sm.ctx, sm, live, div_only, assume, out, &con) }
 _elid_live(sm *tys.Sema, live *Vec<bool>, div_only, assume bool) Vec<bool> uses alloc { out = vec.new<bool>(); _elid_into(sm, live, div_only, assume, &out); out }
 
-test "verifier keeps only proved checks marked when reusing the output":
+test "verifier keeps only proved checks marked when reusing the output": check_reused_output_marks()
+
+check_reused_output_marks() uses alloc mem io:
  src="f(s str,i,d uint,ok bool) uint req i < s.len && ok:\n x=s[i] as uint\n for j..d inv ok: x+=j%(d|1)\n return (x / (popcnt(d) | 1)) % d\n"
  use ctx=ast.ctx_new()
  ctx.files.push(ast.File{path="sample.qq" src=src})
@@ -38,7 +40,9 @@ _marks(sm *tys.Sema) uses alloc:
  _elid_into(sm,&live,false,true,&marks)
  assert(marks.len==0)
 
-test "a range filter constrains the body and can mutate on a skipped iteration":
+test "a range filter constrains the body and can mutate on a skipped iteration": check_range_filter_marks()
+
+check_range_filter_marks() uses alloc mem io:
  src="tick(d *uint) bool { *d=0; false }\nf(n uint) uint:\n s=0; d=1\n for i..n if i>0 inv i>0: s+=n/i\n for i..3 if false inv false: s+=i\n for i..n if tick(&d): s+=i\n s/d\n"
  use ctx=ast.ctx_new()
  ctx.files.push(ast.File{path="filter.qq" src=src})
@@ -58,7 +62,9 @@ _filter_marks(sm *tys.Sema) uses alloc mem io:
   ex=sm.ctx.exprs[i]
   assert(marks[i]==(ex.kind==ast.EK_BINARY && ex.a==ast.BO_DIV && ex.line==4))
 
-test "an early return leaves only the false path and a live elif joins its else":
+test "an early return leaves only the false path and a live elif joins its else": check_early_return_marks()
+
+check_early_return_marks() uses alloc mem io:
  src="f(n,d,x uint) uint:\n if d==0: return n/2\n elif d<1: return n/3\n if d==0: return n/4\n elif n>0 && d/n>1: d=x\n else: x=n/d\n x/d+x/n\n"
  use ctx=ast.ctx_new()
  ctx.files.push(ast.File{path="branches.qq" src=src})
@@ -83,7 +89,9 @@ _branch_marks(sm *tys.Sema) uses alloc mem io:
   assert(marks[i]==(div && (ex.line in 2,5,6)))
  assert(divs==7)
 
-test "a deferred field write keeps the direct sibling proof across the join":
+test "a deferred field write keeps the direct sibling proof across the join": check_deferred_field_marks()
+
+check_deferred_field_marks() uses alloc mem io:
  src="struct Part: n uint\nstruct Meter: d,ticks uint, part Part\nMeter.score(ok bool) uint:\n if d==0 || part.n==0: return 0\n if ok:\n  defer { ticks++; _=10/d }\n  _=10/part.n\n _=10/d\n 10/part.n\n"
  use ctx=ast.ctx_new()
  ctx.files.push(ast.File{path="fields.qq" src=src})
@@ -105,7 +113,9 @@ _field_defer_marks(sm *tys.Sema) uses alloc mem io:
   ex=sm.ctx.exprs[i]
   assert(marks[i]==(ex.kind==ast.EK_BINARY && ex.a==ast.BO_DIV && (ex.line in 7,8)))
 
-test "an index with no surviving if or match arm retains both division checks":
+test "an index with no surviving if or match arm retains both division checks": check_exiting_index_arms()
+
+check_exiting_index_arms() uses alloc mem io:
  src="entry(s []uint,z uint,b bool) uint:\n if z==0: return s[if b: 1/z else: 2/z]\n 0\n\nother(s []uint,z uint,b bool) uint:\n if z==0: return s[match b { true => 1/z, false => 2/z }]\n 0\n"
  use ctx=ast.ctx_new()
  ctx.files.push(ast.File{path="joins.qq" src=src})
@@ -122,7 +132,9 @@ _exit_marks(sm *tys.Sema) uses alloc mem io:
  use marks=_elid_live(sm,&live,false,false)
  assert(marks.len==0)
 
-test "failed invariants recheck reachable sites and preserve independent proofs":
+test "failed invariants recheck reachable sites and preserve independent proofs": check_unproved_invariant_sites()
+
+check_unproved_invariant_sites() uses alloc mem io:
  src="f(buf const []byte,n uint) uint:\n i=0\n s=0\n while i<n inv i<buf.len:\n  if i<buf.len: s+=buf[i] as uint\n  s+=buf[i] as uint\n  i++\n s\ng(n uint) uint:\n s=0\n for i..n inv i>0:\n  if i==0: s+=n/i\n  s+=n%(i|1)\n s\nh() uint:\n i=1\n while 8/i>0 inv i>0 inv i<=2 { i--; continue }\n i\n"
  use ctx=ast.ctx_new()
  ctx.files.push(ast.File{path="inv.qq" src=src})
@@ -150,7 +162,9 @@ _inv_reports(sm *tys.Sema) uses alloc mem io:
  c=verify.run_verify(sm,verify.VerOpts{counts_only=true})
  assert(c.proved==2 && c.disproved==1 && c.unknown==6 && c.assumed==0)
 
-test "only continues of the current loop check its invariants":
+test "only continues of the current loop check its invariants": check_current_loop_continues()
+
+check_current_loop_continues() uses alloc mem io:
  src="f(n uint) uint:\n i=1\n s=0\n while i<3 inv i>0:\n  s+=9/i\n  k=0\n  i=0\n  while k<n { k++; continue }\n  if k<=n: i=3\n s\nmain() uint: f(2)\n"
  use ctx=ast.ctx_new()
  ctx.files.push(ast.File{path="nested.qq" src=src})

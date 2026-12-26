@@ -55,6 +55,46 @@ def check_soundness(report: Path) -> None:
         raise ValueError(f"incomplete soundness run or checker disagreement: {counts}")
 
 
+def verify_marks(qq: str, qqc: str, settings: dict[str, str]) -> str:
+    t0 = time.monotonic()
+    fixtures = ("selfhost/tests/verify_marks.qq", "selfhost/tests/x64_duplicate_bounds.qq")
+    declared = expected_test_cases(fixtures)
+    if {path for path, _ in declared} != set(fixtures):
+        raise ValueError("missing standalone compiler tests")
+    source = "selfhost/tests/ci/compiler_records.qq"
+    expected = Counter((source, name) for _, name in declared.elements())
+    if any(count != 1 for count in expected.values()) or expected_test_cases((source,)) != expected:
+        raise ValueError("shared compiler tests must match the standalone test names exactly")
+    reports = {}
+    for name, compiler in (("Stage 0", qqc), ("Selfhost", qq)):
+        cmd = [compiler, "test", "--json", "-t", "interp", source]
+        rc, out, err, expired = run_cmd(cmd, 120, ROOT, settings)
+        if expired or rc:
+            status = "timeout" if expired else f"exit {rc}"
+            raise ValueError(f"{name} verify_marks {status}\n{out}{err}")
+        if name == "Stage 0":
+            rows = [json.loads(line) for line in out.splitlines() if line.strip()]
+            if len(rows) == 1 and "cases" in rows[0]:
+                summary, cases, key = rows[0], rows[0]["cases"], "name"
+            elif rows and rows[-1].get("summary") is True:
+                summary, cases, key = rows[-1], rows[:-1], "test"
+            else:
+                raise ValueError(f"{name} verify_marks has unsupported JSON output: {out}")
+        else:
+            summary = json.loads(out)
+            cases = summary["cases"]
+            key = "name"
+        passed = Counter((case["file"], case[key]) for case in cases
+                         if case["ok"] is True and not case.get("skipped"))
+        if not (passed == expected and not summary.get("skipped") and summary["failed"] == 0
+                and summary["total"] == summary["passed"] == len(cases) == expected.total()):
+            raise ValueError(f"{name} incomplete compiler record tests\n{out}{err}")
+        reports[name] = [(case["file"], case[key], case["ok"]) for case in cases]
+    if reports["Stage 0"] != reports["Selfhost"]:
+        raise ValueError(f"Stage 0/Selfhost compiler record parity mismatch\n{reports}")
+    return f"{len(reports['Stage 0'])} Stage 0/Selfhost compiler tests match in {time.monotonic() - t0:.2f}s"
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--qq", type=Path, default=ROOT / "bin/qq")
@@ -159,41 +199,6 @@ def main() -> int:
                     raise ValueError(f"incomplete native link coverage: {out}{err}")
             return f"{time.monotonic() - t0:.2f}s{skips}"
 
-        def verify_marks():
-            t0 = time.monotonic()
-            source = "selfhost/tests/verify_marks.qq"
-            expected = expected_test_cases((source,))
-            if not expected:
-                raise ValueError(f"no verifier mark tests in {source}")
-            reports = {}
-            for name, compiler in (("Stage 0", qqc), ("Selfhost", qq)):
-                cmd = [compiler, "test", "--json", "-t", "interp", source]
-                rc, out, err, expired = run_cmd(cmd, 120, ROOT, settings)
-                if expired or rc:
-                    status = "timeout" if expired else f"exit {rc}"
-                    raise ValueError(f"{name} verify_marks {status}\n{out}{err}")
-                if name == "Stage 0":
-                    rows = [json.loads(line) for line in out.splitlines() if line.strip()]
-                    if len(rows) == 1 and "cases" in rows[0]:
-                        summary, cases, key = rows[0], rows[0]["cases"], "name"
-                    elif rows and rows[-1].get("summary") is True:
-                        summary, cases, key = rows[-1], rows[:-1], "test"
-                    else:
-                        raise ValueError(f"{name} verify_marks has unsupported JSON output: {out}")
-                else:
-                    summary = json.loads(out)
-                    cases = summary["cases"]
-                    key = "name"
-                passed = Counter((case["file"], case[key]) for case in cases
-                                 if case["ok"] is True and not case.get("skipped"))
-                if not (passed == expected and not summary.get("skipped") and summary["failed"] == 0
-                        and summary["total"] == summary["passed"] == len(cases) == expected.total()):
-                    raise ValueError(f"{name} incomplete verifier mark tests: {out}")
-                reports[name] = [(case["file"], case[key], case["ok"]) for case in cases]
-            if reports["Stage 0"] != reports["Selfhost"]:
-                raise ValueError(f"Stage 0/Selfhost verify_marks parity mismatch: {reports}")
-            return f"{len(reports['Stage 0'])} Stage 0/Selfhost tests match in {time.monotonic() - t0:.2f}s"
-
         def examples():
             t0 = time.monotonic()
             # Git wildcards span subdirectories. Require both sets and skip local benchmark output.
@@ -259,7 +264,7 @@ def main() -> int:
                              key=lambda item: (item[0] not in priority,
                                                priority.get(item[0], 0), item[0]))
             pending = {
-                name: pool.submit(verify_marks) if name == "verify_marks"
+                name: pool.submit(verify_marks, qq, qqc, settings) if name == "verify_marks"
                 else pool.submit(run, (name, cmd))
                 for name, cmd in ordered
             }

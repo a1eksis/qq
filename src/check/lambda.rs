@@ -122,11 +122,20 @@ impl Checker<'_> {
             let fid = self.register_lambda(ctx, body, span, name, sig_params, exp_ret);
             let mut lctx = FnCtx::default();
             lctx.reset(Some(fid), ctx.module, None, false);
+            lctx.fn_pointer_misses = exp_fnptr.then(Vec::new);
             lctx.type_subst = ctx.type_subst.clone();
             lctx.push_scope();
             for (lp, &pt) in params.iter().zip(&ptys) { lctx.scopes.push((lp.name.clone(), pt)); }
             self.lambda_fns.insert(key, (fid, Effects::EMPTY));
             let bt = self.check_block(arena, &mut lctx, body, exp_ret);
+            if let Some(misses) = lctx.fn_pointer_misses.take() {
+                for site in misses {
+                    let Expr::Ident(n) = arena.get_expr(site).0 else { continue };
+                    if ctx.binding(n).is_some() || n == "self" && (ctx.recv.is_some() || ctx.recv_enum.is_some()) {
+                        self.fn_pointer_hints.insert((fid, site));
+                    }
+                }
+            }
             let rty = exp_ret.unwrap_or_else(|| lctx.inferred_ret.unwrap_or(bt));
             let s = &mut self.fns[fid.0 as usize];
             s.ret = rty;

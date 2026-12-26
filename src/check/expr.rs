@@ -482,6 +482,7 @@ impl Checker<'_> {
             return self.types.u64_;
         }
         if ctx.report {
+            if self.report_fn_pointer_capture(ctx, id, span, name, as_callee) { return self.types.error; }
             if !as_callee && let Some(exp) = exp_in && let Ty::Enum(eid) = *self.types.get(exp)
                 && self.types.enums[eid.0 as usize].variant_index(name).is_some()
             {
@@ -490,7 +491,7 @@ impl Checker<'_> {
                 return self.types.error;
             }
             self.suggest_name(ctx, span, name, None, as_callee);
-        }
+        } else { ctx.note_fn_pointer_miss(id); }
         self.types.error
     }
 }

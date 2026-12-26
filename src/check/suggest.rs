@@ -202,6 +202,13 @@ impl Checker<'_> {
             && tail.trim_ascii_start().starts_with('{')
     }
 
+    pub(super) fn report_fn_pointer_capture(&mut self, ctx: &FnCtx, id: ExprId, span: Span, name: &str, call: bool) -> bool {
+        if !ctx.fn_id.is_some_and(|fid| self.fn_pointer_hints.contains(&(fid, id))) { return false; }
+        let kind = if call { "function" } else { "identifier" };
+        self.diags.error("E108", span, format!("undefined {kind} '{name}'. A 'fn' value cannot capture this binding. Use 'Fn' for a scoped closure"));
+        true
+    }
+
     pub(super) fn suggest_name(&mut self, ctx: &FnCtx, span: Span, name: &str, module: Option<usize>, call: bool) {
         let mut choice = Choice::new(name);
         let mi = module.unwrap_or(ctx.module);

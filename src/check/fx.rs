@@ -143,6 +143,7 @@ pub(super) struct FnCtx {
     pub value_return: bool,
     pub empty_return: Option<Span>,
     pub catch_tag: Option<String>,
+    pub fn_pointer_misses: Option<Vec<ExprId>>,
 }
 
 impl FnCtx {
@@ -152,6 +153,7 @@ impl FnCtx {
         self.empty_return = None;
         self.in_ens = false;
         self.catch_tag = None;
+        self.fn_pointer_misses = None;
         self.discard_tail = false;
         self.tail_mode = MODE_VAL;
         self.scopes.clear(); self.read_only.clear(); self.captures.clear(); self.withs.clear();
@@ -163,6 +165,10 @@ impl FnCtx {
     }
 
     #[inline] pub fn lookup_capture(&self, name: &str) -> Option<(usize, TyId, bool)> { self.captures.iter().enumerate().find_map(|(i, (n, t, s))| (n.as_ref() == name).then_some((i, *t, *s == BindingKind::Receiver))) }
+
+    pub fn note_fn_pointer_miss(&mut self, id: ExprId) {
+        if let Some(misses) = &mut self.fn_pointer_misses { misses.push(id); }
+    }
 }
 
 impl Checker<'_> {

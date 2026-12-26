@@ -1,0 +1,32 @@
+import ast.*; import chk.*
+
+struct Hints: by_fn map.U64Map, ranges Vec<prs.Span>, sites Vec<uint>
+
+Hints.clear():
+ by_fn.clear(); ranges.clear(); sites.clear()
+
+// Keep only the first body's misses that refer to an enclosing binding.
+pkg record(fc *FnCtx,id uint) uses alloc mem:
+ ex=fc.sm.ctx.exprs[id]
+ if ex.s!="self" || fc.recv==NO:
+  if fc.lookup(ex.s)==NO && closure.lookup_capture(fc,ex.s)==NO: return
+ fc.sm.fn_pointer_hints.sites.push(id)
+
+pkg Hints.bind(fid,start uint) uses alloc:
+ if start<sites.len:
+  ranges.push(prs.Span{s=start n=sites.len-start})
+  by_fn.set(fid,ranges.len)
+
+Hints.has(fid,id uint) bool:
+ i=by_fn.get(fid) else return false
+ range=ranges[i-1]
+ for j in range.s..range.s+range.n:
+  if sites[j]==id: return true
+ false
+
+pkg report(fc *FnCtx,id uint,ex Expr,call bool) bool uses alloc mem:
+ if !fc.sm.fn_pointer_hints.has(fc.fn_id,id): return false
+ kind=if call: "function" else: "identifier"
+ msg=f"undefined {kind} '{ex.s}'. A 'fn' value cannot capture this binding. Use 'Fn' for a scoped closure"
+ err_code(fc.sm.ctx,"E108",ex.file,ex.line,ex.col,fc.sm.ctx.sp.take(&msg))
+ true

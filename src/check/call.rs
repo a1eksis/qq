@@ -116,7 +116,10 @@ impl Checker<'_> {
             return self.check_builtin_call(ctx, Builtin::Cast(ty), name, call);
         }
         if let Some(b) = self.resolve_builtin(name) { return self.check_builtin_call(ctx, b, name, call); }
-        if ctx.report { self.suggest_name(ctx, call.arena.get_expr(call.callee).1, name, None, true); }
+        if ctx.report {
+            let span = call.arena.get_expr(call.callee).1;
+            if !self.report_fn_pointer_capture(ctx, call.callee, span, name, true) { self.suggest_name(ctx, span, name, None, true); }
+        } else { ctx.note_fn_pointer_miss(call.callee); }
         self.check_args_untyped(ctx, call)
     }
 

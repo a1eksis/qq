@@ -29,6 +29,7 @@ RULES = {
 def included(path):
     # Independent of the glob implementations in the programs.
     return not (path in ("edge/even\\", "edge/odd\\ ") or
+                path in ("edge/desc/drop.c", "edge/prune/skip.c", "edge/dirs/sub/skip.c") or
                 path.startswith(("tools/", "drivers/net/wireless/")) or
                 (path.endswith(".dts") and not path.startswith("arch/arm64/")))
 
@@ -183,6 +184,8 @@ def controls(folder):
     }
     for name in ("even\\", "even\\ ", "odd\\", "odd\\ "):
         sample["edge/" + name] = b"spin_lock\n"
+    for name in ("desc/keep.c", "desc/drop.c", "prune/skip.c", "dirs/keep.c", "dirs/sub/skip.c"):
+        sample["edge/" + name] = b"spin_lock\n"
     for i in range(32):
         sample[f"d{i}/edge"] = b"x" * (65520 + i) + b"spin_lock\nEXPORT_SYMBOL(_a1)\n"
     # Sharing file batches must preserve path bytes and the short final batch.
@@ -196,7 +199,9 @@ def controls(folder):
         dst.write_bytes(data)
     add_rules(folder)
     # Two backslashes leave both spaces unescaped. A third quotes the first space.
-    (folder / "edge/.gitignore").write_bytes(rb"even\\  " + b"\n" + rb"odd\\\  " + b"\n")
+    escaped_spaces = rb"even\\  " + b"\n" + rb"odd\\\  " + b"\n"
+    descendants = b"desc/**\n!desc/keep.c\nprune/\n!prune/**\ndirs/**/\n"
+    (folder / "edge/.gitignore").write_bytes(escaped_spaces + descendants)
     (folder / ".hidden").write_bytes(b"spin_lock")
     (folder / ".git" / "skip").write_bytes(b"spin_lock")
     (folder / "deep/.cache").mkdir()

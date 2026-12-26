@@ -21,6 +21,7 @@ ResolveBudget.request(err *str) bool uses io:
 
 struct Selection:
  name,base,pin,ver,index_error str
+ failed_ver,prepare_error str
  reqs Vec<str>
  vers Vec<IdxVer>
  chosen,checked uint
@@ -34,6 +35,7 @@ struct Plan:
  items Vec<Selection>
  budget ResolveBudget
  source_error str
+ failed_selection uint
  retry bool
 
 pkg new_plan() Plan uses alloc io:
@@ -44,7 +46,7 @@ Plan.close() uses alloc:
  items.close()
 
 Plan.reset():
- retry=false; source_error=""
+ retry=false; source_error=""; failed_selection=ast.NO
  for i..items.len:
   items[i].reqs.truncate(0)
   items[i].checked=0
@@ -56,6 +58,19 @@ Plan.defer_source(sp *Pool,reason,name str,i uint=ast.NO) uses alloc mem:
  if i!=ast.NO:
   items[i].reqs.clear()
   items[i].checked=0
+
+// Re-report a failed preparation only while that release is reachable.
+Plan.preparation_failed(i uint) bool:
+ issue=items[i].prepare_error
+ if issue.len==0 || items[i].failed_ver!=items[i].ver: return false
+ if failed_selection==ast.NO: failed_selection=i
+ true
+
+Plan.defer_preparation(sp *Pool,i uint,err *str) bool uses alloc:
+ if (*err).len==0 || str.starts_with(*err,"resolve_limit_"): return false
+ items[i].failed_ver=sp.dup(items[i].ver); items[i].prepare_error=sp.dup(*err)
+ *err=""
+ preparation_failed(i)
 
 Plan.require(sp *Pool,name,req,base,pin str) uint uses alloc:
  req=str.trim(req)
@@ -85,7 +100,10 @@ Plan.load_index(sp *Pool,i uint,registry str,err *str) bool uses io alloc mem st
  text=pkg_fetch.fetch_index_text(sp,url,remaining,err)
  if (*err).len>0: return false
  budget.retained_bytes+=text.len
- if !parse_index(sp,text,&items[i].vers,err): return false
+ if !parse_index(sp,text,&items[i].vers,err):
+  // A later requirement must never select from an incomplete index.
+  items[i].vers.clear(); items[i].index_error=sp.dup(*err)
+  return false
  if items[i].vers.len==0 { *err=join2(sp,"no_versions:",items[i].name); return false }
  true
 
@@ -141,6 +159,7 @@ Plan.advance(sp *Pool,registry str,err *str) bool uses io alloc mem state:
   if changed { retry=phase!=1; return true }
  if source_error.len>0: *err=sp.dup(source_error)
  elif conflict.len>0: *err=conflict
+ elif failed_selection!=ast.NO: *err=sp.dup(items[failed_selection].prepare_error)
  false
 
 Plan.release(sp *Pool,i uint,registry str,err *str) uint uses io alloc mem state:

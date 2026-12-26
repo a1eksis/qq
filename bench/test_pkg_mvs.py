@@ -9,6 +9,8 @@ import re
 import subprocess
 import tempfile
 
+from test_pkg_mvs_artifacts import check_provisional_artifacts
+
 ROOT = Path(__file__).resolve().parents[1]
 V = "1.0.0"
 
@@ -126,12 +128,10 @@ def retired(p):
     index.rename(index.with_suffix(".offline"))
     p.select("pinned", root=V, bridge="^1.0.0", common="^1.0.0")
     p.sync(root=V, anchor=V, bridge="1.1.0", common="1.5.0")
-    # An unreachable release's unknown child must not require an index.
-    package(p.registry, "parent", deps=["child@>=1.1.0"])
-    package(p.registry, "child", deps=["missing@1.0.0"])
-    package(p.registry, "child", "1.1.0")
-    p.select("orphan", parent=V, child="^1.0.0")
-    p.sync(parent=V, child="1.1.0")
+
+
+def provisional(p):
+    check_provisional_artifacts(p, package)
 
 
 def retired_source(p):
@@ -489,7 +489,7 @@ def main():
     parser.add_argument("--qq", type=Path, default=ROOT / "bin/qq")
     parser.add_argument("--qqc", type=Path, default=ROOT / "target/release/qqc")
     args = parser.parse_args()
-    suites = (intersections, retired, retired_source, sparse, ceiling, mixed, latest, pins,
+    suites = (intersections, retired, provisional, retired_source, sparse, ceiling, mixed, latest, pins,
               add, versions, locked, metadata, mounted, origins, active_paths, conflicts)
     for case in suites:
         with tempfile.TemporaryDirectory(prefix="qq-mvs-") as d:

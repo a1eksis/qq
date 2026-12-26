@@ -329,11 +329,9 @@ _pass(sp *Pool,root,registry str,deps const *Vec<Dep>,pins const *Vec<LockedPkg>
  q=vec.new<QItem>()
  for d in *deps:
   if !_queue_item(&q,QItem{name=d.name kind=d.kind val=d.val rev=d.rev from_dir=root direct=true allow_path=true},err): return false
- // Only a replacement retires previously visited nodes and needs a new pass.
- // Keep the queue intact while the next breadth of registry choices is pending.
+ // Replacing a release restarts the walk. Visit fixed sources first so
+ // other paths can rule out remote fetches before resolving releases.
  pending=vec.new<uint>(); ready=vec.new<uint>()
- // Visit the fixed sources before expanding any replaceable release, even
- // on a retry with known versions. A later path can rule out a remote fetch.
  fixed=!locked
  qi=0; ri=0
  while true:
@@ -393,16 +391,17 @@ _pass(sp *Pool,root,registry str,deps const *Vec<Dep>,pins const *Vec<LockedPkg>
     continue
    else { *err=join2(sp,"conflict:",it.name); return false }
   elif active.len>=MAX_RESOLVE_PACKAGES { *err="resolve_limit_packages"; return false }
-  if si!=ast.NO: ver=plan.items[si].ver
-  if si!=ast.NO && ver.len==0:
-   active.set(sp.dup(it.name),ast.NO)
-   pending.push(pos)
-   continue
+  if si!=ast.NO:
+   if plan.preparation_failed(si) { active.set(sp.dup(it.name),ast.NO); continue }
+   ver=plan.items[si].ver
+   if ver.len==0 { active.set(sp.dup(it.name),ast.NO); pending.push(pos); continue }
   idx=_lookup(memo,it,ver)
   if idx==ast.NO:
    if memo.len>=MAX_RESOLVE_EDGES { *err="resolve_limit_edges"; return false }
    p=Prepared{=it deps=vec.new<str>() index_deps=vec.new<str>() children=vec.new<Dep>()}
-   if !_prepare(sp,root,registry,plan,si,pins,pi,use_cache,strict,locked,&p,err,edit): return false
+   if !_prepare(sp,root,registry,plan,si,pins,pi,use_cache,strict,locked,&p,err,edit):
+    if si==ast.NO || !plan.defer_preparation(sp,si,err): return false
+    active.set(sp.dup(it.name),ast.NO); continue
    idx=memo.len
    memo.push(p)
   active.set(sp.dup(it.name),idx)

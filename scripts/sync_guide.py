@@ -30,7 +30,7 @@ PICKS = {
     "time": "now Instant.elapsed Dur.as_ms",
     "math": "min_u max_u checked_add_u64",
     "sync": "atomic Atomic.add pool_new Pool.wait",
-    "par": "shared shared_lock SharedLock.with_mut scope Scope.spawn Scope.wait pool_submit",
+    "par": "shared shared_lock SharedLock.with_mut scope Scope.go Scope.spawn Scope.wait pool_submit",
     "net": "listen connect TcpListener.accept TcpStream.fd TcpStream.read_into poller Poller.wait",
     "http": "serve_listen Server.accept_conn Conn.read_req Conn.write_resp Req.path Req.body",
 }

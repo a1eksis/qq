@@ -104,10 +104,10 @@ Vec<T>.pop() ?T { if len==0: return none; len--; _take_slot(len) }
 Vec<T>.last() ?T { if len==0: return none; self[len-1] }
 /// Borrow element `i` for reading, or return `none` if out of bounds.
 /// Finish reading before mutating the vector. For optional owners, `if x=*p` borrows the payload.
-Vec<T>.at(i uint) ?const *T: if i<len: &self[i] else: none
+Vec<T>.at(i uint) ?const *T: if i<len: (if T.size==0: ref(i) else: &self[i]) else: none
 /// Borrow element `i` for mutation, or return `none` if out of bounds.
 /// Keep the vector unchanged while using the pointer.
-Vec<T>.at_mut(i uint) ?*T: if i<len: &self[i] else: none
+Vec<T>.at_mut(i uint) ?*T: if i<len: (if T.size==0: ref_mut(i) else: &self[i]) else: none
 /// Borrow element `i` for reading. Traps if `i>=len`.
 Vec<T>.ref(i uint) const *T: ref_mut(i)
 /// Borrow element `i` for mutation. Traps if `i>=len`.
@@ -153,7 +153,12 @@ Vec<T>.as_slice() []T: self[..]
 /// Borrow all elements for reading, including through a const receiver. Finish reading before mutating the vector.
 Vec<T>.as_const_slice() const []T: self[..]
 /// Borrow elements, including owners, as read-only pointers. Keep the vector unchanged while using the iterator or its pointers.
-Vec<T>.iter_ref() iter.Refs<T>: iter.refs<T>(self[..])
+Vec<T>.iter_ref() iter.Refs<T>:
+ if T.size==0&&len>0:
+  // The slice spans no bytes and uses the same address as ref.
+  p=ref(0); src=trust { p[..len] }
+  return iter.refs<T>(src)
+ iter.refs<T>(self[..])
 /// Appends `s` for non-owning `T`. Self-aliasing is safe across reallocation.
 Vec<T>.extend_slice(s const []T) uses alloc:
  if T.has_close: comptime_error("Vec.extend_slice requires a non-owning element type")

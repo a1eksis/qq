@@ -115,7 +115,7 @@ impl Walk<'_> {
         }
     }
 
-    pub(super) fn call(&mut self, id: ExprId, callee: ExprId, args: &[crate::ast::CallArg]) -> Mask {
+    pub(super) fn call(&mut self, id: ExprId, callee: ExprId, args: &[crate::ast::CallArg], next: Option<StmtId>) -> Mask {
         self.has_calls = true;
         let c = self.c;
         let ce = c.program.arena.get_expr(callee).0;
@@ -183,8 +183,10 @@ impl Walk<'_> {
                 self.close_borrow(recv, id);
                 if recv.0 & 1 != 0 && cs.close_borrow != 0 { self.cur.close_borrow |= recv.2; }
             }
-            self.mark_at(m, CLOSE | MUTATE, if recv_param { recv_expr } else { arg.map(|a| a.expr) }, false);
-            if let Some(base) = recv_expr { self.close_path(base, recv, EMPTY, 0, true); }
+            let target = if recv_param { recv_expr } else { arg.map(|a| a.expr) };
+            let replaced = target.is_some_and(|base| self.replaces(base, next));
+            self.mark_at(m, if replaced { MUTATE } else { CLOSE | MUTATE }, target, false);
+            if !replaced && let Some(base) = recv_expr { self.close_path(base, recv, EMPTY, 0, true); }
             return EMPTY;
         }
         let builtin = resolved_call(self.c, id.0);

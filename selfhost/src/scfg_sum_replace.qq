@@ -1,0 +1,22 @@
+/// A direct close followed by replacement of the whole pointee.
+import ast.*; import tys.*; import scfg_ir.*; import scfg_sum_util.*; import scfg_sum_path.*; import safety_util
+import scfg_slots.*; import scfg_sum_close
+
+// An expression that can return early must keep the close visible to callers.
+_replaces(w *SumWalk, base,next_pos uint) bool uses alloc:
+ sm=w.sm
+ if next_pos==NO || base==NO: return false
+ st=sm.ctx.stmts[sm.ctx.ids[next_pos]]
+ if st.kind!=SK_ASSIGN || st.b!=AO_SET: return false
+ lhs=sm.ctx.exprs[st.a]
+ if lhs.kind!=EK_DEREF || sm.ctx.exprs[lhs.a].kind!=EK_IDENT || sm.ctx.exprs[base].kind!=EK_IDENT: return false
+ recv=sm.einfo[base]; ptr=sm.einfo[lhs.a]
+ if recv.rk!=RK_LOCAL || ptr.rk!=RK_LOCAL || ptr.r1!=recv.r1 || !is_direct_param(w,base): return false
+ if recv.ty>=sm.tys.len || sm.tys[recv.ty].kind!=K_PTR || sm.tys[recv.ty].flag: return false
+ inner=sm.tys[recv.ty].a; val=sm.einfo[st.c]
+ val.ty==inner && is_owns_ty(sm,inner) && sm.ctx.exprs[st.c].kind==EK_IDENT && val.rk==RK_LOCAL && safety_util.is_send_ty0(sm,inner)
+
+pkg record(w *SumWalk, m SumMask, target,next_pos uint, recv SumMask, base uint) uses alloc:
+ replaced=_replaces(w,target,next_pos)
+ mark_effect(w,m,if replaced: SLOT_MUTATE else: SLOT_CLOSE | SLOT_MUTATE,target)
+ if !replaced: scfg_sum_close.close_path(w,base,recv,SumMask{},0,true)

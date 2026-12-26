@@ -1,5 +1,5 @@
 /// Interprocedural safety summary fixpoint builder for the Safety CFG solver.
-import ast.*; import tys.*; import scfg_ir.*; import scfg_state.*; import scfg_sum_util.*; import scfg_sum_path.*
+import ast.*; import tys.*; import scfg_ir.*; import scfg_state.*; import scfg_sum_util.*; import scfg_sum_path.*; import scfg_sum_replace
 import safety_flags; import safety_util; import safety_arena; import drop_plan
 import scfg_return_globals; import scfg_sum_close.*; import scfg_drop_mut; import std/vec; import scfg_slots.*; import scfg_nested
 
@@ -26,7 +26,7 @@ _payload_masks(w *SumWalk, eid, expected uint) SumMask uses alloc:
    m=anchor_receiver(w, eid, m, false)
  if m.lambdas.end!=0 || is_view_ty(w.sm, ty) || is_owns_ty(w.sm, ty): m else: SumMask{}
 
-_expr_masks(w *SumWalk, eid uint) SumMask uses alloc:
+_expr_masks(w *SumWalk, eid uint, next_pos uint=NO) SumMask uses alloc:
  if eid==NO || eid>=w.sm.ctx.exprs.len || eid>=w.sm.einfo.len: return SumMask{}
  sm=w.sm; ex=sm.ctx.exprs[eid]; ei=sm.einfo[eid]; k=ex.kind
  if k<=EK_NONE || k==EK_DOTIDENT: return SumMask{}
@@ -95,7 +95,7 @@ _expr_masks(w *SumWalk, eid uint) SumMask uses alloc:
    lf=sm.ctx.lfields[ex.b+i]; ft=struct_field(sm, ei.ty, lf, i)
    item=_payload_masks(w, lf.val, ft); out=sum_join(w,out,item)
   return out
- if k==EK_CALL: return _call_masks(w, eid)
+ if k==EK_CALL: return _call_masks(w, eid, next_pos)
  if k==EK_IF: return _if_masks(w, ex.a, ei.ty)
  if k==EK_MATCH:
   _=_expr_masks(w, ex.a); out=SumMask{}
@@ -111,7 +111,7 @@ _expr_masks(w *SumWalk, eid uint) SumMask uses alloc:
   return SumMask{}
  SumMask{}
 
-_call_masks(w *SumWalk, eid uint) SumMask uses alloc:
+_call_masks(w *SumWalk, eid, next_pos uint) SumMask uses alloc:
  sm=w.sm; ex=sm.ctx.exprs[eid]; ce_id=call_callee_expr(sm, eid); ce=sm.ctx.exprs[ce_id]
  cei0=sm.einfo[ex.a]
  indirect=cei0.ty<sm.tys.len && (sm.tys[cei0.ty].kind in K_FNPTR,K_CLOSURE)
@@ -164,7 +164,7 @@ _call_masks(w *SumWalk, eid uint) SumMask uses alloc:
   w.cur.glob_mut|=recv_glob
   tm=if recv_param: recv elif arg0_e!=NO && is_direct_param(w, arg0_e): arg0_m else: SumMask{}
   scfg_drop_mut.close_borrow(w,if arg0_e!=NO: arg0_m else: recv,if arg0_e!=NO: arg0_e else: recv_base,if arg0_e==NO: cs.close_borrow else: 0)
-  mark_effect(w, tm, SLOT_CLOSE | SLOT_MUTATE, if recv_param: recv_base else: arg0_e); close_path(w,recv_base,recv,SumMask{},0,true)
+  scfg_sum_replace.record(w,tm,if recv_param: recv_base else: arg0_e,next_pos,recv,recv_base)
   return SumMask{}
  rm=recv.b | recv.a
  if (rm & 1)!=0 && (recv.sf & (1<<63))!=0: w.cur.close_borrow|=cs.close_borrow
@@ -345,7 +345,7 @@ _stmts_scan(w *SumWalk, s, n, res_ty uint) SumMask uses alloc:
   is_t=res_ty!=NO && res_ty!=T_VOID && i+1==n
   last=SumMask{}
   if k==SK_EXPR:
-   m=if is_t: _payload_masks(w, st.a, res_ty) else: _expr_masks(w, st.a)
+   m=if is_t: _payload_masks(w, st.a, res_ty) else: _expr_masks(w, st.a, if i+1<n: s+i+1 else: NO)
    if is_t: last=m
   elif k==SK_DECL || k==SK_USE:
    ve=if k==SK_DECL: st.b else: st.a

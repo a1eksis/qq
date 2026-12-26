@@ -77,6 +77,7 @@ f(n uint):
     ):
         yield name, base + f" {action}\n _=n\n", ()
     yield "receiver", base + " q=&h; (*q).close()\n _=h.p\n", (("E123", 7),)
+    yield from replacements()
     # The selected owner loses its view. The sibling remains usable.
     pair = """struct Owner: n uint
 Owner.close(): n=0
@@ -180,6 +181,81 @@ def check(binary: Path, source_path: Path) -> tuple[tuple[str, int], ...]:
         if path.resolve() == source_path.resolve():
             local.append((error["code"], error["line"]))
     return tuple(sorted(local))
+
+
+def replacements():
+    update = """import std/str
+struct Table: pool str.Buf
+Table.close() uses alloc: pool.close()
+replace(t *Table,flag bool) uses alloc:
+ staged=Table{}
+ if flag { t.close(); *t=staged }
+read(flag bool) uint uses alloc:
+ t=Table{}
+ replace(&t,flag)
+ t.pool.len
+"""
+    yield "replaced", update, ()
+    passed = update.replace("flag bool) uses alloc:\n staged=Table{}", "flag bool,staged Table) uses alloc:").replace("replace(&t,flag)", "replace(&t,flag,Table{})")
+    yield "passed_owner", passed, ()
+    matched = update.split("replace(", 1)[0] + """enum Stage: Full(Table), Empty
+replace(t *Table,staged Stage) uses alloc:
+ match staged:
+  .Full(staged) { t.close(); *t=staged }
+  .Empty: return
+read() uint uses alloc:
+ t=Table{}
+ replace(&t,Stage.Full(Table{}))
+ t.pool.len
+"""
+    yield "matched_owner", matched, ()
+    yield "replaced_view", update.replace(" replace(&t", " v=t.pool.as_str()\n replace(&t").replace(" t.pool.len", " v.len"), (("E130", 11),)
+    partial = update.replace("if flag { t.close(); *t=staged }", "t.close(); if flag: *t=staged")
+    yield "conditional_write", partial, (("E123", 10),)
+    other = update.replace("read(flag", " if !flag: t.close()\nread(flag")
+    yield "independent_close", other, (("E123", 10), ("E123", 11))
+    drop = """import std/str
+replace(flag bool,dst *str.Buf) !bad uses alloc:
+ if flag: fail bad
+ next=str.buf_from("new")
+ drop_val(dst)
+ *dst=next
+read(flag bool) uint uses alloc:
+ b=str.buf_from("old")
+ replace(flag,&b) !bad: return b.len
+ b.len
+"""
+    yield "drop_replaced", drop, ()
+    after = drop.replace(" if flag: fail bad\n", "").replace(" *dst=next", " if flag: fail bad\n *dst=next")
+    yield "drop_early_exit", after, (("E123", 9), ("E123", 10))
+    yield "prior_exit", """import std/str
+struct Table: pool str.Buf
+Table.close() uses alloc: pool.close()
+struct Pair: x,y Table
+replace(t,u *Table,flag bool) uses alloc:
+ staged=Table{}
+ if flag { t.close(); return }
+ t.close()
+ *t=staged
+read(flag bool) uint uses alloc:
+ t=Table{}
+ u=Table{}
+ replace(&t,&u,flag)
+ t.pool.len
+""", (("E123", 13), ("E123", 14))
+    yield "payload_direct", """import std/str
+struct Row: pool str.Buf, text str
+Row.close() uses alloc: pool.close()
+enum Item: Full(Row), Empty
+replace(t *Row,src Row) uses alloc:
+ t.close(); *t=src
+read() uint uses alloc:
+ b=str.buf_from("hello")
+ r=Row{}
+ replace(&r,Row{text=b.as_str()})
+ b.push("x")
+ r.text[0] as uint
+""", (("E123", 12), ("E130", 12))
 
 
 def main() -> int:

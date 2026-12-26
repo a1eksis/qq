@@ -5,6 +5,7 @@ use crate::ast::{Expr, ExprId, FPart, GuardAction, Stmt, StmtId};
 use crate::check::{Builtin, Checked, ExprRes, FnSig};
 use crate::types::{Ty, TyId};
 
+mod replace;
 mod call;
 mod close;
 mod fields;
@@ -265,7 +266,7 @@ impl Walk<'_> {
                     join(m, self.payload(f.value, ty), &mut self.origins)
                 })
             }
-            Expr::Call { callee, ref args, .. } => self.call(id, callee, args),
+            Expr::Call { callee, ref args, .. } => self.call(id, callee, args, None),
             Expr::IfExpr {
                 ref cond_bind, cond, ref then_body, ref elifs, ref else_body,
             } => {
@@ -335,10 +336,8 @@ impl Walk<'_> {
             let is_tail = result.is_some() && i + 1 == body.len();
             let before = self.close.current;
             last = match *st {
-                Stmt::Expr(e) => {
-                    let m = if is_tail { self.payload(e, result) } else { self.expr(e) };
-                    if is_tail { m } else { EMPTY }
-                }
+                Stmt::Expr(e) if is_tail => self.payload(e, result),
+                Stmt::Expr(e) => self.statement_expr(e, body.get(i + 1).copied()),
                 Stmt::DeclVar { ref name, value: Some(e), .. } | Stmt::UseBind { ref name, value: e } => {
                     let m = self.payload(e, self.c.stmt_var_ty.get(&sid).copied());
                     self.locals.push((name.clone(), m, false));

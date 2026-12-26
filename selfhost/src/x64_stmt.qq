@@ -143,11 +143,13 @@ emit_block_val(g *XGen, s, n, rslot, rty uint, bbase uint = NO) uses alloc mem:
  // After a branch joins, attribute shared cleanup to the enclosing statement.
  if g.debug: g.here = prev
 
-_emit_truthy(g *XGen, ct uint):
+_bind_false_jump(g *XGen, ct uint) uint:
+ r = RAX
  if g.sm.is_opt(ct):
-  isz = g.sm.ty_size(g.sm.unwrap_opt(ct))
-  if isz <= 0x7fffffff: g.a.load(RAX, RAX, isz as int, 1)
-  else { add_const(g, R10, RAX, isz); g.a.load(RAX, R10, 0, 1) }
+  r = R11; isz = g.sm.ty_size(g.sm.unwrap_opt(ct))
+  if isz <= 0x7fffffff: g.a.load(r, RAX, isz as int, 1)
+  else { add_const(g, R10, RAX, isz); g.a.load(r, R10, 0, 1) }
+ g.a.test_(r, r); g.a.jcc_rel32(CC_E)
 
 _emit_return(g *XGen, eid uint):
  f = g.sm.fns[g.cur_fn]
@@ -302,12 +304,11 @@ _emit_assign(g *XGen, sid uint, st Stmt, si tys.StmtInfo):
  x64_expr.emit_bin_op(g, bop, tt)
  ld64_fp(g, R10, aslot); st_scalar(g, RAX, R10, tt)
 
-_bind_cond(g *XGen, ct, lid, vt, cslot uint):
- if g.sm.is_opt(ct):
-  ld64_fp(g, R11, cslot)
-  if is_scalar(g.sm, vt) { ld_scalar(g, RAX, R11, vt); st_loc(g, RAX, lid, vt) }
-  else { fp_addr(g, R10, g.loc_off[lid]); emit_copy(g, R11, g.sm.ty_size(vt)) }
- else { ld64_fp(g, RAX, cslot); st_loc(g, RAX, lid, vt) }
+// The branch test and drop flag writes preserve the value or address in RAX.
+_bind_cond(g *XGen, ct, lid, vt uint):
+ if !g.sm.is_opt(ct): st_loc(g, RAX, lid, vt)
+ elif is_scalar(g.sm, vt) { ld_scalar(g, RAX, RAX, vt); st_loc(g, RAX, lid, vt) }
+ else { g.a.mov_rr(R11, RAX); fp_addr(g, R10, g.loc_off[lid]); emit_copy(g, R11, g.sm.ty_size(vt)) }
 
 pkg push_loop(g *XGen): g.loops.push(LoopCtx{brk_s=g.brks.len cnt_s=g.cnts.len cbase=g.clean.len cont_base=g.clean.len})
 pkg patch_cont(g *XGen) { lc = g.loops[g.loops.len - 1]; for i in lc.cnt_s..g.cnts.len { g.a.patch_here(g.cnts[i]) }; g.cnts.len = lc.cnt_s }
@@ -331,12 +332,10 @@ _emit_while(g *XGen, sid uint, st Stmt, si tys.StmtInfo):
     for bi in b1..g.brs.len { _= g.a.patch_rel32(g.brs[bi], body) }; g.brs.len = b1
    else: g.a.jmp_pos(top)
   x64_opt.patch_brs(g, b0); pop_loop(g); return
- ct = g.sm.einfo[st.a].ty; cs = 0; direct = x64_inl.sm_ok_ropt(g, st.a) && (x64_inl.try_inline_ropt(g, st.a, 0, true) || x64_opt4.try_inline_vec_ropt(g, st.a, 0, true))
- if !direct:
-  x64_expr.emit_val(g, st.a, 0); cs = alloc_tmp(g, 8, 8); st64_fp(g, RAX, cs)
-  _emit_truthy(g, ct); g.a.test_(RAX, RAX); g.brs.push(g.a.jcc_rel32(CC_E))
+ ct = g.sm.einfo[st.a].ty; direct = x64_inl.sm_ok_ropt(g, st.a) && (x64_inl.try_inline_ropt(g, st.a, 0, true) || x64_opt4.try_inline_vec_ropt(g, st.a, 0, true))
+ if !direct { x64_expr.emit_val(g, st.a, 0); j_no = _bind_false_jump(g, ct); g.brs.push(j_no) }
  push_loop(g); wb = g.clean.len; emit_stmt_acts(g, sid)
- if direct: st_loc(g, RAX, si.var_id, si.var_ty) else: _bind_cond(g, ct, si.var_id, si.var_ty, cs)
+ if direct: st_loc(g, RAX, si.var_id, si.var_ty) else: _bind_cond(g, ct, si.var_id, si.var_ty)
  push_imp(g, si.var_id, true); _emit_invs(g, st)
  g.loops[g.loops.len - 1].cont_base = g.clean.len; reset_tmp(g, mc); emit_block(g, st.b, st.c); patch_cont(g); _emit_invs(g, st)
  emit_cleanups(g, wb); g.clean.len = wb; g.a.jmp_pos(top); x64_opt.patch_brs(g, b0); pop_loop(g)
@@ -471,10 +470,9 @@ emit_if_val(g *XGen, id, rslot, rty uint) uses alloc mem:
     if has_tail: ends.push(g.a.jmp_rel32())
     x64_opt.patch_brs(g, b0); ct = NO
   if ct != NO:
-   x64_expr.emit_val(g, d.cond, 0); cs = alloc_tmp(g, 8, 8); st64_fp(g, RAX, cs)
-   _emit_truthy(g, ct); g.a.test_(RAX, RAX); j_no = g.a.jcc_rel32(CC_E)
+   x64_expr.emit_val(g, d.cond, 0); j_no = _bind_false_jump(g, ct)
    b0 = g.clean.len; ba = drop_plan.branch_act(g.sm, drop_plan.BR_IF, id); if ba != NO { set_drop_flag(g, ba, 0) }
-   _bind_cond(g, ct, iv, it, cs); push_imp(g, iv, true)
+   _bind_cond(g, ct, iv, it); push_imp(g, iv, true)
    reset_tmp(g, m); emit_block_val(g, d.th_s, d.th_n, rslot, rty, b0)
    if has_tail: ends.push(g.a.jmp_rel32())
    g.a.patch_here(j_no)
@@ -486,11 +484,9 @@ emit_if_val(g *XGen, id, rslot, rty uint) uses alloc mem:
    if more: ends.push(g.a.jmp_rel32())
    x64_opt.patch_brs(g, b0)
   else:
-   ect = g.sm.einfo[el.cond].ty; x64_expr.emit_val(g, el.cond, 0)
-   ecs = alloc_tmp(g, 8, 8); st64_fp(g, RAX, ecs)
-   _emit_truthy(g, ect); g.a.test_(RAX, RAX); jn = g.a.jcc_rel32(CC_E)
+   ect = g.sm.einfo[el.cond].ty; x64_expr.emit_val(g, el.cond, 0); jn = _bind_false_jump(g, ect)
    b0 = g.clean.len; ba = drop_plan.branch_act(g.sm, drop_plan.BR_ELIF, eid); if ba != NO { set_drop_flag(g, ba, 0) }
-   _bind_cond(g, ect, g.sm.elif_var[eid], g.sm.elif_ty[eid], ecs); push_imp(g, g.sm.elif_var[eid], true)
+   _bind_cond(g, ect, g.sm.elif_var[eid], g.sm.elif_ty[eid]); push_imp(g, g.sm.elif_var[eid], true)
    reset_tmp(g, m); emit_block_val(g, el.b_s, el.b_n, rslot, rty, b0)
    if more: ends.push(g.a.jmp_rel32())
    g.a.patch_here(jn)

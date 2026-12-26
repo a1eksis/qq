@@ -2,6 +2,7 @@
 import argparse
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import tempfile
 
@@ -71,7 +72,41 @@ def check_help(qq, work, *, seed=False):
         run(*args, status=2)
 
 
+def check_stage0_topics(qq, qqc, root):
+    package = root / "install"
+    suffix = ".exe" if os.name == "nt" else ""
+    pure = package / "bin" / f"qq{suffix}"
+    seed = package / "target" / "release" / f"qqc{suffix}"
+    sdk = package / "std"
+    sdk.mkdir(parents=True)
+    shutil.copy2(ROOT / "std" / "math.qq", sdk)
+    for source, destination in ((qq, pure), (qqc, seed)):
+        destination.parent.mkdir(parents=True)
+        shutil.copy2(source, destination)
+
+    def run(exe, *args):
+        result = subprocess.run([exe, *args], cwd=root, capture_output=True, timeout=15)
+        return result.returncode, result.stdout, result.stderr
+
+    for topic, command in (("doc", "doc"), ("guide", "guide"), ("verify", "verify"),
+                           ("v", "verify"), ("lint", "lint")):
+        direct = run(pure, "help", topic)
+        assert direct[0] == 0 and not direct[2], direct
+        assert direct[1].startswith(f"usage: qq {command} ".encode()), direct
+        forwarded = run(seed, "help", topic)
+        assert forwarded == direct, (topic, forwarded)
+
+    pure.unlink()
+    native = run(seed, "help", "check")
+    assert native[0] == 0 and not native[2] and native[1] == run(seed, "--help")[1], native
+    missing = run(seed, "help", "doc")
+    assert missing[0] == 2 and not missing[1], missing
+    assert b"'doc' is implemented in pure qq" in missing[2], missing
+
+
 def check_help_pair(qq, qqc, root):
+    if qq is not None and qqc is not None:
+        check_stage0_topics(qq.resolve(), qqc.resolve(), root)
     for compiler, seed in ((qq, False), (qqc, True)):
         if compiler is not None:
             work = root / ("help_stage0" if seed else "help")

@@ -26,8 +26,6 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Instant;
 
-const VERSION: &str = env!("CARGO_PKG_VERSION");
-
 // Latch the first write failure so diagnostics and cleanup (notably test drivers) still run.
 struct Output(io::Result<()>);
 
@@ -59,9 +57,11 @@ fn dispatch(stdout: &mut Output) -> i32 {
     let api_hint = "Use qq doc --compact <module...>.";
     match args.first().map_or("-h", String::as_str) {
         "help" if args.get(1).is_some_and(|topic| topic == "api") => { stdout.print(format_args!("{api_hint}\n")); 0 }
+        "help" if matches!(args.get(1).map(String::as_str), Some("doc" | "guide" | "verify" | "v" | "lint")) =>
+            delegate_selfhost(&[args[1].clone(), "--help".into()]),
         "-h" | "--help" | "help" => { print_usage(Some(stdout)); 0 }
         "api" => { eprintln!("qqc: unknown subcommand 'api'. {api_hint}"); 2 }
-        "-V" | "--version" | "version" => { stdout.print(format_args!("qq {VERSION}\n")); 0 }
+        "-V" | "--version" | "version" => { stdout.print(format_args!(concat!("qq ", env!("CARGO_PKG_VERSION"), "\n"))); 0 }
         "init" => project::cmd_init(&args[1..], stdout),
         "check" => query::cmd_check(&args[1..], stdout),
         "sigs" => query::cmd_sigs(&args[1..], stdout),

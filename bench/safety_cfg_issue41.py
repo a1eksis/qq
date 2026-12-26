@@ -16,11 +16,13 @@ def matrix_cases():
         ok = case.expected == "pass"
         codes = () if ok else (case.expected.removeprefix("err:"),) * case.min_count
         if name == "cell_view_free_err":
+            # Shadow reports the Cell bindings and typed pointer as well as the calls.
+            codes += ("E134",) * 4
             # Both pointer and captured-closure reads retain the stored view.
             codes += ("E130", "E130")
         elif name == "arena_cell_nested_view_join_e134":
-            # The stored value is read after its owner changes.
-            codes += ("E130",)
+            # The Cell binding has its own finding. The read follows the Arena reset.
+            codes += ("E134", "E130")
         out[name] = (case.code, ok, codes)
     return out
 
@@ -347,6 +349,10 @@ f() uint uses alloc:
 
 # Keep the mirrored span check independent of whether the ordinary checker reports the same location.
 EXPECTED_SPANS = {
+    "cell_view_free_err": [(4, 23, 4, 23, 4, 23), (4, 25, 4, 25, 4, 25), (4, 119, 4, 91, 4, 104),
+                           (5, 24, 5, 24, 5, 24), (5, 26, 5, 26, 5, 26), (5, 49, 5, 49, 5, 49),
+                           (5, 145, 5, 106, 5, 130), (6, 14, 6, 14, 6, 14), (6, 16, 6, 16, 6, 16)],
+    "arena_cell_nested_view_join_e134": [(8, 3, 8, 3, 8, 3), (8, 5, 8, 5, 8, 5), (12, 10, 10, 9, 11, 3)],
     "map_get_or_put_ptr_inval_e130": [(2, 83, 2, 49, 2, 69)],
     "arena_forwarded_reset": [(10, 4, 7, 14, 9, 2)],
     "arena_slice_store_sibling": [(10, 4, 8, 25, 9, 2)],

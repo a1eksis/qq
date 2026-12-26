@@ -70,6 +70,37 @@ check():
 
 
 def copy_cases():
+    yield "index_pointer", """struct Pool: data byte[1]
+Pool.bytes() *byte uses mem: data.ptr
+Pool.close(): data[0]=0
+letter(out *Pool) str uses mem:
+ p=out.bytes()
+ p[0]='A'
+ p[..1] as str
+closed() uint uses mem:
+ out=Pool{}
+ s=letter(&out)
+ out.close()
+ s.len
+escaped() str uses mem:
+ a byte[1]
+ p=a.ptr
+ p[0]='A'
+ p[..1] as str
+""", [("E122", 13, 1), ("E130", 12, 2)]
+    yield "index_owner", """import std/str
+read() uint uses alloc mem:
+ a=str.buf_from("a")
+ b=str.buf_from("b")
+ p=a.ptr
+ p[0]='A'
+ s=p[..1] as str
+ b.clear()
+ _=s.len
+ a.clear()
+ s.len
+""", [("E130", 11, 2)]
+
     upload = """struct Row: n uint
 struct Rec: n Row
 struct List: items []Rec

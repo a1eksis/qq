@@ -171,7 +171,7 @@ pub(super) fn table_targets(old: &[Dep], key: u64, through_slice: bool) -> Vec<u
     tables
 }
 
-// Indexed places share a key. A single element store cannot replace every other element or the table loan.
+// An element write preserves the base pointer loan and the other elements of a table.
 pub(super) fn indexed(c: &Checked, cfg: &Scfg, st: &mut State, op: ScfgOp, old: &[Dep]) -> bool {
     let Some(p) = cfg.places.get(op.dst as usize) else { return false };
     let Some(pr) = cfg.projections[p.projection_start as usize..(p.projection_start + p.projection_len) as usize]
@@ -179,12 +179,12 @@ pub(super) fn indexed(c: &Checked, cfg: &Scfg, st: &mut State, op: ScfgOp, old: 
     let Some((Expr::Index { base, .. }, _)) = c.program.arena.exprs.get(pr.origin_expr as usize) else { return false };
     let ty = c.ty_of(*base);
     let elem = match *c.types.get(ty) {
+        Ty::Ptr { inner, .. } if p.projection_len == 1 && inner == c.types.u8_ => return true,
         Ty::Array { inner, .. } | Ty::Slice { inner, .. } => inner,
         _ => match c.vec_buf_elem(ty) { Some((_, false, elem)) => elem, _ => return false },
     };
     if !is_view_ty(c, elem) { return false; }
-    let key = place_key(cfg, op.dst);
-    let tables = table_targets(old, key, matches!(c.types.get(ty), Ty::Slice { .. }));
+    let tables = table_targets(old, place_key(cfg, op.dst), matches!(c.types.get(ty), Ty::Slice { .. }));
     for d in source_deps(old, place_key(cfg, op.src)) {
         for &place in &tables {
             if root_kind(place) == SC_ROOT_TEMP { continue; }

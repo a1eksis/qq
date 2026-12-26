@@ -8,7 +8,6 @@ struct Live:
  tmp Ctx
  ready, active bool
  file uint
- old_rf_flag byte
  saved_src str
  counts query_cache.Counts
  sp_mark, edited_mark pool.PoolMark
@@ -54,7 +53,6 @@ Live.revert() uses alloc mem:
  fn_undo.clear()
  loc_undo.restore(ctx, &sm)
  drop_undo.restore(&sm, smark)
- if file < sm.rf_file_flags.len: sm.rf_file_flags[file] = old_rf_flag
  for f in query_cache.Counts.fields: f.ptr(ctx).truncate(f.get(counts))
  ctx.saved_exprs.truncate(saved_exprs_n); ctx.saved_stmts.truncate(saved_stmts_n)
  ctx.diags.clear(); ctx.warnings.clear(); ctx.fix_index.clear()
@@ -189,7 +187,6 @@ Live._apply_src(base *chk.Baseline, prelude uint, peer_names const *Vec<str>, fi
  _sort_changed(&changed)
  // Take ownership of new_src & tmp's decoded string pool; from here revert() handles all cleanup.
  _move_chunks(&sm, &tmp)
- old_rf_flag = if fi < sm.rf_file_flags.len: sm.rf_file_flags[fi] else: 0
  took = true; saved_src = sm.ctx.files[fi].src; sm.ctx.files[fi].src = new_src; active = true; file = fi
  if !serve_inc_loc.patch_mod_locs(self, fi, &changed_decl) { revert(); return false }
  use fids = vec.with_cap<uint>(changed.len)
@@ -205,9 +202,10 @@ Live._apply_src(base *chk.Baseline, prelude uint, peer_names const *Vec<str>, fi
    if reflect_scan.stmts_need_reflect(&sm, fi, 0, 0, nbs, fbn) { revert(); return false }
    fids.push(item.fid); new_bs.push(nbs); new_bn.push(fbn)
   else:
-   loc_undo.tests.push(serve_inc_loc.TestBodyUndo{idx=didx a=da.a b=da.b})
+   loc_undo.tests.push(serve_inc_loc.TestBodyUndo{idx=didx a=da.a b=da.b test_reflection_free=da.test_reflection_free})
    nbs = serve_inc_ast.copy_stmts(self, fi, dba, dbb)
    sm.ctx.decls[didx].a = nbs; sm.ctx.decls[didx].b = dbb
+   sm.ctx.decls[didx].test_reflection_free = tmp.decls[tm.decl_s + item.di].test_reflection_free
    if reflect_scan.stmts_need_reflect(&sm, fi, 0, 0, nbs, dbb) { revert(); return false }
    fids.push(item.fid); new_bs.push(nbs); new_bn.push(dbb)
  if fids.len == 0:

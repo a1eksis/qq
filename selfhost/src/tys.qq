@@ -105,7 +105,7 @@ struct Sema:
  if_var, if_ty, elif_var, elif_ty, carm_var, carm_es, carm_en Vec<uint>
  main_fn, mono_depth, gfn_bloom, cur_inst_file, cur_inst_line, cur_inst_col uint; mono_limit_hit, library_mode bool; poly_mname1 str
  fn_mdepth, fn_inst, st_mdepth, en_mdepth, mono_rep, lam_map, seen_e114, std_recv_mem, closure_arena, closure_borrow map.U64Map; closure_intra Vec<ClosureIntra>; inst_locs Vec<SourceLoc>; tup_map map.StrMap; drops drop_plan.Drops
- fhash_tab Vec<half>; ty_lo_mask, ty_lo_bloom, ty_lo_s, ty_lo_e, ty_lo_i uint; rf_file_flags Vec<byte>; rf_scan_ex, rf_lo_m, rf_lo_b, legacy_safety_runs uint
+ fhash_tab Vec<half>; legacy_safety_runs uint; has_lowercase_type bool
 
 sema_new(ctx *Ctx) Sema uses alloc mem:
  sm = Sema{=
@@ -125,8 +125,7 @@ Sema.reset() uses alloc mem:
  for f in Sema.fields:
   if f.type.kind=="struct": f.ptr(self).clear()
  main_fn=NO; mono_depth=0; gfn_bloom=0; cur_inst_file=0; cur_inst_line=0; cur_inst_col=0; mono_limit_hit=false; library_mode=false; poly_mname1=""
- ty_lo_mask=0; ty_lo_bloom=0; ty_lo_s=0; ty_lo_e=0; ty_lo_i=0
- rf_scan_ex=0; rf_lo_m=0; rf_lo_b=0; legacy_safety_runs=0
+ legacy_safety_runs=0; has_lowercase_type=false
  _seed_types(self)
 
 Sema.set_inst(fid, fi, ln, col uint) uses alloc:
@@ -257,13 +256,6 @@ pkg Sema.index_fields(sid uint):
   fhash_tab[off+slot]=(i+1) as half
  structs[sid].fbase=off as word
  structs[sid].fmask=mask as half
-
-Sema.sync_ty_lo():
- if structs.len == ty_lo_s && enums.len == ty_lo_e && ifaces.len == ty_lo_i: return
- for i in ty_lo_s..structs.len { nm = structs[i].name; if nm.len > 0 && 'a' <= nm[0] <= 'z' { ty_lo_mask |= 1 << ((nm[0] - 'a') as uint); ty_lo_bloom |= 1 << (((nm.len * 31) ^ (nm[0] as uint) ^ (nm[nm.len - 1] as uint)) & 63) } }
- for i in ty_lo_e..enums.len { nm = enums[i].name; if nm.len > 0 && 'a' <= nm[0] <= 'z' { ty_lo_mask |= 1 << ((nm[0] - 'a') as uint); ty_lo_bloom |= 1 << (((nm.len * 31) ^ (nm[0] as uint) ^ (nm[nm.len - 1] as uint)) & 63) } }
- for i in ty_lo_i..ifaces.len { nm = ifaces[i].name; if nm.len > 0 && 'a' <= nm[0] <= 'z' { ty_lo_mask |= 1 << ((nm[0] - 'a') as uint); ty_lo_bloom |= 1 << (((nm.len * 31) ^ (nm[0] as uint) ^ (nm[nm.len - 1] as uint)) & 63) } }
- ty_lo_s = structs.len; ty_lo_e = enums.len; ty_lo_i = ifaces.len
 
 pkg Sema.add_typed_expr(ex Expr, info ExprInfo) uint uses alloc:
  id=ctx.exprs.len

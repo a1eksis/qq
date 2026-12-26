@@ -297,9 +297,13 @@ pkg peep_p1(wp *word, tp *uint, sb *byte, fx_p *Fixup, tr_p *uint, sw_sf, body_r
          if !is_imm:
           if !is_hs && (rn == rhs || rn == 31 || (rn < 31 && (st.imask & (1 << rn)) != 0 && sc.ivals[rn] == 0)): elim = true
           elif rn < 31 && rhs < 31 && (st.imask & (1 << rn)) != 0 && (st.imask & (1 << rhs)) != 0: elim = if is_hs: sc.ivals[rn] < sc.ivals[rhs] else: sc.ivals[rn] <= sc.ivals[rhs]
-          if !elim && rn < 31 && (ax.amask & (1 << rn)) != 0 && (ax.alu_w[rn] & 0xffc00000) == 0x91000000:
-           b0 = (ax.alu_w[rn] >> 5) & 31
-           if b0 < 31 && b0 != 29 { crn = b0; coff = (ax.alu_w[rn] >> 10) & 0xfff }
+          if !elim && rn < 31 && (ax.amask & (1 << rn)) != 0:
+           alu = ax.alu_w[rn]
+           b0 = (alu >> 5) & 31
+           if (alu & 0xbfc00000) == 0x91000000 && b0 < 31 && b0 != 29:
+            // Record the exact modular offset so the fact survives a scratch register write.
+            imm = (alu >> 10) & 0xfff
+            crn = b0; coff = if (alu & 0x40000000) != 0 && imm != 0: 0x2000 - imm else: imm
          elif rn < 31 && (st.imask & (1 << rn)) != 0: elim = if is_hs: sc.ivals[rn] < rhs else: sc.ivals[rn] <= rhs
          krhs = if is_imm: rhs else: rhs | (coff << 5)
          if !elim && crn < 31 && (is_imm || rhs < 31):

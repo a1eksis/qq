@@ -26,8 +26,28 @@ later():
  a=Item{1}; b=Item{2}; h=H{&a,&b}
  defer h.p.close()
  defer h.p=&b
+implicit_close(use row *H,q *Item):
+ defer p.close()
+ row.p=q
+implicit_write(use box *Box,q *Item):
+ defer box.h.p.close()
+ h.p=q
+shadow(owner *H,q *Item):
+ with owner
+ defer { owner uint=0; p.close() }
+ p=q
+implicit_alias(use row *H,q *Item):
+ p=q
+ if true:
+  defer { row uint=0; p.close() }
+ q.close()
+implicit_read(use item *H):
+ if true: defer p.close()
+ _=p
 """,
-        min_count=4, must_contain=("cannot reassign 'h.p'", "cannot reassign 'x.h'", "cannot reassign 'h'"),
+        min_count=9, must_contain=("cannot reassign 'h.p'", "cannot reassign 'x.h'", "cannot reassign 'h'",
+                                   "cannot reassign 'row.p'", "cannot reassign 'box.h.p'", "cannot reassign 'owner.p'",
+                                   "double-close of already-closed variable 'q'", "use of closed field 'item.p'"),
         selfhost_strict=True,
     ),
     Case(
@@ -46,6 +66,24 @@ scope():
   defer h[0].close()
   h[1]=&c
  h=[&b,&c]
+siblings(use h *H,q *Item):
+ defer p.close()
+ peer=q
+ p.n+=1
+local(p,q *Item):
+ defer { p *Item=q; p.close() }
+ p=q
+struct Side: x *Item
+separate(use _ *H,use _ *Side,q,r *Item):
+ p=q
+ x=r
+ if true: defer p.close()
+ r.close()
+revive(use row *H,q *Item):
+ if true: defer p.close()
+ _=peer
+ p=q
+ _=p
 """, selfhost_strict=True,
     ),
     Case(

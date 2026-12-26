@@ -103,8 +103,8 @@ impl Checker<'_> {
         let (mut managed, mut managed_paths) = (Vec::new(), Vec::new());
         self.defer_closes(arena, body, sum, &mut Vec::new(), &mut |mut ce, inner| {
             while let Expr::Deref(inner) = arena.get_expr(ce).0 { ce = *inner; }
-            if let Some((v, p)) = self.extract_var_path(arena, ce, sc) {
-                if inner.contains(&sc.name_of(v)) { return; }
+            if let Some(place) = self.bound_place(arena, ce, sc, inner) {
+                let (v, p) = (place.vid, place.path);
                 if p.is_empty() {
                     // A deferred close reads its receiver at exit. Keep both the binding and its targets.
                     if st.deferred.insert(v) { managed.push(v); }

@@ -228,19 +228,23 @@ impl Checker<'_> {
             Expr::AddrOf(inner) => match arena.get_expr(*inner).0 { Expr::Deref(p) => *p, _ => *inner },
             _ => id,
         };
-        self.bound_place(arena, place, sc)
+        self.bound_place(arena, place, sc, &[])
     }
 
-    fn bound_place(&self, arena: &Arena, id: ExprId, sc: &SCtx) -> Option<BoundPlace> {
+    pub(super) fn bound_place(&self, arena: &Arena, id: ExprId, sc: &SCtx, inner: &[&str]) -> Option<BoundPlace> {
         let (root, segs, dynamic) = self.peel_place_segs(arena, id, false);
         let (vid, path) = match self.expr_res.get(&root)? {
-            ExprRes::Local(n) => (sc.lookup(n)?, Self::join_segs(segs, None)),
+            ExprRes::Local(n) if !inner.contains(&n.as_str()) => (sc.lookup(n)?, Self::join_segs(segs, None)),
             ExprRes::SelfField(sid, idx) => (sc.self_vid?, Self::join_segs(segs, Some(&self.types.structs[sid.0 as usize].fields[*idx].name))),
             ExprRes::WithField(key, sid, idx) => {
-                let p = sc.with_roots.get(key)?.place.as_ref()?;
+                let name = &self.types.structs[sid.0 as usize].fields[*idx].name;
+                let Some(w) = sc.with_roots.get(key) else {
+                    let vid = self.use_param_vid(sc, key, *sid)?;
+                    return Some(BoundPlace { vid, path: Self::join_segs(segs, Some(name)), dynamic });
+                };
+                let p = w.place.as_ref()?;
                 // A dynamic index already collapsed the projection to its containing array.
                 if p.dynamic { return Some(p.clone()); }
-                let name = &self.types.structs[sid.0 as usize].fields[*idx].name;
                 let mut path = p.path.clone();
                 path.push_str(&Self::join_segs(segs, Some(name)));
                 (p.vid, path)
@@ -251,7 +255,7 @@ impl Checker<'_> {
     }
 
     pub(super) fn extract_var_path(&self, arena: &Arena, id: ExprId, sc: &SCtx) -> Option<(VarId, String)> {
-        self.bound_place(arena, id, sc).map(|p| (p.vid, p.path))
+        self.bound_place(arena, id, sc, &[]).map(|p| (p.vid, p.path))
     }
 
     // A receiver is borrowed before its arguments run. A by-value transfer
@@ -275,13 +279,13 @@ impl Checker<'_> {
     pub(super) fn read_bound_field(&mut self, arena: &Arena, id: ExprId, sc: &mut SCtx, st: &State, projected: bool, dest: Dest) -> bool {
         let (root, esc, read) = match self.expr_res.get(&id) {
             Some(ExprRes::SelfField(..)) => (sc.self_vid, false, dest != Dest::Place),
-            Some(ExprRes::WithField(key, ..)) => {
-                let Some(w) = sc.with_roots.get(key) else { return false };
+            Some(ExprRes::WithField(key, ..)) if let Some(w) = sc.with_roots.get(key) => {
                 let arr_esc = self.is_ty(id, |t| matches!(t, Ty::Array { .. })) && !(dest == Dest::Return && self.returns_array(id, sc));
                 let esc = (w.is_local_esc && arr_esc)
                     || (self.is_escape_expr_ty(id) && (w.val_esc || w.vid.is_some_and(|v| st.alias.contains(&v))));
                 (w.place.as_ref().map(|p| p.vid), esc, true)
             }
+            Some(ExprRes::WithField(key, sid, _)) => (self.use_param_vid(sc, key, *sid), false, true),
             _ => return false,
         };
         if let Some(v) = root {

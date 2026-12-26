@@ -173,8 +173,19 @@ impl Checker<'_> {
             && self.is_ty(id, |t| matches!(t, Ty::Ptr { .. } | Ty::Iface(_) | Ty::Struct(_) | Ty::Array { .. }))
     }
 
-    pub(in super::super) fn with_root_vid(sc: &SCtx, wn: &str) -> Option<VarId> {
-        sc.with_roots.get(wn).and_then(|w| w.vid.or(w.owner).or_else(|| w.place.as_ref().map(|p| p.vid))).or_else(|| sc.lookup(wn))
+    pub(in super::super) fn with_root_vid(&self, sc: &SCtx, wn: &str, sid: StructId) -> Option<VarId> {
+        if let Some(w) = sc.with_roots.get(wn) {
+            return w.vid.or(w.owner).or_else(|| w.place.as_ref().map(|p| p.vid));
+        }
+        self.use_param_vid(sc, wn, sid)
+    }
+
+    // Resolve use fields at their declaration. A local can shadow the name and two inputs can share it.
+    pub(in super::super) fn use_param_vid(&self, sc: &SCtx, wn: &str, sid: StructId) -> Option<VarId> {
+        let f = &self.fns[sc.auto.caller?.0 as usize];
+        let i = f.params.iter().rposition(|(n, ty, fields)| *fields && n == wn
+            && self.types.struct_id_of(*ty).is_some_and(|(s, _)| s == sid))?;
+        sc.decl_vids.get(&(0, i as u32 + 1)).copied()
     }
 
     pub(super) fn shorthand_slot(&self, id: ExprId, sc: &SCtx) -> Option<(VarId, usize, String)> {
@@ -184,7 +195,7 @@ impl Checker<'_> {
                 Some((sc.self_vid?, f.offset as usize, format!(".{}", f.name)))
             }
             ExprRes::WithField(wn, sid, idx) => {
-                let v = Self::with_root_vid(sc, wn)?;
+                let v = self.with_root_vid(sc, wn, *sid)?;
                 let f = &self.types.structs[sid.0 as usize].fields[*idx];
                 Some((v, f.offset as usize, format!(".{}", f.name)))
             }
@@ -284,7 +295,7 @@ impl Checker<'_> {
                     let f = &self.types.structs[sid.0 as usize].fields[*idx];
                     names.push(f.name.clone());
                     let off = first_off.unwrap_or(f.offset as usize);
-                    let Some(v) = Self::with_root_vid(sc, wn) else { return };
+                    let Some(v) = self.with_root_vid(sc, wn, *sid) else { return };
                     let p_esc = sc.with_roots.get(wn).is_some_and(|w| w.is_param_esc);
                     let mut path = String::new();
                     for n in names.into_iter().rev() { path.push('.'); path.push_str(&n); }

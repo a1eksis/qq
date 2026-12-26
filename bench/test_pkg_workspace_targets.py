@@ -8,6 +8,8 @@ import subprocess
 import tempfile
 
 from direct_host import direct_runner
+from test_pkg_mvs import Project, V
+from test_pkg_vendor import command, workspace
 
 ROOT = Path(__file__).resolve().parents[1]
 TARGETS = ("x86_64-linux", "aarch64-linux", "riscv64-linux")
@@ -90,7 +92,46 @@ def check(compiler: Path, root: Path) -> bool:
     refreshed_lock = workspace_lock.read_bytes()
     assert refreshed_lock != lock, "local path source edit did not refresh its lock hash"
     build_targets(23, refreshed_lock, "refreshed")
+    check_registry_vendor(compiler, root / "registry-replay", *targets[0])
     return True
+
+
+
+def check_registry_vendor(compiler: Path, root: Path, target: str, runner: tuple[str, ...]) -> None:
+    project = Project(root, compiler, None)
+    ws = workspace(project)
+    project.sync(mid=V, common=V, sibling=V)
+    before = project.snapshot()
+    relocated = root / "relocated-cache"
+    project.cache.rename(relocated)
+    project.registry.rename(root / "offline-registry")
+    project.config["QQ_CACHE"] = str(relocated)
+    empty = root / "empty-cache"
+    cold = dict(project.config, QQ_CACHE=str(empty), QQ_CACHE_DIR=str(root / "cold-checks"))
+    entry = project.app / "src/main.qq"
+
+    def build(phase, cwd, env):
+        out = root / phase
+        result = run(compiler, ["build", "-t", target, "--release", "--verify-output",
+                               str(entry.relative_to(cwd)), "-o", str(out)], cwd, env)
+        assert before == project.snapshot(), (phase, "workspace manifest or lock changed")
+        return result, out
+
+    def execute(phase, cwd, env):
+        result, out = build(phase, cwd, env)
+        assert result.returncode == 0 and not result.stderr, (phase, result)
+        executed = subprocess.run([*runner, str(out)], cwd=cwd, env=env, capture_output=True,
+                                  text=True, timeout=30)
+        assert (executed.returncode, executed.stdout, executed.stderr) == (7, "", ""), executed
+
+    execute("warm", project.app, project.config)
+    missing, out = build("missing", ws, cold)
+    assert missing.returncode == 1 and "cache_missing" in missing.stderr, missing
+    assert not out.exists() and not empty.exists()
+    assert command(project, "vendor")["n"] == 3
+    execute("vendored", ws, cold)
+    assert not empty.exists() and not (project.app / "qq.lock").exists()
+    print(f"PASS {target} workspace registry pins build from relocated cache and offline vendor")
 
 
 def check_bundle_lock(compiler: Path) -> None:

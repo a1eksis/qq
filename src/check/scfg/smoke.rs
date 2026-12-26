@@ -113,10 +113,12 @@ pub(crate) fn run(c: &Checked, sm: &SourceMap, roots: &[PathBuf]) -> Report {
         let sig = &c.fns[fid.0 as usize];
         let module = &c.program.modules[sig.module];
         let grp = group(&module.name);
-        let explicit_std_root = module.is_std && is_root(module.file);
-        if (full && grp.is_none() && !explicit_std_root)
-            || (!full && module.is_std && !explicit_std_root)
-        {
+        if full && grp.is_none() {
+            let in_sdk = module.is_std || sm.get(module.file).in_sdk;
+            if !in_sdk || !is_root(module.file) {
+                continue;
+            }
+        } else if !full && module.is_std && !is_root(module.file) {
             continue;
         }
         report.fns_total += 1;

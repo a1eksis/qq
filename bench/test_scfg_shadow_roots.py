@@ -4,16 +4,21 @@ import argparse
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import tempfile
 
 from safety_cfg_parity import ROOT, compare
 
 
-def check(binary, folder, files, expected, globals_expected, should_ok):
-    options = dict(cwd=folder, env=dict(os.environ, QQ_STD=str(folder / "std")),
-                   capture_output=True, text=True, timeout=30)
-    command = [binary, "check", "--json"]
+def check(binary, folder, files, expected, globals_expected, should_ok, *, trusted_sdk):
+    env = os.environ.copy()
+    if trusted_sdk:
+        env["QQ_STD"] = str(folder / "std")
+    else:
+        env.pop("QQ_STD", None)
+    options = dict(cwd=folder, env=env, capture_output=True, text=True, timeout=30)
+    command = [binary, "check", "--no-cache", "--json"]
     if not expected:
         plain = subprocess.run([*command, *files], **options)
         assert plain.returncode == 0 and json.loads(plain.stdout)["ok"], (binary, files, plain)
@@ -91,14 +96,28 @@ def main():
             (["global_only.qq"], 0, 1, True),
             (["std/global_only.qq"], 0, 1, True),
         )
-        for files, expected, globals_expected, should_ok in cases:
-            pair = [check(binary, folder, files, expected, globals_expected, should_ok) for binary in binaries]
-            if should_ok:
-                compare(*pair)
+        fallback_cases = (
+            (["user.qq"], 3, 0, True),
+            (["compiler.qq"], 4, 1, True),
+            (["compiler.qq", "user.qq"], 4, 1, True),
+            (["compiler.qq", "std/probe"], 5, 1, True),
+        )
+        # Keep the fixture SDK outside the executable-relative search paths.
+        relocated_dir = folder / "relocated" / "lib" / "qq" / "bin"
+        relocated_dir.mkdir(parents=True)
+        relocated = tuple(shutil.copy2(binary, relocated_dir / f"qq-{i}{binary.suffix}")
+                          for i, binary in enumerate(binaries))
+        for compilers, selections, trusted_sdk in ((binaries, cases, True), (relocated, fallback_cases, False)):
+            for files, expected, globals_expected, should_ok in selections:
+                pair = [check(binary, folder, files, expected, globals_expected, should_ok, trusted_sdk=trusted_sdk)
+                        for binary in compilers]
+                if should_ok:
+                    compare(*pair)
     for name, clean in (("sort_radix", True), ("str", False)):
         pair = [check_standard_root(binary, ROOT / "std" / (name + ".qq"), clean=clean) for binary in binaries]
         compare(*pair)
     print(f"PASS {len(cases)} paired shadow root selections")
+    print(f"PASS {len(fallback_cases)} paired local SDK fallback selections")
     print("PASS 2 explicit standard-library roots")
 
 

@@ -251,24 +251,31 @@ pub(super) fn cmd_sigs(args: &[String], stdout: &mut Output) -> i32 {
 fn render_compact(sm: &SourceMap, diags: &DiagBag) -> String {
     use std::fmt::Write;
     let mut out = String::new();
-    for d in &diags.items {
-        let sf = sm.get(d.span.file);
-        let (l, c) = sf.line_byte_col(d.span.start);
-        let _ = write!(out, "{}:{l}:{c} {} {}", terminal_esc(&sf.name), d.code, terminal_esc(&d.msg));
-        for (kind, site) in d.related() {
-            let Some(file) = sm.files.get(site.file.0 as usize) else { continue };
-            let (line, col) = file.line_byte_col(site.start);
-            let _ = write!(out, " ({kind} at ");
-            if site.file != d.span.file { let _ = write!(out, "{}:", terminal_esc(&file.name)); }
-            let _ = write!(out, "{line}:{col})");
+    for group in diags.items.chunk_by(|a, b| a.span.file == b.span.file) {
+        let sf = sm.get(group[0].span.file);
+        let name = terminal_esc(&sf.name);
+        let grouped = group.len() > 1;
+        if grouped { let _ = writeln!(out, "{name}"); }
+        for d in group {
+            if grouped { out.push(' '); }
+            else { let _ = write!(out, "{name}:"); }
+            let (l, c) = sf.line_byte_col(d.span.start);
+            let _ = write!(out, "{l}:{c} {} {}", d.code, terminal_esc(&d.msg));
+            for (kind, site) in d.related() {
+                let Some(file) = sm.files.get(site.file.0 as usize) else { continue };
+                let (line, col) = file.line_byte_col(site.start);
+                let _ = write!(out, " ({kind} at ");
+                if site.file != d.span.file { let _ = write!(out, "{}:", terminal_esc(&file.name)); }
+                let _ = write!(out, "{line}:{col})");
+            }
+            if d.mutation.is_none() && let Some(ref orig) = d.origin && let Some(file) = sm.files.get(orig.span.file.0 as usize) {
+                let (line, col) = file.line_byte_col(orig.span.start);
+                let _ = write!(out, " (origin at ");
+                if orig.span.file != d.span.file { let _ = write!(out, "{}:", terminal_esc(&file.name)); }
+                let _ = write!(out, "{line}:{col})");
+            }
+            out.push('\n');
         }
-        if d.mutation.is_none() && let Some(ref orig) = d.origin && let Some(file) = sm.files.get(orig.span.file.0 as usize) {
-            let (line, col) = file.line_byte_col(orig.span.start);
-            let _ = write!(out, " (origin at ");
-            if orig.span.file != d.span.file { let _ = write!(out, "{}:", terminal_esc(&file.name)); }
-            let _ = write!(out, "{line}:{col})");
-        }
-        out.push('\n');
     }
     out
 }
@@ -288,5 +295,21 @@ mod tests {
         diags.items[0].binding = Some(Span::new(b, 0, 1));
         let out = render_compact(&sm, &diags);
         assert_eq!(out, "a\\x1b]0;t\\x07\\u{202e}.qq:1:1 E001 bad \\x1b[31mred\\x1b[0m \\u{2066} (binding at b\\n\\x9b31m.qq:1:1)\n");
+    }
+
+    #[test]
+    fn compact_groups_consecutive_diagnostics() {
+        let mut sm = SourceMap::new();
+        let a = sm.add("a.qq", None, "x\n yz\n".into());
+        let b = sm.add("b.qq", None, "z\n".into());
+        let mut diags = DiagBag::default();
+        diags.error("E108", Span::new(a, 3, 4), "first");
+        diags.warn("W001", Span::new(a, 0, 1), "second");
+        diags.error("E108", Span::new(b, 0, 1), "third");
+        diags.error("E108", Span::new(a, 4, 5), "fourth");
+        assert_eq!(render_compact(&sm, &diags), concat!(
+            "a.qq\n 2:2 E108 first\n 1:1 W001 second\n",
+            "b.qq:1:1 E108 third\na.qq:2:3 E108 fourth\n",
+        ));
     }
 }

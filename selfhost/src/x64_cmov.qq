@@ -3,13 +3,29 @@
 import ast.*; import tys.*; import x64_asm.*; import x64_gen.*; import x64_reg.*; import x64_opt.*
 
 // --- 1. 4B/8B consecutive LE/BE `BO_OR` byte-load fusion ---
+_checked_or_load(g *XGen, rd, ir, offset, width uint) uses alloc:
+ if ir == NO:
+  g.a.cmp_i(RCX, (offset + width) as int); trap_if(g, CC_B, 5)
+  g.a.load(rd, R11, offset as int, width)
+  return
+ // The first index uses ordinary wrapping addition. The last must fit and be in bounds.
+ if offset == 0: g.a.mov_rr(R10, ir) else: g.a.lea(R10, ir, offset as int)
+ tail = (width - 1) as int
+ g.a.add_i(R10, tail); trap_if(g, CC_B, 5)
+ g.a.cmp(R10, RCX); trap_if(g, CC_AE, 5)
+ g.a.load_idx(rd, R11, R10, 0, -tail, width)
+
 /// Fuses 4- or 8-byte consecutive LE/BE `BO_OR` byte-load trees into a single `mov rd, [...]` (+ `bswap`).
 try_or_load_to(g *XGen, lhs, rhs, cty, rd uint) bool uses alloc mem:
- m = bk_util.or_load(g.sm, lhs, rhs, cty, &g.elid, g.unchecked)
+ m = bk_util.or_load(g.sm, lhs, rhs, cty, &g.elid, g.unchecked, g.release && !g.debug)
  if m.width == 0: return false
  l0 = m.first; min_d = l0.delta; nl = m.width
  br = R11
- if l0.brk == RK_SELF_FIELD:
+ if m.checked:
+  if !(l0.bkind in K_SLICE,K_STR,K_BYTES) || (l0.ilid == NO && min_d + nl > 0x7fff_ffff): return false
+  base = g.sm.ctx.exprs[l0.ieid].a
+  x64_sroa.load_str_pair(g, base, R11, RCX)
+ elif l0.brk == RK_SELF_FIELD:
   off = g.sm.sfields[g.sm.structs[l0.br1].f_s + l0.br2].off
   if off > 0x7fffffff: return false
   sb = if g.self_reg != 0: g.self_reg else: R11
@@ -21,10 +37,12 @@ try_or_load_to(g *XGen, lhs, rhs, cty, rd uint) bool uses alloc mem:
  elif l0.bkind == K_ARRAY: fp_addr(g, R11, g.loc_off[l0.br1])
  elif x64_sroa.is_sp_param(g, l0.br1) { bp = g.loc_reg[g.sp_ptr[l0.br1]]; if bp != 0: br = bp else: ld64_fp(g, R11, g.loc_off[g.sp_ptr[l0.br1]]) }
  else: ld64_fp(g, R11, g.loc_off[l0.br1])
+ ir = NO
  if l0.ilid != NO:
   ir = if l0.ilid < g.loc_reg.len: g.loc_reg[l0.ilid] else: 0
   if ir == 0 { ld64_fp(g, R10, g.loc_off[l0.ilid]); ir = R10 }
-  g.a.load_idx(rd, br, ir, 0, min_d as int, nl)
+ if m.checked: _checked_or_load(g, rd, ir, min_d, nl)
+ elif ir != NO: g.a.load_idx(rd, br, ir, 0, min_d as int, nl)
  else: g.a.load(rd, br, min_d as int, nl)
  if m.big { if nl == 4: g.a.bswap32(rd) else: g.a.bswap64(rd) }
  true

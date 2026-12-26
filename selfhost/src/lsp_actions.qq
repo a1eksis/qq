@@ -10,25 +10,63 @@ supports_related(params str) bool:
 push_range(sb *Buf,row,col,end uint) uses alloc:
  sb.push(f"{{\"start\":{{\"line\":{row},\"character\":{col}}},\"end\":{{\"line\":{row},\"character\":{end}}}}}")
 
-push_borrow(sb *Buf,uri,text str,li const *sigs.LineIdx,d const *Diag) uses alloc:
- wrote=false
- cols=lsp.Columns{}
+_note(sb *Buf,uri,text str,li const *sigs.LineIdx,m SourceLoc,msg str,cols *lsp.Columns,wrote bool) bool uses alloc:
+ if m.line==0 || m.line>li.nlines || m.col==0: return false
+ site=Diag{line=m.line col=m.col}
+ row,col,end=lsp.diag_range(text,li,&site,cols)
+ if col==end: return false
+ if wrote: sb.push_byte(',')
+ else: sb.push(",\"relatedInformation\":[")
+ sb.push("{\"location\":{\"uri\":")
+ json.push_str(sb,uri)
+ sb.push(",\"range\":")
+ push_range(sb,row,col,end)
+ sb.push("},\"message\":")
+ json.push_str(sb,msg)
+ sb.push_byte('}')
+ true
+
+push_borrow(sb *Buf,uri,text str,li const *sigs.LineIdx,d const *Diag) bool uses alloc:
+ wrote=false; cols=lsp.Columns{}
  for i,m in [d.mutation,d.binding]:
-  if m.file!=0 || m.line==0 || m.line>li.nlines || m.col==0: continue
-  site=Diag{line=m.line col=m.col}
-  row,col,end=lsp.diag_range(text,li,&site,&cols)
-  if col==end: continue
-  if wrote: sb.push_byte(',')
-  else: sb.push(",\"relatedInformation\":[")
-  sb.push("{\"location\":{\"uri\":")
-  json.push_str(sb,uri)
-  sb.push(",\"range\":")
-  push_range(sb,row,col,end)
-  sb.push("},\"message\":")
-  json.push_str(sb,if i==0: "Borrow invalidated here" else: "View declared here")
-  sb.push_byte('}')
-  wrote=true
+  if m.file!=0: continue
+  msg=if i==0: "Borrow invalidated here" else: "View declared here"
+  if _note(sb,uri,text,li,m,msg,&cols,wrote): wrote=true
  if wrote: sb.push_byte(']')
+ wrote
+
+// A publish can include several diagnostics that point into the same import.
+struct Related:
+ peer_file uint
+ peer_uri Buf
+ peer_lines sigs.LineIdx
+
+Related.close() uses alloc:
+ peer_uri.close(); peer_lines.close()
+
+Related.origin(sb *Buf,ctx const *Ctx,entries const *Vec<lsp_workspace.Document>,current uint,win bool,active const *sigs.LineIdx,d const *Diag) uses io alloc mem:
+ m=d.origin
+ if m.line==0 || m.file>=ctx.files.len || d.origin_reason.len==0: return
+ uri=entries[current].uri; text=entries[current].text; li=active
+ if m.file!=0:
+  text=ctx.files[m.file].src
+  if peer_file!=m.file:
+   peer_uri.close()
+   peer_uri=lsp_workspace.file_uri(ctx,m.file,entries,win,NO)
+   peer_file=m.file
+   if peer_uri.len>0: sigs.build_lines_into(text,&peer_lines)
+  uri=peer_uri.as_str(); li=&peer_lines
+ if uri.len==0: return
+ use message=Buf{}
+ reason=d.origin_reason
+ if d.origin_cn>1:
+  message.push(reason); message.push(" (via ")
+  for j..d.origin_cn:
+   if j>0: message.push(" -> ")
+   message.push(ctx.strs[d.origin_cs+j])
+  message.push_byte(')'); reason=message.as_str()
+ cols=lsp.Columns{}
+ if _note(sb,uri,text,li,m,reason,&cols,false): sb.push_byte(']')
 
 supported(params str) bool:
  caps=json.obj_get(params,"capabilities") else return false

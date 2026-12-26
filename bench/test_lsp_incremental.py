@@ -81,6 +81,54 @@ def check_edits(c, root):
     assert not c.edit("Close", uri=uri)
 
 
+def check_diagnostic_origins(qq, root):
+    def note(diags, uri, line, start, token, reason, code="E105"):
+        diag, = diags
+        assert diag["code"] == code and diag.get("relatedInformation") == [{
+            "location": {"uri": uri, "range": span(line, start, start + len(token))},
+            "message": reason,
+        }], diag
+
+    root = root / "source notes"
+    root.mkdir()
+    uri = (root / "main.qq").as_uri()
+    helper = root / "helper.qq"
+    peer_uri = helper.as_uri()
+    peer_overlay_uri = peer_uri.replace("file://", "file://localhost", 1)
+    peer = 'import std/io\r\nemit<T>(v T):\r\n _=v\r\n _="🙂"; io.println("hi")\r\n'
+    helper.write_bytes(peer.encode("utf-8"))
+    local_prefix = ' _="é🔥"; '
+    local = f"run():\r\n{local_prefix}print_u(1)\r\n"
+    capabilities = {"textDocument": {"publishDiagnostics": {"relatedInformation": True}}}
+    with server(qq, root, capabilities=capabilities) as c:
+        diagnostics = c.edit("Open", local, 1, uri)
+        note(diagnostics, uri, 1, units(local_prefix), "print_u", "calling builtin 'print_u' requires io")
+        assert c.edit("Save", v=1, uri=uri) == diagnostics
+        protected = f"import std/vec\nrun(v *vec.Vec<uint>):\n{local_prefix}v.len=100\n"
+        note(c.edit("Change", protected, 2, uri), uri, 2, units(local_prefix), "v",
+             "protected length access requires mem")
+        escaping = f"run() *uint:\n{local_prefix}local=1\n &local\n"
+        note(c.edit("Change", escaping, 3, uri), uri, 1, units(local_prefix), "local",
+             "local 'local' declared here", code="E122")
+        src = "import helper\n\nrun(): helper.emit(1)\n"
+        reason = "calling 'io.println' requires io (via run -> emit)"
+        note(c.edit("Change", src, 4, uri), peer_uri, 3, units(' _="🙂"; '), "io", reason)
+        assert not c.edit("Open", peer, 1, peer_overlay_uri)
+        note(c.receive(uri, 4)["params"]["diagnostics"], peer_overlay_uri, 3, units(' _="🙂"; '), "io", reason)
+        changed = peer.replace(' _="🙂";', ' // moved\r\n _="abcd";')
+        assert not c.edit("Change", changed, 2, peer_overlay_uri)
+        note(c.receive(uri, 4)["params"]["diagnostics"], peer_overlay_uri, 4, units(' _="abcd"; '), "io", reason)
+        assert not c.edit("Close", uri=peer_overlay_uri)
+        note(c.receive(uri, 4)["params"]["diagnostics"], peer_uri, 3, units(' _="🙂"; '), "io", reason)
+        assert not c.edit("Close", uri=uri)
+    plain = {key: value for key, value in diagnostics[0].items() if key != "relatedInformation"}
+    disabled = {"textDocument": {"publishDiagnostics": {"relatedInformation": False}}}
+    for advertised in ({}, disabled):
+        with server(qq, root, capabilities=advertised) as c:
+            assert c.edit("Open", local, 1, uri) == [plain]
+            assert not c.edit("Close", uri=uri)
+
+
 def check_hints_symbols(qq, root):
     (root / "helper.qq").write_text("import std/str\nlookup() uint: 2\n_alloc() str.Buf: str.buf_with_cap(16)\n")
     (root / "closed.qq").write_text("lookup_more() uint: 3\n")
@@ -217,6 +265,7 @@ def check_hints_symbols(qq, root):
 def run(qq):
     with tempfile.TemporaryDirectory(prefix="qq-lsp-incremental-") as temp:
         root = Path(temp).resolve()
+        check_diagnostic_origins(qq, root)
         with server(qq, root) as c:
             check_edits(c, root)
         with server(qq, root) as c:

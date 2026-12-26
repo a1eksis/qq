@@ -28,12 +28,37 @@ def check_frame(driver, src, slots):
             raise ValueError(f"{driver.name} emitted an incomplete module at {n} slots")
 
 
+def check_repeated_operand(driver, src, name):
+    src.write_text("square(a uint) uint: a*a\nproduct(a,b uint) uint: a*b\n")
+    code = run(driver, src, 0)
+    # The square needs one load immediately before its multiply. The two
+    # distinct operands still need loads from the two different spill slots.
+    shapes = {
+        "x64": (".byte ",
+                bytes.fromhex("48 8b 04 24 48 0f af c0"),
+                bytes.fromhex("48 8b 04 24 48 8b 4c 24 08 48 0f af c1")),
+        "a64": (".long ", (0xf94003f0, 0x9b107e10), (0xf94003f0, 0xf94007f1, 0x9b117e10)),
+        "rv64": (".long ", (0x00013283, 0x025282b3), (0x00013283, 0x00813303, 0x026282b3)),
+    }
+    directive, square, product = shapes[name]
+    functions = code.split(".globl f")[1:]
+    if len(functions) != 2:
+        raise ValueError(f"{name} incomplete multiply fixture")
+    for body, shape in zip(functions, (square, product)):
+        words = tuple(int(value, 0) for line in body.splitlines() if line.startswith(directive)
+                      for value in line.removeprefix(directive).split(","))
+        shape = tuple(shape)
+        if not any(words[i:i + len(shape)] == shape for i in range(len(words) - len(shape) + 1)):
+            raise ValueError(f"{name} multiply operands have unexpected spill loads")
+
+
 def check(compiler, tmp, src, c, count, functions, name, arch, limit, slots, entry, flags, runner):
     driver, asm, exe, oracle = (tmp / (name + suffix)
                                 for suffix in ("-driver", ".s", "-test", "-oracle.o"))
     run(compiler, "build", "--release", "--verify-output", "-t", "x86_64-linux",
         "-o", driver, f"selfhost/mir/mir_{name}.qq")
     check_frame(driver, tmp / "pressure.qq", slots)
+    check_repeated_operand(driver, tmp / "multiply.qq", name)
     if run(driver, src, limit + 1, status=2):
         raise ValueError("invalid register file emitted output")
     c_flags = link_flags = ()

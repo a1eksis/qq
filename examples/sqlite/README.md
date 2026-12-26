@@ -39,7 +39,9 @@ Each call opens and closes its own connection. Use a file path. Empty paths and 
 
 `transaction(path,writes)` takes a list of commands, enables foreign keys and runs one `BEGIN IMMEDIATE` transaction. Each command must be a single write without `RETURNING`. A failed statement or commit rolls back the batch.
 
-`query(path,cmd)` takes one read-only statement and copies the whole result into `Rows`. Indices start at zero.
+`query(path,cmd)` copies the whole result into `Rows`. The statement must return columns and pass [SQLite's read-only check](https://www.sqlite.org/c3ref/stmt_readonly.html). Indices start at zero.
+
+To read the journal mode, use `SELECT journal_mode FROM pragma_journal_mode`. SQLite can classify the plain `PRAGMA journal_mode` form as a write.
 
 Use `Param.integer(i64)`, `Param.real(f64)`, `Param.text(str)`, `Param.blob(const []byte)` or `Param.null`. SQLite copies text and blobs when binding. The binding rejects invalid UTF-8 in text and returns `bad_args` for a NaN, which SQLite would silently store as `NULL`.
 

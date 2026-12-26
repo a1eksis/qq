@@ -1434,13 +1434,14 @@ if [ "$LIB" != missing ]; then printf '%s' "$LIB" > "${2%.*}.lib"; fi
                 assert r.returncode == (0 if ok else 1), r
                 assert (dll.read_bytes(), lib.read_bytes()) == ((b"dll", b"complete") if ok else (b"old dll", b"old lib"))
                 assert not list(rec.glob("qq_link.*"))
-            if shutil.which("x86_64-w64-mingw32-gcc") is None:
-                no_mingw = os.path.join(tmp, "dll_nomingw")
-                os.makedirs(no_mingw)
-                r_nm = run([qq, "build", "-t", "dll", "--emit-header", os.path.join(src_a, "calc.qq")], cwd=no_mingw)
-                assert r_nm.returncode != 0 and "-o <name>.c" in r_nm.stderr, f"unexpected macOS/Linux -t dll error: rc={r_nm.returncode} err={r_nm.stderr}"
-                assert os.listdir(no_mingw) == [], f"stray files left after failed -t dll: {os.listdir(no_mingw)}"
-            else:
+            no_mingw = os.path.join(tmp, "dll_nomingw")
+            os.makedirs(no_mingw)
+            env = dict(os.environ, PATH=no_mingw, TMPDIR=no_mingw)
+            r_nm = run([qq, "build", "-t", "dll", "--emit-header", os.path.join(src_a, "calc.qq")],
+                       cwd=no_mingw, env=env)
+            assert r_nm.returncode != 0 and "-o <name>.c" in r_nm.stderr, f"unexpected macOS/Linux -t dll error: rc={r_nm.returncode} err={r_nm.stderr}"
+            assert os.listdir(no_mingw) == [], f"stray files left after failed -t dll: {os.listdir(no_mingw)}"
+            if shutil.which("x86_64-w64-mingw32-gcc") is not None:
                 cross = Path(tmp) / "cross dll"
                 cross.mkdir()
                 check_ok(run([qq, "build", "-t", "dll", "-o", str(cross / "bare"), "withmain.qq"], cwd=src_a),

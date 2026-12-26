@@ -16,6 +16,40 @@ def run(qq: Path, args: list[str], cwd: Path, env: dict[str, str], code: int = 0
     return p
 
 
+def check_text_output(qq: Path, compiler: str, linker: str) -> None:
+    with tempfile.TemporaryDirectory(prefix="qq-link-pkg-config-text-") as tmp:
+        base = Path(tmp)
+        root = base / "app"
+        root.mkdir()
+        manifest = root / "qq.toml"
+        manifest.write_text('[link]\npkg_config = ["probe"]\n')
+        (root / "main.qq").write_text("main() int: 0\n")
+        tools = base / "tools"
+        tools.mkdir()
+        (tools / "clang").symlink_to(Path(compiler).resolve())
+        (tools / "ld").symlink_to(Path(linker).resolve())
+        config = dict(os.environ, PATH=str(tools), QQ_HOME=str(base / "home"),
+                      QQ_CACHE=str(base / "cache"), QQ_STD=str(ROOT / "std"))
+        build = ["build", "-t", "native", "main.qq", "-o", str(base / "out")]
+        primary, fallback = tools / "pkg-config", tools / "pkgconf"
+        marker = base / "pkgconf-ran"
+        fallback.write_text(f'#!/bin/sh\nprintf x > "{marker}"\nprintf "%b" \'-Iinclude-\\0377\\n\'\n')
+        fallback.chmod(0o755)
+
+        primary.write_text("#!/bin/sh\nprintf '%s\\n' '-Llib-é'\n", encoding="utf-8")
+        primary.chmod(0o755)
+        run(qq, build, root, config)
+        primary.write_text("#!/bin/sh\nprintf '%b' '-Llib-\\0377\\n'\n")
+        p = run(qq, build, root, config, 1)
+        assert "link_pkg_config_io" in p.stderr and not marker.exists(), p.stderr
+
+        primary.unlink()
+        manifest.write_text('[link]\nc_sources = ["native.c"]\npkg_config_headers = ["probe"]\n')
+        (root / "native.c").write_text("int qq_text_probe(void) { return 0; }\n")
+        p = run(qq, build, root, config, 1)
+        assert "link_pkg_config_io" in p.stderr and marker.exists(), p.stderr
+
+
 def check(qq: Path) -> None:
     if shutil.which("pkg-config") or shutil.which("pkgconf"):
         with tempfile.TemporaryDirectory(prefix="qq-link-header-only-") as tmp:
@@ -32,6 +66,7 @@ def check(qq: Path) -> None:
     compiler = shutil.which("clang")
     linker = shutil.which("ld")
     if compiler and linker:
+        check_text_output(qq, compiler, linker)
         with tempfile.TemporaryDirectory(prefix="qq-link-pkgconf-fallback-") as tmp:
             root = Path(tmp)
             env = dict(os.environ, QQ_HOME=str(root / "home"), QQ_CACHE=str(root / "cache"), QQ_STD=str(ROOT / "std"))
@@ -81,7 +116,7 @@ def check(qq: Path) -> None:
         fake_bin.mkdir()
         marker = root / "pkgconf-should-not-run"
         pkg_config = fake_bin / "pkg-config"
-        pkg_config.write_text("#!/bin/sh\nexit 7\n")
+        pkg_config.write_text("#!/bin/sh\nprintf '%b' '-Llib-\\0377\\n'\nexit 7\n")
         pkg_config.chmod(0o755)
         pkgconf = fake_bin / "pkgconf"
         pkgconf.write_text(f'#!/bin/sh\nprintf x > "{marker}"\nprintf "%s\\n" "-lm"\n')

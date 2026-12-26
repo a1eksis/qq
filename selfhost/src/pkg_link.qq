@@ -131,24 +131,25 @@ _scan_headers(sp *Pool,raw,root str,dirs *Vec<str>,err *str) bool uses io alloc 
   _push_unique(sp,dirs,if absolute: dir else: pkg_cache.join_raw(sp,root,dir))
  true
 
+_tool_flags(sp *Pool,output *os.Output,name str,err *str) str uses alloc:
+ defer: output.close()
+ if !output.ok() { *err=join2(sp,"link_pkg_config_failed:",name); return "" }
+ raw=output.stdout.as_str()
+ if !str.is_utf8(raw) { *err="link_pkg_config_io"; return "" }
+ sp.dup(raw)
+
 _pkg_flags(sp *Pool,name,mode str,err *str) str uses io alloc mem:
  win=source_path.on_windows()
  tool=if win: source_path.resolve_win_tool(sp,"pkg-config") else: "pkg-config"
  if tool.len==0: return _pkgconf_flags(sp,name,mode,err,win)
  output=os.capture([tool,mode,name],65536) !limit { *err="link_pkg_config_limit"; return "" } !io { *err="link_pkg_config_io"; return "" } !exec { return _pkgconf_flags(sp,name,mode,err,win) }
- if !output.ok():
-  output.close(); *err=join2(sp,"link_pkg_config_failed:",name); return ""
- buf=output.take_stdout(); flags=sp.take(&buf); output.close()
- flags
+ _tool_flags(sp,&output,name,err)
 
 _pkgconf_flags(sp *Pool,name,mode str,err *str,win bool) str uses io alloc mem:
  tool=if win: source_path.resolve_win_tool(sp,"pkgconf") else: "pkgconf"
  if tool.len==0 { *err=join2(sp,"link_pkg_config_unavailable:",name); return "" }
  output=os.capture([tool,mode,name],65536) !limit { *err="link_pkg_config_limit"; return "" } !io { *err="link_pkg_config_io"; return "" } !exec { *err=join2(sp,"link_pkg_config_unavailable:",name); return "" }
- if !output.ok():
-  output.close(); *err=join2(sp,"link_pkg_config_failed:",name); return ""
- buf=output.take_stdout(); flags=sp.take(&buf); output.close()
- flags
+ _tool_flags(sp,&output,name,err)
 
 // Share each query while resolving its paths at the declaring package.
 _cached_flags(sp *Pool,name,mode str,seen *map.StrMap,outputs *Vec<str>,err *str) str uses io alloc mem:

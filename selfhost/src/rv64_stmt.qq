@@ -62,7 +62,7 @@ _emit_ret_epilog(g *RGen):
  if g.tco_acc_reg != 0 { f = g.sm.fns[g.cur_fn]; g.a.add(A0, A0, g.tco_acc_reg); norm_reg(g, A0, f.ret) }
  emit_epilog(g)
 
-_emit_truthy(g *RGen, ct uint) { if g.sm.is_opt(ct): g.a.load_sz(A0, A0, g.sm.ty_size(g.sm.unwrap_opt(ct)) as int, 1, false) }
+_emit_truthy(g *RGen, ct uint, tag uint = A0) { if g.sm.is_opt(ct): g.a.load_sz(tag, A0, g.sm.ty_size(g.sm.unwrap_opt(ct)) as int, 1, false) }
 
 _emit_ens(g *RGen):
  f = g.sm.fns[g.cur_fn]; if !g.con.has_ens(g.cur_fn, f.ens_n, g.release, g.unchecked): return
@@ -414,10 +414,15 @@ _emit_if_arm(g *RGen, cond, bs, bn, rslot, rty, m uint, has_bind, more bool, br_
   if more: ends.push(g.a.j_fwd())
   for j in jns: g.a.patch_j_here(j)
   return
- ct = g.sm.einfo[cond].ty; rv64_expr.emit_val(g, cond, 0); cs = alloc_tmp(g, 8, 8); st_w_fp(g, A0, cs)
- _emit_truthy(g, ct); jn = g.a.b_fwd(BR_EQ, A0, ZERO)
+ ct = g.sm.einfo[cond].ty; rv64_expr.emit_val(g, cond, 0)
+ keep_addr = g.a.rv64 && g.release && !g.a.bt.active && g.sm.is_opt(ct) && is_scalar(g.sm, bty)
+ // The tag and branch drop flag use scratch registers, leaving the address in A0.
+ cs = 0; tag = if keep_addr: T0 else: A0
+ if !keep_addr { cs = alloc_tmp(g, 8, 8); st_w_fp(g, A0, cs) }
+ _emit_truthy(g, ct, tag); jn = g.a.b_fwd(BR_EQ, tag, ZERO)
  b0 = g.clean.len; ba = drop_plan.branch_act(g.sm, br_k, br_id); if ba != NO { set_drop_flag(g, ba, 0) }
- bind_cond(g, ct, bid, bty, cs); push_imp(g, bid, true)
+ if keep_addr { ld_val_addr(g, A0, bty); st_loc(g, bid, bty) } else: bind_cond(g, ct, bid, bty, cs)
+ push_imp(g, bid, true)
  reset_tmp(g, m); emit_block_val(g, bs, bn, rslot, rty, b0)
  if more: ends.push(g.a.j_fwd())
  g.a.patch_j_here(jn)

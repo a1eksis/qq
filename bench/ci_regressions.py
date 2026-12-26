@@ -252,7 +252,8 @@ def main() -> int:
             # Start the longest suites before short jobs fill the queue.
             heavy_first = ("test_shared_mir", "fuzz_tier3_parsers", "safety_cfg_parity",
                            "test_err_alias_sites", "diff_fuzz", "fuzz_soundness",
-                           "test_roots", "test_stdin_link", "lsp_refs_workspace",
+                           "test_x64_duplicate_bounds", "test_roots", "test_stdin_link",
+                           "lsp_refs_workspace",
                            "verify_marks", "fuzz_wave2b_proto", "test_process_capture", "test_tls_webpki",
                            "test_fs_traversal", "test_fs_exec_modes", "test_kv_recovery", "crypto_oracle",
                            "test_pkg_audit_completeness", "test_scfg_projection_loans", "test_lsp_incremental",

@@ -276,10 +276,13 @@ _emit_return(g *CGen, eid uint):
 
 _is_packed_lv(g *CGen, eid uint) bool { cur = eid; d = 0; while cur != NO && d < 32 { ex = &g.sm.ctx.exprs[cur]; ei = &g.sm.einfo[cur]; if ei.rk == tys.RK_SELF_FIELD || ei.rk == tys.RK_FIELD { if g.sm.structs[ei.r1].is_packed { return true } } elif ei.rk == tys.RK_WITH_FIELD { if g.sm.structs[ei.r4].is_packed { return true } }; if ex.kind == EK_FIELD || ex.kind == EK_INDEX { cur = ex.a } else { return false }; d++ }; false }
 
-_pin_lval_eb(g *CGen, eid, tt uint):
- m = g.eb.len; emit_lval(g, eid)
+_pin_lval_eb(g *CGen, eid, tt uint, rhs uint=NO):
  ex = g.sm.ctx.exprs[eid]; ei = g.sm.einfo[eid]
- if (ex.kind == EK_IDENT && ei.rk == tys.RK_LOCAL) || _is_packed_lv(g, eid) || !is_addr(g, eid) || eb_is_deref_tmp(g, m): return
+ local = ex.kind == EK_IDENT && ei.rk == tys.RK_LOCAL
+ unaligned = !local && _is_packed_lv(g, eid)
+ pin = unaligned && rhs != NO && !is_pure_expr(g, rhs)
+ m = g.eb.len; emit_lval(g, eid, pin=pin)
+ if local || unaligned || !is_addr(g, eid) || eb_is_deref_tmp(g, m): return
  lp = next_tmp(g)
  w(g, cty(g, tt)); w(g, " *"); w_tm(g, lp); w(g, "=&("); eb_flush(g, m); w(g, ");\n")
  ew(g, "(*"); ew_tm(g, lp); ewb(g, ')')
@@ -318,7 +321,7 @@ _emit_assign(g *CGen, sid uint, st Stmt, si tys.StmtInfo):
    if re.kind == EK_BINARY && re.a == BO_ADD:
     if g.sm.ctx.exprs[re.b].kind == EK_IDENT && g.sm.einfo[re.b].rk == tys.RK_LOCAL && g.sm.einfo[re.b].r1 == ei.r1 && _try_reassoc_add(g, ei.r1, tt, re.c): return
     if g.sm.ctx.exprs[re.c].kind == EK_IDENT && g.sm.einfo[re.c].rk == tys.RK_LOCAL && g.sm.einfo[re.c].r1 == ei.r1 && _try_reassoc_add(g, ei.r1, tt, re.b): return
- ml = g.eb.len; _pin_lval_eb(g, st.a, tt); nl = g.eb.len - ml
+ ml = g.eb.len; _pin_lval_eb(g, st.a, tt, st.c); nl = g.eb.len - ml
  if st.b == AO_SET:
   mr = g.eb.len; emit_coerce(g, st.c, tt); nr = g.eb.len - mr
   eb_span_w(g, ml, nl); wb(g, '='); eb_span_w(g, mr, nr); w(g, ";\n"); g.eb.len = ml; emit_stmt_acts(g, sid); return

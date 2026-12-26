@@ -17,12 +17,12 @@ w_truthy_tm(g *CGen, tid, ty uint) uses alloc mem:
  if g.sm.is_opt(ty): w(g, ".ok")
 
 // An escaping address keeps the whole producer, including sibling elements.
-emit_base(g *CGen, eid uint, keep bool) uses alloc mem:
- if is_addr(g,eid): emit_lval(g,eid,keep)
+emit_base(g *CGen, eid uint, keep bool, pin bool=false) uses alloc mem:
+ if is_addr(g,eid): emit_lval(g,eid,keep,pin)
  elif keep && drop_plan.pending_cf(g.sm,eid)==NO: cframe.backing(g,eid,false)
  else: emit_expr(g,eid)
 
-emit_lval(g *CGen, eid uint, keep bool=false) uses alloc mem:
+emit_lval(g *CGen, eid uint, keep bool=false, pin bool=false) uses alloc mem:
  rk = trust { g.sm.einfo.ptr[eid].rk }
  if rk == RK_LOCAL { ew_lv(g, trust { g.sm.einfo.ptr[eid].r1 }); return }
  if rk == RK_SELF { ew(g, "qqv_self"); return }
@@ -47,18 +47,18 @@ emit_lval(g *CGen, eid uint, keep bool=false) uses alloc mem:
   if g.sm.ty_size(ei.ty) == 0:
    if !is_pure_expr(g, ex.a) { m = g.eb.len; emit_expr(g, ex.a); w(g, "(void)("); eb_flush(g, m); w(g, ");\n") }
    ew(g, "(("); ew(g, cty(g, ei.ty)); ew(g, "){0})"); return
-  ew(g, "(*("); emit_expr(g, ex.a); ew(g, "))"); return
+  ew(g, "(*("); cframe.emit_operand(g,ex.a,pin); ew(g, "))"); return
  if ex.kind == EK_FIELD && rk == RK_FIELD:
   if g.sm.ty_size(ei.ty) == 0:
    if !is_pure_expr(g, ex.a) { m = g.eb.len; emit_expr(g, ex.a); w(g, "(void)("); eb_flush(g, m); w(g, ");\n") }
    ew(g, "(("); ew(g, cty(g, ei.ty)); ew(g, "){0})"); return
   fnm = g.sm.sfields[g.sm.structs[ei.r1].f_s + ei.r2].name
   ewb(g, '(')
-  if ei.r3 != 0 { emit_expr(g, ex.a); ew(g, ")->qqm_") }
-  else { emit_base(g,ex.a,keep); ew(g, ").qqm_") }
+  if ei.r3 != 0 { cframe.emit_operand(g,ex.a,pin); ew(g, ")->qqm_") }
+  else { emit_base(g,ex.a,keep,pin); ew(g, ").qqm_") }
   ew(g, fnm); return
- if ex.kind == EK_CAST && ei.ty == g.sm.einfo[ex.b].ty { emit_lval(g, ex.b, keep); return }
- if ex.kind == EK_INDEX && !ex.flag { cgen_rt.emit_index(g, eid, ex, keep); return }
+ if ex.kind == EK_CAST && ei.ty == g.sm.einfo[ex.b].ty { emit_lval(g, ex.b, keep, pin); return }
+ if ex.kind == EK_INDEX && !ex.flag { cgen_rt.emit_index(g, eid, ex, keep, pin); return }
  emit_expr(g, eid)
 
 emit_coerce(g *CGen, eid uint, to uint) uses alloc mem:

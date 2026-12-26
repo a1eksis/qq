@@ -196,7 +196,7 @@ _snap_idx(g *CGen, etc str, pt, ln uint, is_sl bool, ieid, line uint, chk bool, 
  if !zst { wb(g, '['); if it != ast.NO: w_tm(g, it) else: eb_flush(g, mi); wb(g, ']') }
  w(g, ";\n"); ew(g, "(*"); ew_tm(g, etm); ewb(g, ')')
 
-emit_index(g *CGen, eid uint, ex ast.Expr, keep bool) uses alloc mem:
+emit_index(g *CGen, eid uint, ex ast.Expr, keep, pin bool) uses alloc mem:
  bt = g.sm.einfo[ex.a].ty; bty = g.sm.tys[bt]; chk = idx_needs_chk(g, eid, ex)
  vbe = g.sm.vec_buf_elem(bt); zst = g.sm.ty_size(g.sm.einfo[eid].ty) == 0
  if vbe != ast.NO:
@@ -208,7 +208,7 @@ emit_index(g *CGen, eid uint, ex ast.Expr, keep bool) uses alloc mem:
    if !is_p && is_addr(g, ex.a): emit_lval(g, ex.a, keep) else: emit_expr(g, ex.a)
    bid = cframe.temp_lhs(g, bt, false)
    eb_flush(g, mb); w(g, ";\n"); bkind = 2
-  if zst || (!g.unchecked && (chk || !is_pure_expr(g, ex.b))):
+  if zst || chk || pin || !is_pure_expr(g, ex.b):
    etc = cty(g, vbe); pt = next_tmp(g); ln = ast.NO
    w(g, etc); w(g, " *"); w_tm(g, pt); w(g, "=("); w_rvar(g, bkind, bid); w(g, sep); w(g, "ptr;")
    if chk { ln = next_tmp(g); w(g, "uint64_t "); w_tm(g, ln); w(g, "=("); w_rvar(g, bkind, bid); w(g, sep); w(g, "len;") }
@@ -216,17 +216,21 @@ emit_index(g *CGen, eid uint, ex ast.Expr, keep bool) uses alloc mem:
   ewb(g, '('); if bkind == 1 { ew_lv(g, bid) } else { ew_tm(g, bid) }; ew(g, sep); ew(g, "ptr["); emit_expr(g, ex.b); ewb(g, ']'); return
  if bty.kind == K_PTR:
   if zst { mb = g.eb.len; emit_expr(g, ex.a); pt = next_tmp(g); w(g, cty(g, bt)); wb(g, ' '); w_tm(g, pt); wb(g, '='); eb_flush(g, mb); w(g, ";\n"); mi = g.eb.len; emit_expr(g, ex.b); w(g, "(void)("); eb_flush(g, mi); w(g, ");\n"); ew(g, "(*"); ew_tm(g, pt); ewb(g, ')'); return }
-  ewb(g, '('); emit_expr(g, ex.a); ew(g, ")["); emit_expr(g, ex.b); ewb(g, ']'); return
+  freeze = pin || !can_inline_c(g, ex.b)
+  ewb(g, '('); cframe.emit_operand(g, ex.a, freeze)
+  ew(g, ")["); cframe.emit_operand(g, ex.b, pin); ewb(g, ']'); return
  if bty.kind == K_ARRAY:
-  ewb(g, '('); emit_base(g,ex.a,keep); ew(g, ").d[")
+  // Inline indices must stay inside a short-circuit expression.
+  freeze = pin || (g.sm.einfo[ex.a].rk != RK_LOCAL && !can_inline_c(g, ex.b))
+  ewb(g, '('); emit_base(g,ex.a,keep,freeze); ew(g, ").d[")
   if chk:
    mi = g.eb.len; emit_expr(g, ex.b); it = next_tmp(g)
    if g.debug: cgen_trap.note(g,ex.line)
    g.need_idx = true
    w(g, "uint64_t "); w_tm(g, it); w(g, "=qq_idx("); _w_u64_idx(g, ex.b, mi); wb(g, ','); wu(g, bty.b); w(g, "ULL);\n"); ew_tm(g, it)
-  else: emit_expr(g, ex.b)
+  else: cframe.emit_operand(g, ex.b, pin)
   ewb(g, ']'); return
- if zst || (!g.unchecked && (chk || !is_pure_expr(g, ex.a) || !is_pure_expr(g, ex.b))):
+ if zst || chk || pin || !is_pure_expr(g, ex.a) || !is_pure_expr(g, ex.b):
   et = g.sm.elem_ty(bt); etc = cty(g, if et == ast.NO: T_U8 else: et)
   mb = g.eb.len; emit_expr(g, ex.a); btm = next_tmp(g)
   w(g, cty(g, bt)); wb(g, ' '); w_tm(g, btm); wb(g, '='); eb_flush(g, mb); w(g, ";\n")

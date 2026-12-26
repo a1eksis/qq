@@ -83,7 +83,8 @@ main(): _=wrap(none,0)
     ),
     Case(
         "slice_evaluation_order", "spatial", "run", "pass",
-        """source(t *uint, stop uint=0) str!done:
+        """packed struct Row: tag byte, data uint[3]
+source(t *uint, stop uint=0) str!done:
  *t=(*t)*10+1
  stop!=1 else done
  "abcd"
@@ -114,6 +115,16 @@ main()!done:
  rows[2][0]='b'
  t=0
  assert(rows[t][..edge(&t,2,0)?][0]=='a' && t==2)
+ t=0
+ rows[t][edge(&t,2,0)?]='x'
+ assert(rows[0][2]=='x' && rows[2][2]==0 && t==2)
+ t=0
+ assert(rows[t][edge(&t,2,0)?]=='x' && t==2)
+ t=0
+ assert(t==0 || rows[(1/t)&1][(2/t)&1]==0)
+ r Row
+ r.data[t]=edge(&t,2,0)?
+ assert(r.data[0]==2 && r.data[2]==0 && t==2)
 """, profiles=ALL_RT_INTERP_PROFILES, selfhost_strict=True,
     ),
     Case(

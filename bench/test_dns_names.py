@@ -17,6 +17,7 @@ SOURCES = (
     Path("tests/qq/dns_minfo_compression.qq"),
 )
 EXPECTED = Counter((str(SOURCES[0]), name) for name in (
+    "DNS presentation escapes require exact decimal escapes",
     "Compressed DNS questions share one rendered name budget",
     "Explicit DNS budget includes every repeated name and every escape",
     "DNS message length excludes the destination prefix and includes record metadata",

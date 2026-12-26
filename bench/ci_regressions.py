@@ -25,6 +25,11 @@ OWNERSHIP = ("tests/qq/owned_fn.qq", "tests/qq/packed_index.qq",
              "tests/qq/container_swap_before_drop.qq", "tests/qq/threading.qq")
 
 
+def expected_test_cases(paths: tuple[str, ...]) -> Counter[tuple[str, str]]:
+    return Counter((path, name) for path in paths
+                   for name in re.findall(r'^test\s+"([^"]+)"', (ROOT / path).read_text(), re.MULTILINE))
+
+
 def check_inventory() -> str:
     modules = {p.stem for p in (ROOT / "std").glob("*.qq") if not p.name.startswith("_")}
     text = (ROOT / "STABILITY.md").read_text(encoding="utf-8")
@@ -72,8 +77,7 @@ def main() -> int:
             raise ValueError(f"expected an isolated Stage 0 compiler: {err}")
         registry = Registry(qq, qqc, tmp)
         sanitized = tmp / "ownership.json"
-        expected = Counter((path, name) for path in OWNERSHIP
-                           for name in re.findall(r'^test\s+"([^"]+)"', (ROOT / path).read_text(), re.MULTILINE))
+        expected = expected_test_cases(OWNERSHIP)
         if {path for path, _ in expected} != set(OWNERSHIP):
             raise ValueError("missing inline ownership tests")
         alias = tmp / "alias"
@@ -157,9 +161,13 @@ def main() -> int:
 
         def verify_marks():
             t0 = time.monotonic()
+            source = "selfhost/tests/verify_marks.qq"
+            expected = expected_test_cases((source,))
+            if not expected:
+                raise ValueError(f"no verifier mark tests in {source}")
             reports = {}
             for name, compiler in (("Stage 0", qqc), ("Selfhost", qq)):
-                cmd = [compiler, "test", "--json", "-t", "interp", "selfhost/tests/verify_marks.qq"]
+                cmd = [compiler, "test", "--json", "-t", "interp", source]
                 rc, out, err, expired = run_cmd(cmd, 120, ROOT, settings)
                 if expired or rc:
                     status = "timeout" if expired else f"exit {rc}"
@@ -176,9 +184,11 @@ def main() -> int:
                     summary = json.loads(out)
                     cases = summary["cases"]
                     key = "name"
-                if not (summary["total"] == summary["passed"] == len(cases) > 0
-                        and summary["failed"] == 0 and all(case["ok"] for case in cases)):
-                    raise ValueError(f"{name} expected nonempty passing verifier mark tests: {out}")
+                passed = Counter((case["file"], case[key]) for case in cases
+                                 if case["ok"] is True and not case.get("skipped"))
+                if not (passed == expected and not summary.get("skipped") and summary["failed"] == 0
+                        and summary["total"] == summary["passed"] == len(cases) == expected.total()):
+                    raise ValueError(f"{name} incomplete verifier mark tests: {out}")
                 reports[name] = [(case["file"], case[key], case["ok"]) for case in cases]
             if reports["Stage 0"] != reports["Selfhost"]:
                 raise ValueError(f"Stage 0/Selfhost verify_marks parity mismatch: {reports}")

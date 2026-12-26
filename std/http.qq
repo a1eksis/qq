@@ -452,16 +452,15 @@ get_pq(host str, port uint, path, server_pk str,
 get_pq_timeout(host str, port uint, path, server_pk str, timeout_ms int,
  sni str = "", max_body uint = 1048576) Resp!TlsDialErr uses net io alloc:
  request_pq_timeout("GET", host, port, path, "", "", server_pk, max_body, sni, false, timeout_ms)?
-/// Reads one TLS HTTP request with finite header (10 s), record-idle (30 s), and total (30 s) deadlines.
-read_req_tls(ts *tls_net.TlsStream, max_body uint = 65536) Req!TlsHttpErr uses io alloc net:
- raw, hs, h = http_frame.read_tls(ts, max_body, http_frame.REQUEST,
-  net.deadline_after(DEFAULT_TLS_HEADER_TIMEOUT_MS)?, net.deadline_after(DEFAULT_TLS_REQUEST_TIMEOUT_MS)?)?
+/// Reads one TLS HTTP request. Supply `rbuf` to preserve coalesced pipelined bytes.
+read_req_tls(ts *tls_net.TlsStream, max_body uint = 65536, rbuf ?*str.Buf = none) Req!TlsHttpErr uses io alloc net:
+ raw, hs, h = http_frame.read_tls(ts, max_body, http_frame.REQUEST, net.deadline_after(DEFAULT_TLS_HEADER_TIMEOUT_MS)?, net.deadline_after(DEFAULT_TLS_REQUEST_TIMEOUT_MS)?, rbuf)?
  _request(raw, hs, h)
-/// Reads one TLS HTTP request within `header_timeout_ms` and optional `total_timeout_ms`.
+/// Reads one TLS HTTP request within its header and optional total deadlines, preserving pipelined bytes in `rbuf`.
 read_req_tls_timeout(ts *tls_net.TlsStream, max_body uint,
- header_timeout_ms int, total_timeout_ms ?int = none) Req!TlsHttpErr uses io alloc net:
+ header_timeout_ms int, total_timeout_ms ?int = none, rbuf ?*str.Buf = none) Req!TlsHttpErr uses io alloc net:
  hdr = net.deadline_after(header_timeout_ms)?; tot = if t = total_timeout_ms: net.deadline_after(t)? else: hdr
- raw, hs, h = http_frame.read_tls(ts, max_body, http_frame.REQUEST, hdr, tot)?
+ raw, hs, h = http_frame.read_tls(ts, max_body, http_frame.REQUEST, hdr, tot, rbuf)?
  _request(raw, hs, h)
 _write_resp_ex_tls_deadline(ts *tls_net.TlsStream, status uint, extra_hdrs, body str,
  dl uint)!TlsWriteErr uses io alloc net:

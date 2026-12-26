@@ -399,10 +399,13 @@ pkg resp_prefix(status uint, extra_hdrs, body str, status_s str,
 type _TlsHttpErr = net|badhttp|limit|eof|badtls|badrec|badtag|badlen|seqovf|closed
 type _TlsWriteErr = net|badhttp|badlen|seqovf|closed
 
-pkg read_tls(ts *tls_net.TlsStream, max_body, kind, hdr_dl, tot_dl uint) (str.Buf, vec.Vec<http.Header>, Head)!_TlsHttpErr uses io alloc net:
- st = _rstate_new(max_body, kind == _HEAD || kind == REQUEST, kind == REQUEST)
- raw = str.buf_new(); hs = vec.new<http.Header>(); h = Head{}
- while raw.len < st.need:
+pkg read_tls(ts *tls_net.TlsStream, max_body, kind, hdr_dl, tot_dl uint,
+ rbuf ?*str.Buf = none, keep_alive bool = false) (str.Buf, vec.Vec<http.Header>, Head)!_TlsHttpErr uses io alloc net:
+ raw = if b = rbuf: b.take() else: str.buf_new(); hs = vec.new<http.Header>(); h = Head{}
+ st = _rstate_new(max_body, kind == _HEAD || kind == REQUEST, kind == REQUEST || keep_alive)
+ rc = if raw.len == 0: MORE else: _rstate_step(&st, &raw, 0, max_body, kind, &hs, &h)
+ while rc == MORE:
+  if raw.len >= st.need || st.need > st.cap_lim: fail badhttp
   phase_dl = if !st.got_hdr && hdr_dl < tot_dl: hdr_dl else: tot_dl
   idle_dl = net.deadline_after(tls_net.DEFAULT_RECORD_TIMEOUT_MS)?
   dl = if idle_dl < phase_dl: idle_dl else: phase_dl
@@ -410,14 +413,11 @@ pkg read_tls(ts *tls_net.TlsStream, max_body, kind, hdr_dl, tot_dl uint) (str.Bu
   n = ts.read_record_deadline(&raw, dl)?
   if n == 0:
    if st.close_delim: return (raw, hs, h)
-   fail eof
+   if raw.len == 0 && st.interim == 0: fail eof else: fail badhttp
   rc = _rstate_step(&st, &raw, prev, max_body, kind, &hs, &h)
-  if rc == OK:
-   _stream_finish(&raw, &st, none)
-   return (raw, hs, h)
-  if rc == ELIMIT: fail limit
-  if rc != MORE: fail badhttp
- fail badhttp
+ if rc == ELIMIT: fail limit
+ rc == OK else badhttp
+ _stream_finish(&raw, &st, rbuf); (raw, hs, h)
 
 pkg write_chunk_tls_deadline(ts *tls_net.TlsStream, data str, dl uint)!_TlsWriteErr uses io alloc net:
  if data.len == 0: return

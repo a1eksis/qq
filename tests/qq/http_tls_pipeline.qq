@@ -1,0 +1,25 @@
+import std/ed25519
+import std/http
+import std/net
+import std/str
+import std/tls13
+import std/tls_net
+
+test "TLS HTTP reads preserve a coalesced next request":
+ ln = net.listen("127.0.0.1", 0)?
+ port = ln.port()?
+ c = net.connect("127.0.0.1", port)?; s = ln.accept()?
+ seed byte[32]; pk byte[32]; ed25519.keygen(seed[..], pk[..])?
+ ch = tls_net.client_start(&c, "pq.local", tls13.GROUP_X25519_MLKEM768)?
+ sh = tls_net.server_start(&s, seed[..] as str, pk[..] as str, tls13.GROUP_X25519_MLKEM768)?
+ cli = tls_net.client_finish(c, &ch, pk[..] as str)?
+ srv = tls_net.server_finish(s, &sh)?
+ first = "GET /first HTTP/1.1\r\nHost: pq.local\r\n\r\n"
+ second = "GET /second HTTP/1.1\r\nHost: pq.local\r\n\r\n"
+ wire = f"{first}{second}"; cli.write_all(wire)?
+ rbuf = str.buf_new()
+ req1 = http.read_req_tls_timeout(&srv, 0, 5000, none, &rbuf)?
+ assert(req1.path() == "/first" && rbuf.as_str() == second); req1.close()
+ req2 = http.read_req_tls_timeout(&srv, 0, 5000, none, &rbuf)?
+ assert(req2.path() == "/second" && rbuf.len == 0); req2.close()
+ cli.shutdown(); srv.shutdown(); ln.close()

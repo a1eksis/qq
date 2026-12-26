@@ -99,6 +99,8 @@ main() i32 uses alloc io:
  if _reject("SELECT 7; ; -- empty statements\n; /* done */ ;")!="success": return 32
  if _reject("SELECT 7; \xef\xbb\xbf")!="success": return 33
  if _reject("SELECT 7; ; \xef\xbb\xbfSELECT 8")!="bad_sql": return 34
+ if _reject("SELECT 7; \x0b")!="success": return 35
+ if _reject("SELECT 7; \x0bSELECT 8")!="bad_sql": return 36
  if _reject("SELECT FROM")!="prepare_failed": return 19
  if _reject("DELETE FROM qq_item")!="wrong_mode"||!_control("COMMIT; -- trailing comment"): return 20
  if _error("bad\x00path",sqlite.Command{sql="SELECT 1"})!="bad_path": return 21
@@ -113,8 +115,9 @@ main() i32 uses alloc io:
  many=sqlite.query(_PATH,sqlite.Command{sql="WITH RECURSIVE n(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM n WHERE x<512) SELECT printf('%04d',x) FROM n ORDER BY x"}) !_: return 28
  defer: many.close()
  if many.len()!=512||many.text(0,0)!="0001"||many.text(511,0)!="0512": return 29
- mode=sqlite.query(_PATH,sqlite.Command{sql="SELECT journal_mode FROM pragma_journal_mode"}) !_: return 30
- if mode.len()!=1||mode.text(0,0)==none: return 31
+ mode=sqlite.query(_PATH,sqlite.Command{sql="SELECT journal_mode FROM pragma_journal_mode"}) !_: return 37
+ defer: mode.close()
+ if mode.len()!=1||mode.text(0,0)==none: return 38
  if !_control("/* blocked before prepare */ ATTACH DATABASE 'attached.sqlite' AS aux")||!_control("DETACH DATABASE main"): return 30
  if !_control("\xef\xbb\xbfATTACH DATABASE 'attached.sqlite' AS aux"): return 31
  0

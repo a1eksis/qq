@@ -106,3 +106,32 @@ test "an edge cannot duplicate a token or omit a live owner":
  m.args[1]=x
  assert(mir_replay.verify(&m)==none)
  assert(mir_opt.optimize(&m)==none)
+
+// One branch cleans up. The other must keep forwarding ownership even
+// though no instruction in its loop ever reads the parameter.
+test "a nonreturning edge keeps its owner and pending drop flag":
+ for armed in [false,true]:
+  m=Mir{result=NUM}
+  _=m.start()
+  a=m.param(OWN); done=m.param(BIT)
+  v=if armed: m.add(Inst{op=ARM ty=PENDING x=a}) else: a
+  yes=m.edge(1,[v]); no=m.edge(2,[v])
+  m.blocks[0].term=Exit{kind=BRANCH value=done =yes =no}
+  _=m.start()
+  ty=m.code[v].ty
+  x=m.param(ty)
+  _=m.add(Inst{op=if armed: PEND_DROP else: DROP ty=UNIT x=x})
+  zero=m.lit(0)
+  m.blocks[1].term=Exit{kind=RET value=zero}
+  _=m.start()
+  y=m.param(ty)
+  back=m.edge(2,[y])
+  m.blocks[2].term=Exit{kind=JUMP yes=back}
+  assert(mir_replay.verify(&m)!=none)
+  o=mir_opt.optimize(&m) else { assert(false); return }
+  for flag..2:
+   p=mir_alloc.allocate(&o,flag) else { assert(false); return }
+   use events=vec.new<Event>()
+   r=trace(&o,&p,[17,flag],[],8,&events)
+   assert(r.status==(if flag==0: LIMIT else: DONE) && events.len==flag)
+   if flag!=0: assert(events[0].op==DROP && events[0].value==17)

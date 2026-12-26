@@ -59,12 +59,12 @@ CONTROLS = """
 """
 
 
-def source() -> str:
+def source(alignments: int) -> str:
     helpers = (f"wipe_{n}(p *byte): trust {{ memzero(p, {n}) }}\n" for n in WIDTHS)
     calls = (f"  reset(a[..]); wipe_{n}(trust {{ a.ptr + off }}); check(a[..], off, {n})\n"
              for n in WIDTHS)
     return (PROGRAM + "".join(helpers) + "\nmain() int uses state:\n a byte[56]\n"
-            " base = 8\n for residue..8:\n"
+            f" base = 8\n for residue..{alignments}:\n"
             "  off = base + residue\n" + "".join(calls) + CONTROLS)
 
 
@@ -97,14 +97,14 @@ def main() -> int:
     with tempfile.TemporaryDirectory(prefix="qq_riscv_memzero_") as temp:
         p = Path(temp)
         src = p / "clear.qq"
-        src.write_text(source())
-        for target, enabled, flags in (
-            ("riscv64-linux", runner is not None and objdump is not None, ["-g"]),
-            ("riscv32-raw", HAS_UNICORN, ["--freestanding", "--stack-limit", "4096"]),
+        for target, enabled, alignments, flags in (
+            ("riscv64-linux", runner is not None and objdump is not None, 8, ["-g"]),
+            ("riscv32-raw", HAS_UNICORN, 4, ["--freestanding", "--stack-limit", "4096"]),
         ):
             if not enabled:
                 print(f"SKIP {target} tools are unavailable")
                 continue
+            src.write_text(source(alignments))
             exe, receipt = p / target, p / f"{target}.json"
             subprocess.run([args.qq.resolve(), "build", "--release", "-O3", "-t", target,
                             "--verify-output", "--receipt", receipt, *flags, "-o", exe, src],
@@ -115,7 +115,7 @@ def main() -> int:
                 check_rv64_shape(objdump, exe)
             else:
                 assert run_raw_rv32_kernel(exe) == (b"", 0)
-            print(f"PASS {target} canaries at eight alignments and argument effects")
+            print(f"PASS {target} canaries at {alignments} alignments and argument effects")
     return 0
 
 

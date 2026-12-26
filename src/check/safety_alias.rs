@@ -114,6 +114,20 @@ impl Checker<'_> {
         dst
     }
 
+    // Track isolated-storage pointer field arguments and parameter-alias copies with field precision.
+    fn push_ptr_field_borrows(&self, (arena, sum, st): Inputs<'_>, id: ExprId, mutable: bool, sc: &SCtx, out: &mut Vec<PlaceBorrow>) {
+        if !self.isolated_ptr_field(id, sum) { return; }
+        if matches!(arena.get_expr(id).0, Expr::Field { .. }) || matches!(self.expr_res.get(&id), Some(ExprRes::SelfField(..) | ExprRes::WithField(..))) {
+            self.push_keys(arena, id, mutable, sc, st, out);
+        } else if let Some(ExprRes::Local(n)) = self.expr_res.get(&id) && let Some(v) = sc.lookup(n) && st.param_alias.contains(&v) {
+            for &(src, k, own, ref via) in &st.pointers {
+                if src == v && k >= super::safety_pointer::ADDRESS && own != v {
+                    out.push((super::safety::globals::owner_key(own), sc.name_of(own).to_string(), via.as_ref().map_or_else(String::new, |p| p.path.clone()), mutable.into()));
+                }
+            }
+        }
+    }
+
     // An indexed store also reaches earlier copies of the same incoming slice.
     pub(super) fn share_store(&self, (arena, sum): (&Arena, &SafetySummaries), base: ExprId, dst: Option<VarId>, sc: &SCtx, st: &mut State, own: &OwnerPair) {
         if (own.0.is_empty() && own.1.is_empty()) || !self.is_ty(base, |t| matches!(t, Ty::Slice { .. })) { return; }
@@ -361,7 +375,10 @@ impl Checker<'_> {
                 arg.borrows.push((super::safety::globals::owner_key(o), sc.name_of(o).into(), String::new(), exclusive.into()));
             }
         } else if receiver { self.push_recv_borrows((arena, sum, st), id, mutable, sc, &mut arg.borrows); }
-        else { self.push_typed_borrows((arena, sum, st), sc, (id, dest), mutable, &mut arg.borrows); }
+        else {
+            self.push_typed_borrows((arena, sum, st), sc, (id, dest), mutable, &mut arg.borrows);
+            self.push_ptr_field_borrows((arena, sum, st), id, mutable, sc, &mut arg.borrows);
+        }
         arg.collect_mutations(self, (arena, sum, st), sc, id);
         for o in self.expr_owners(arena, id, sum, sc, st).1 {
             arg.arenas.push((super::safety::globals::owner_key(o), sc.name_of(o).to_string(), String::new()));

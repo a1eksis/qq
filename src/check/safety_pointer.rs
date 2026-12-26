@@ -237,12 +237,8 @@ impl Checker<'_> {
                 }
             }
             Expr::Index { .. } if is_ptr => self.slot_inputs(arena, id, sum, sc, st, off, out),
-            Expr::Field { .. } | Expr::Deref(_) if address => {
-                for (owner, _, via) in self.pointer_values(arena, id, sum, sc, st, false) {
-                    let pos = via.as_ref().map_or(0, |p| p.off);
-                    out.push((owner, ADDRESS + pos, via));
-                }
-            }
+            Expr::Ident(_) if matches!(self.expr_res.get(&id), Some(ExprRes::SelfField(..) | ExprRes::WithField(..))) => self.shorthand_inputs(arena, id, sum, sc, st, off, out),
+            Expr::Field { .. } | Expr::Deref(_) if address => self.field_addr_inputs(arena, id, sum, sc, st, out),
             Expr::Field { .. } | Expr::Deref(_) if !address => {
                 let (base, start) = self.pointer_path(arena, id);
                 let size = self.types.layout(ty).size as usize;
@@ -396,9 +392,13 @@ impl Checker<'_> {
     }
 
     pub(super) fn pointer_alias(&self, id: ExprId, sc: &SCtx, st: &State) -> bool {
-        if st.param_alias.is_empty() || !self.is_ty(id, |t| matches!(t, Ty::Ptr { .. })) { return false; }
-        let Some(ExprRes::Local(n)) = self.expr_res.get(&id) else { return false };
-        sc.lookup(n).is_some_and(|v| st.param_alias.contains(&v) && !st.borrows.contains_key(&v))
+        if !self.is_ty(id, |t| matches!(t, Ty::Ptr { .. })) { return false; }
+        match self.expr_res.get(&id) {
+            Some(ExprRes::SelfField(..) | ExprRes::WithField(..)) => !st.pointers.is_empty(),
+            Some(ExprRes::Local(n)) => !st.param_alias.is_empty()
+                && sc.lookup(n).is_some_and(|v| st.param_alias.contains(&v) && !st.borrows.contains_key(&v)),
+            _ => false,
+        }
     }
 
     // A retained aggregate can contain parameter pointers without borrow edges.

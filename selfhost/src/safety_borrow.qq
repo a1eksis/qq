@@ -79,9 +79,10 @@ collect_place_owners(sc *SCtx, id uint, st *State, out *Vec<uint>) uses alloc:
    if ei.r1<st.flags.len && (st.flags[ei.r1]&FL_PAL)!=0: safety_pointer.pointer_roots(sc,st,cur,out)
    safety_util.push_u_uniq(out, ei.r1); _ext_borrows(&st.borrows, ei.r1, out); return
   if rk == RK_SELF || rk == RK_SELF_FIELD:
-   if sc.self_vid != NO: safety_util.push_u_uniq(out, sc.self_vid)
+   if rk == RK_SELF_FIELD: safety_pointer.pointer_roots(sc, st, cur, out)
+   if sc.self_vid != NO { safety_util.push_u_uniq(out, sc.self_vid); _ext_borrows(&st.borrows, sc.self_vid, out) }
    return
-  if rk == RK_WITH_FIELD { v = with_vid(sc, ei.r1); safety_util.push_u_uniq(out, v); _ext_borrows(&st.borrows, v, out); return }
+  if rk == RK_WITH_FIELD { safety_pointer.pointer_roots(sc, st, cur, out); v = safety_pointer.with_root_vid(sc, ei.r1); safety_util.push_u_uniq(out, v); _ext_borrows(&st.borrows, v, out); return }
   if rk == RK_CAPTURE { v = safety_arena.cap_vid(sc, ei.r1); if v != NO { safety_util.push_u_uniq(out, v) }; return }
   if rk == RK_GLOBAL { safety_util.push_u_uniq(out, safety_glob.global_owner(ei.r1)); return }
   ex = sm.ctx.exprs[cur]; k = ex.kind
@@ -184,7 +185,8 @@ collect_place_arena(sc *SCtx, id uint, st *State, out *Vec<uint>) uses alloc:
  while cur != NO && cur < sm.ctx.exprs.len:
   ei = sm.einfo[cur]; ex = sm.ctx.exprs[cur]; k = ex.kind
   if k == EK_IDENT && safety_util.is_local_expr(sm, cur) { _collect_vid_arena(sc, ei.r1, st, out, &seen); return }
-  if k == EK_IDENT && ei.rk == RK_WITH_FIELD { _collect_vid_arena(sc, with_vid(sc, ei.r1), st, out, &seen); return }
+  if k == EK_IDENT && (ei.rk in RK_SELF, RK_SELF_FIELD) { _collect_vid_arena(sc, sc.self_vid, st, out, &seen); return }
+  if k == EK_IDENT && ei.rk == RK_WITH_FIELD { _collect_vid_arena(sc, safety_pointer.with_root_vid(sc, ei.r1), st, out, &seen); return }
   if k == EK_FIELD || k == EK_INDEX || k == EK_SLICE || k == EK_DEREF || k == EK_ADDROF || k == EK_TRY: cur = ex.a
   elif k == EK_CAST: cur = ex.b
   else:
@@ -210,11 +212,21 @@ _all_owners(sc *SCtx, id uint, st *State, out *OwnPair) uses alloc:
   v = sm.einfo[id].r1; _ext_borrows(&st.borrows, v, &out.b); _ext_borrows(&st.arena, v, &out.a)
   if sm.einfo[id].iface_impl != NO && sm.is_ptr(sm.einfo[id].ty): safety_util.push_u_uniq(&out.b, v)
   return
+ if k == EK_IDENT && sm.einfo[id].rk == RK_SELF:
+  if sc.self_vid != NO { _ext_borrows(&st.borrows, sc.self_vid, &out.b); _ext_borrows(&st.arena, sc.self_vid, &out.a) }
+  return
  if k == EK_IDENT && sm.einfo[id].rk == RK_WITH_FIELD:
-  ei = sm.einfo[id]; v = with_vid(sc, ei.r1); _ext_borrows(&st.borrows, v, &out.b); _ext_borrows(&st.arena, v, &out.a)
+  safety_pointer.pointer_roots(sc, st, id, &out.b)
+  ei = sm.einfo[id]; v = safety_pointer.with_root_vid(sc, ei.r1); ip = sm.is_ptr(ei.ty)
+  if !ip { _ext_borrows(&st.borrows, v, &out.b); _ext_borrows(&st.arena, v, &out.a) }
+  else: for e in st.borrows { if e.src == v && !e.inherited: safety_util.push_u_uniq(&out.b, e.own) }
   if owning_field_view(sc, id, ei.r4): collect_place_owners(sc, id, st, &out.a)
   return
  if k == EK_IDENT && sm.einfo[id].rk == RK_SELF_FIELD:
+  safety_pointer.pointer_roots(sc, st, id, &out.b); ip = sm.is_ptr(sm.einfo[id].ty)
+  if sc.self_vid != NO:
+   if !ip { _ext_borrows(&st.borrows, sc.self_vid, &out.b); _ext_borrows(&st.arena, sc.self_vid, &out.a) }
+   else: for e in st.borrows { if e.src == sc.self_vid && !e.inherited: safety_util.push_u_uniq(&out.b, e.own) }
   if owning_field_view(sc, id, sm.einfo[id].r1): collect_place_owners(sc, id, st, &out.a)
   return
  if k == EK_SLICE:
@@ -227,7 +239,8 @@ _all_owners(sc *SCtx, id uint, st *State, out *OwnPair) uses alloc:
   if ex.s == "ptr": collect_place_owners(sc, ex.a, st, &out.b)
   elif safety_util.is_escape_expr_ty(sm,id) && !safety_projection.copy_row(sc,ex.a,st,out):
    if sm.einfo[id].rk == RK_FIELD && owning_field_view(sc, id, sm.einfo[id].r1): collect_place_owners(sc, ex.a, st, &out.a)
-   collect_owners(sc,ex.a,st,out)
+   if sm.is_ptr(sm.einfo[id].ty) && sm.is_ptr(sm.einfo[ex.a].ty): collect_ptr_borrows(sc, ex.a, st, &out.b)
+   else: collect_owners(sc,ex.a,st,out)
   return
  if k == EK_INDEX:
   if safety_util.is_escape_expr_ty(sm,id): safety_field.index_owners(sc,ex.a,st,out)
@@ -291,9 +304,10 @@ _all_owners(sc *SCtx, id uint, st *State, out *OwnPair) uses alloc:
 
 // For immediate reads only. Nested collection and values that outlive a call need expr_owners.
 scratch_owners(sc *SCtx, id uint, st *State) uses alloc:
- out = sc.tmp_own
- out.b.clear(); out.a.clear()
- if safety_util.is_escape_expr_ty(sc.sm, id): collect_owners(sc, id, st, out)
+ sc.tmp_own.b.clear(); sc.tmp_own.a.clear()
+ if safety_util.is_escape_expr_ty(sc.sm, id):
+  use out = own_new(); collect_owners(sc, id, st, &out)
+  sc.tmp_own.b.extend_slice(out.b[..]); sc.tmp_own.a.extend_slice(out.a[..])
 
 expr_owners(sc *SCtx, id uint, st *State, view bool=false) OwnPair uses alloc:
  out = own_new()

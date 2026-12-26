@@ -47,6 +47,9 @@ impl Checker<'_> {
             }
             return out;
         }
+        if let Some((v, field_off, _)) = self.shorthand_slot(root, sc) {
+            return self.vid_places(v, field_off + off, st);
+        }
         let Some(ExprRes::Local(name)) = self.expr_res.get(&root) else {
             if let Some(v) = self.local_root_vid(arena, id, sc) { out.push((v, ANY, None)); }
             return out;
@@ -166,8 +169,148 @@ impl Checker<'_> {
 
     pub(super) fn pointer_target(&self, arena: &Arena, id: ExprId) -> bool {
         if matches!(arena.get_expr(id).0, Expr::Deref(_)) { return self.is_ty(id, |t| matches!(t, Ty::Struct(_) | Ty::Array { .. })) || self.alias_elem(self.expr_ty[id.0 as usize]); }
-        matches!(self.expr_res.get(&id), Some(ExprRes::FieldAccess(..)))
+        matches!(self.expr_res.get(&id), Some(ExprRes::FieldAccess(..) | ExprRes::SelfField(..) | ExprRes::WithField(..)))
             && self.is_ty(id, |t| matches!(t, Ty::Ptr { .. } | Ty::Iface(_) | Ty::Struct(_) | Ty::Array { .. }))
+    }
+
+    pub(in super::super) fn with_root_vid(sc: &SCtx, wn: &str) -> Option<VarId> {
+        sc.with_roots.get(wn).and_then(|w| w.vid.or(w.owner).or_else(|| w.place.as_ref().map(|p| p.vid))).or_else(|| sc.lookup(wn))
+    }
+
+    pub(super) fn shorthand_slot(&self, id: ExprId, sc: &SCtx) -> Option<(VarId, usize, String)> {
+        match self.expr_res.get(&id)? {
+            ExprRes::SelfField(sid, idx) => {
+                let f = &self.types.structs[sid.0 as usize].fields[*idx];
+                Some((sc.self_vid?, f.offset as usize, format!(".{}", f.name)))
+            }
+            ExprRes::WithField(wn, sid, idx) => {
+                let v = Self::with_root_vid(sc, wn)?;
+                let f = &self.types.structs[sid.0 as usize].fields[*idx];
+                Some((v, f.offset as usize, format!(".{}", f.name)))
+            }
+            _ => None,
+        }
+    }
+
+    fn vid_places(&self, v: VarId, off: usize, st: &State) -> Vec<Place> {
+        let mut out = Vec::new();
+        for &(src, slot, own, ref via) in &st.pointers {
+            if src == v && slot >= ADDRESS { out.push((own, slot - ADDRESS + off, via.clone())); }
+        }
+        if out.is_empty() { out.push((v, off, None)); }
+        out
+    }
+
+    pub(in super::super) fn isolated_ptr_field(&self, id: ExprId, sum: &SafetySummaries) -> bool {
+        let ty = self.expr_ty[id.0 as usize];
+        if ty == NO_TY { return false; }
+        let Ty::Ptr { inner, .. } = *self.types.get(ty) else { return false };
+        sum.is_owning_ty(&self.types, inner)
+            && !super::super::safety_arena::has_ext_mut_ptr(&self.types, self.mod_meta(), inner, &mut Vec::new())
+    }
+
+    pub(in super::super) fn push_param_alias_keys(&self, vid: VarId, suffix: &str, sc: &SCtx, st: &State, out: &mut Vec<(String, String, String)>) {
+        if !st.param_alias.contains(&vid) { return; }
+        for &(src, k, own, ref via) in &st.pointers {
+            if src != vid || k < ADDRESS || own == vid { continue; }
+            let mut full = via.as_ref().map_or_else(String::new, |p| p.path.clone());
+            full.push_str(suffix);
+            out.push((super::super::safety::globals::owner_key(own), sc.name_of(own).to_string(), full));
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn emit_param_ptr_root(&self, id: ExprId, v: VarId, is_param_esc: bool, off: usize, path: String, sum: &SafetySummaries, sc: &SCtx, st: &State, out: &mut Vec<Place>) {
+        if !self.isolated_ptr_field(id, sum) { return; }
+        let pos = off.min(ANY - 1);
+        let proj = Some(std::rc::Rc::new(Projection { off: pos, path }));
+        if st.param_alias.contains(&v) {
+            let start = out.len();
+            for (root, _) in st.pointer_targets(v) { out.push((root, ADDRESS + pos, proj.clone())); }
+            if out.len() > start { return; }
+        }
+        if is_param_esc || sc.params.contains_key(&v) || sc.self_vid == Some(v) {
+            out.push((v, ADDRESS + pos, proj));
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn shorthand_inputs(&self, arena: &Arena, id: ExprId, sum: &SafetySummaries, sc: &SCtx, st: &State, off: usize, out: &mut Vec<Place>) {
+        let Some((v, field_off, path)) = self.shorthand_slot(id, sc) else { return };
+        if off >= ADDRESS {
+            let start = out.len();
+            for (owner, _, via) in self.pointer_values(arena, id, sum, sc, st, false) {
+                let pos = via.as_ref().map_or(0, |p| p.off);
+                out.push((owner, ADDRESS + pos, via));
+            }
+            if out.len() == start {
+                let param_esc = match self.expr_res.get(&id) {
+                    Some(ExprRes::SelfField(..)) => true,
+                    Some(ExprRes::WithField(wn, ..)) => sc.with_roots.get(wn).is_some_and(|w| w.is_param_esc),
+                    _ => false,
+                };
+                self.emit_param_ptr_root(id, v, param_esc, field_off, path, sum, sc, st, out);
+            }
+            return;
+        }
+        let size = self.types.layout(self.expr_ty[id.0 as usize]).size as usize;
+        for (pv, pos, _) in self.vid_places(v, field_off, st) {
+            for &(src, k, own, ref via) in &st.pointers {
+                if src == pv && (pos..pos + size).contains(&k) { out.push((own, off + (k - pos), via.clone())); }
+            }
+        }
+    }
+
+    pub(super) fn field_addr_inputs(&self, arena: &Arena, id: ExprId, sum: &SafetySummaries, sc: &SCtx, st: &State, out: &mut Vec<Place>) {
+        let start = out.len();
+        for (owner, _, via) in self.pointer_values(arena, id, sum, sc, st, false) {
+            let pos = via.as_ref().map_or(0, |p| p.off);
+            out.push((owner, ADDRESS + pos, via));
+        }
+        if out.len() > start { return; }
+        let (mut cur, mut names, mut first_off) = (id, Vec::new(), None);
+        loop {
+            match self.expr_res.get(&cur) {
+                Some(ExprRes::SelfField(sid, idx)) => {
+                    let f = &self.types.structs[sid.0 as usize].fields[*idx];
+                    names.push(f.name.clone());
+                    let off = first_off.unwrap_or(f.offset as usize);
+                    let Some(sv) = sc.self_vid else { return };
+                    let mut path = String::new();
+                    for n in names.into_iter().rev() { path.push('.'); path.push_str(&n); }
+                    return self.emit_param_ptr_root(id, sv, true, off, path, sum, sc, st, out);
+                }
+                Some(ExprRes::WithField(wn, sid, idx)) => {
+                    let f = &self.types.structs[sid.0 as usize].fields[*idx];
+                    names.push(f.name.clone());
+                    let off = first_off.unwrap_or(f.offset as usize);
+                    let Some(v) = Self::with_root_vid(sc, wn) else { return };
+                    let p_esc = sc.with_roots.get(wn).is_some_and(|w| w.is_param_esc);
+                    let mut path = String::new();
+                    for n in names.into_iter().rev() { path.push('.'); path.push_str(&n); }
+                    return self.emit_param_ptr_root(id, v, p_esc, off, path, sum, sc, st, out);
+                }
+                Some(ExprRes::Local(n)) => {
+                    if names.is_empty() { return; }
+                    let Some(v) = sc.lookup(n) else { return };
+                    let mut path = String::new();
+                    for nm in names.into_iter().rev() { path.push('.'); path.push_str(&nm); }
+                    return self.emit_param_ptr_root(id, v, false, first_off.unwrap_or(0), path, sum, sc, st, out);
+                }
+                _ => {}
+            }
+            match arena.get_expr(cur).0 {
+                Expr::Field { base, name } => {
+                    if first_off.is_none() && let Some(&ExprRes::FieldAccess(sid, idx)) = self.expr_res.get(&cur) {
+                        first_off = Some(self.types.structs[sid.0 as usize].fields[idx].offset as usize);
+                    }
+                    names.push(name.clone());
+                    cur = *base;
+                }
+                Expr::Deref(b) | Expr::Cast { inner: b, .. } | Expr::Try(b) => cur = *b,
+                _ => return,
+            }
+        }
     }
 
     pub(in super::super) fn write_pointer(&self, arena: &Arena, target: ExprId, val: ExprId, sum: &SafetySummaries, sc: &SCtx, st: &mut State) {

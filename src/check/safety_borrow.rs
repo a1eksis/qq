@@ -41,12 +41,10 @@ impl Checker<'_> {
                     if let Some(bs) = st.borrows.get(&v) { out.extend(bs.iter().copied()); }
                 }
             }
-            Expr::Ident(_) if matches!(self.expr_res.get(&id), Some(ExprRes::SelfField(..))) => if let Some(sv) = sc.self_vid { out.insert(sv); },
-            Expr::Ident(_) if let Some(ExprRes::WithField(wn, ..)) = self.expr_res.get(&id) => {
-                if let Some(vid) = sc.with_roots.get(wn).and_then(|w| w.vid).or_else(|| sc.lookup(wn)) {
-                    out.insert(vid);
-                    if let Some(bs) = st.borrows.get(&vid) { out.extend(bs.iter().copied()); }
-                }
+            Expr::Ident(_) if let Some(res @ (ExprRes::SelfField(..) | ExprRes::WithField(..))) = self.expr_res.get(&id) => {
+                self.pointer_roots(arena, id, sum, sc, st, out);
+                let vid = match res { ExprRes::WithField(wn, ..) => Self::with_root_vid(sc, wn), _ => sc.self_vid };
+                if let Some(v) = vid { out.insert(v); if let Some(bs) = st.borrows.get(&v) { out.extend(bs.iter().copied()); } }
             }
             Expr::Ident(_) if let Some(ExprRes::Capture(ci, _)) = self.expr_res.get(&id) => if let Some(&v) = sc.cap_vids.get(*ci) { out.insert(v); },
             Expr::Ident(_) if let Some(ExprRes::Global(gid)) = self.expr_res.get(&id) => { out.insert(super::safety::globals::global_owner(gid.0)); }
@@ -101,8 +99,9 @@ impl Checker<'_> {
         loop {
             match arena.get_expr(id).0 {
                 Expr::Ident(n) if self.is_local_expr(id) => { if let Some(v) = sc.lookup(n) { self.collect_vid_arena(v, sc, st, out, &mut FxSet::default()); } return; }
-                Expr::Ident(_) if let Some(ExprRes::WithField(wn, ..)) = self.expr_res.get(&id) => {
-                    if let Some(v) = sc.with_roots.get(wn).and_then(|w| w.vid).or_else(|| sc.lookup(wn)) { self.collect_vid_arena(v, sc, st, out, &mut FxSet::default()); }
+                Expr::Ident(_) if let Some(res @ (ExprRes::SelfField(..) | ExprRes::WithField(..))) = self.expr_res.get(&id) => {
+                    let v = match res { ExprRes::WithField(wn, ..) => Self::with_root_vid(sc, wn), _ => sc.self_vid };
+                    if let Some(v) = v { self.collect_vid_arena(v, sc, st, out, &mut FxSet::default()); }
                     return;
                 }
                 Expr::Field { base: b, .. } | Expr::Index { base: b, .. } | Expr::Slice { base: b, .. } | Expr::Deref(b) | Expr::Cast { inner: b, .. } | Expr::AddrOf(b) | Expr::Try(b) => id = *b,
@@ -135,28 +134,30 @@ impl Checker<'_> {
         if self.borrow_view(id, dst) { self.collect_place_owners(arena, id, sum, sc, st, &mut out.0); }
     }
 
+    fn collect_field_owners(&self, arena: &Arena, (id, base): (ExprId, ExprId), sum: &SafetySummaries, sc: &SCtx, st: &State, out: &mut OwnerPair) {
+        if self.is_ty(id, |t| matches!(t, Ty::Ptr { .. })) && self.is_ty(base, |t| matches!(t, Ty::Ptr { .. })) {
+            return self.collect_ptr_borrows(arena, base, sc, st, &mut out.0);
+        }
+        self.collect_owners(arena, base, sum, sc, st, out);
+    }
+
     fn all_owners(&self, arena: &Arena, id: ExprId, sum: &SafetySummaries, sc: &SCtx, st: &State, out: &mut OwnerPair) {
         use RuntimeFn as R;
         match arena.get_expr(id).0 {
-            Expr::AddrOf(inner) => {
-                self.collect_place_owners(arena, *inner, sum, sc, st, &mut out.0);
-                self.collect_place_arena(arena, *inner, sum, sc, st, &mut out.1);
-            }
-            Expr::Ident(n) if self.is_local_expr(id) => {
-                if let Some(v) = sc.lookup(n) {
-                    if let Some(bs) = st.borrows.get(&v) { out.0.extend(bs.iter().copied()); }
-                    if let Some(bs) = st.arena_borrows.get(&v) { out.1.extend(bs.iter().copied()); }
-                    if self.expr_iface_box.contains_key(&id) && self.is_ty(id, |t| matches!(t, Ty::Ptr { .. })) { out.0.insert(v); }
+            Expr::AddrOf(inner) => { self.collect_place_owners(arena, *inner, sum, sc, st, &mut out.0); self.collect_place_arena(arena, *inner, sum, sc, st, &mut out.1); }
+            Expr::Ident(n) if self.is_local_expr(id) => if let Some(v) = sc.lookup(n) {
+                if let Some(bs) = st.borrows.get(&v) { out.0.extend(bs.iter().copied()); }
+                if let Some(bs) = st.arena_borrows.get(&v) { out.1.extend(bs.iter().copied()); }
+                if self.expr_iface_box.contains_key(&id) && self.is_ty(id, |t| matches!(t, Ty::Ptr { .. })) { out.0.insert(v); }
+            },
+            Expr::Ident(_) if let Some(res @ (ExprRes::WithField(_, sid, _) | ExprRes::SelfField(sid, _))) = self.expr_res.get(&id) => {
+                self.pointer_roots(arena, id, sum, sc, st, &mut out.0);
+                let v = match res { ExprRes::WithField(wn, ..) => Self::with_root_vid(sc, wn), _ => sc.self_vid };
+                if let Some(v) = v {
+                    let is_ptr = self.is_ty(id, |t| matches!(t, Ty::Ptr { .. }));
+                    if let Some(bs) = st.borrows.get(&v) { out.0.extend(bs.iter().copied().filter(|&o| !(is_ptr && st.inherited.contains(&(v, o))))); }
+                    if !is_ptr && let Some(bs) = st.arena_borrows.get(&v) { out.1.extend(bs.iter().copied()); }
                 }
-            }
-            Expr::Ident(_) if let Some(ExprRes::WithField(wn, sid, _)) = self.expr_res.get(&id) => {
-                if let Some(v) = sc.with_roots.get(wn).and_then(|w| w.vid).or_else(|| sc.lookup(wn)) {
-                    if let Some(bs) = st.borrows.get(&v) { out.0.extend(bs.iter().copied()); }
-                    if let Some(bs) = st.arena_borrows.get(&v) { out.1.extend(bs.iter().copied()); }
-                }
-                if self.owning_field_view(id, *sid, sum, sc) { self.collect_place_owners(arena, id, sum, sc, st, &mut out.1); }
-            }
-            Expr::Ident(_) if let Some(ExprRes::SelfField(sid, _)) = self.expr_res.get(&id) => {
                 if self.owning_field_view(id, *sid, sum, sc) { self.collect_place_owners(arena, id, sum, sc, st, &mut out.1); }
             }
             Expr::Slice { base, .. } => {
@@ -174,7 +175,7 @@ impl Checker<'_> {
                     if matches!(self.expr_res.get(&id), Some(ExprRes::FieldAccess(sid, _)) if self.owning_field_view(id, *sid, sum, sc)) {
                         self.collect_place_owners(arena, *base, sum, sc, st, &mut out.1);
                     }
-                    self.collect_owners(arena, *base, sum, sc, st, out);
+                    self.collect_field_owners(arena, (id, *base), sum, sc, st, out);
                 }
             }
             Expr::Index { base, .. } => if self.is_escape_expr_ty(id) { self.index_owners(arena, *base, sum, sc, st, out); },
@@ -384,7 +385,7 @@ impl Checker<'_> {
             Some(ExprRes::Global(gid)) => return out.push((format!("@g{}", gid.0), self.globals[gid.0 as usize].name.clone(), Self::join_segs(segs, None))),
             Some(ExprRes::WithField(wn, sid, idx)) => {
                 let path = Self::join_segs(segs, Some(&self.types.structs[sid.0 as usize].fields[*idx].name));
-                if let Some(vid) = sc.with_roots.get(wn).and_then(|w| w.vid).or_else(|| sc.lookup(wn)) {
+                if let Some(vid) = Self::with_root_vid(sc, wn) {
                     out.push((format!("#{vid}"), sc.name_of(vid).to_string(), path));
                     push_borrows(vid, out);
                 } else { out.push((wn.clone(), wn.clone(), path)); }
@@ -397,6 +398,7 @@ impl Checker<'_> {
                 let path = Self::join_segs(segs, None);
                 if self.is_ty(cur, |t| matches!(t, Ty::Ptr { .. })) {
                     if !path.is_empty() { push_borrows(vid, out); }
+                    if !path.is_empty() { self.push_param_alias_keys(vid, &path, sc, st, out); }
                     if let Some(gs) = st.glob_alias.get(&vid) {
                         for &g in gs { out.push((format!("@g{g}"), self.globals[g as usize].name.clone(), path.clone())); }
                     }

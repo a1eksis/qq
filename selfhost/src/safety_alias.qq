@@ -53,7 +53,7 @@ collect_place_keys(sc *SCtx, grp, id uint, st *State, to_ar bool) uses alloc:
   if rk == RK_WITH_FIELD:
    fnm = sm.sfields[sm.structs[ei.r4].f_s + ei.r2].name
    sc.c_segs.push(fnm)
-   v = with_vid(sc, ei.r1); pid = _join_al_path(sc, smk)
+   v = safety_pointer.with_root_vid(sc, ei.r1); pid = _join_al_path(sc, smk)
    _push_pk(sc, to_ar, PlaceKey{grp=grp rk=v pid=pid})
    if st.borrows.len > 0 && v < st.flags.len && (st.flags[v] & FL_EDGED) != 0:
     for i..st.borrows.len { if st.borrows[i].src == v && !(v < sc.is_param.len && sc.is_param[v] != 0 && st.borrows[i].inherited) { _push_pk(sc, to_ar, PlaceKey{grp=grp rk=safety_glob.owner_rk(st.borrows[i].own) pid=0}) } }
@@ -61,11 +61,11 @@ collect_place_keys(sc *SCtx, grp, id uint, st *State, to_ar bool) uses alloc:
   ex = &ctx.exprs[cur]; k = ex.kind
   if k == EK_IDENT && rk == RK_LOCAL:
    v = ei.r1; ety = ei.ty; pid = _join_al_path(sc, smk)
-   if sm.is_ptr(ety) && v < st.flags.len && (st.flags[v] & FL_EDGED) != 0:
-    if pid != 0 && st.borrows.len > 0:
-     for i..st.borrows.len { if st.borrows[i].src == v && !(v < sc.is_param.len && sc.is_param[v] != 0 && st.borrows[i].inherited) { _push_pk(sc, to_ar, PlaceKey{grp=grp rk=safety_glob.owner_rk(st.borrows[i].own) pid=0}) } }
-    if st.glob_alias.len > 0:
-     for i..st.glob_alias.len { if st.glob_alias[i].src == v { _push_pk(sc, to_ar, PlaceKey{grp=grp rk=safety_glob.glob_rk(st.glob_alias[i].own) pid=pid}) } }
+   if sm.is_ptr(ety) && v < st.flags.len:
+    if pid != 0 && (st.flags[v] & FL_PAL) != 0 { for p in st.pointers { if p.src == v && p.field >= safety_pointer.PTR_ADDRESS && p.own != v { jp = safety_pointer.join_alias_path(sc, p.via.pid, pid); _push_pk(sc, to_ar, PlaceKey{grp=grp rk=safety_glob.owner_rk(p.own) pid=jp}) } } }
+    if (st.flags[v] & FL_EDGED) != 0:
+     if pid != 0 && st.borrows.len > 0 { for e in st.borrows { if e.src == v && !(v < sc.is_param.len && sc.is_param[v] != 0 && e.inherited) { _push_pk(sc, to_ar, PlaceKey{grp=grp rk=safety_glob.owner_rk(e.own) pid=0}) } } }
+     if st.glob_alias.len > 0 { for g in st.glob_alias { if g.src == v { _push_pk(sc, to_ar, PlaceKey{grp=grp rk=safety_glob.glob_rk(g.own) pid=pid}) } } }
    _push_pk(sc, to_ar, PlaceKey{grp=grp rk=v pid=pid}); return
   if k == EK_FIELD { sc.c_segs.push(ex.s); cur = ex.a }
   elif k == EK_INDEX:
@@ -210,10 +210,11 @@ push_arg_borrows(sc *SCtx, grp, arg uint, is_mut bool, st *State, to_mut bool, t
  if k == EK_IDENT && rk == RK_SELF { _push_pb(sc, to_mut, PlaceBorrow{grp=grp rk=_vid_rk(sc.self_vid) pid=0 is_mut=em transfer=transfer}); return }
  if k == EK_IDENT && rk == RK_LOCAL:
   v = r1; _push_pb(sc, to_mut, PlaceBorrow{grp=grp rk=v pid=0 is_mut=em transfer=transfer})
-  if v < st.flags.len && (st.flags[v] & FL_EDGED) != 0:
-   for i..st.borrows.len { if st.borrows[i].src == v { _push_pb(sc, to_mut, PlaceBorrow{grp=grp rk=safety_glob.owner_rk(st.borrows[i].own) pid=0 is_mut=em}) } }
-   for i..st.glob_alias.len { if st.glob_alias[i].src == v { _push_pb(sc, to_mut, PlaceBorrow{grp=grp rk=safety_glob.glob_rk(st.glob_alias[i].own) pid=0 is_mut=em}) } }
+  if v < st.flags.len && (st.flags[v] & FL_PAL) != 0 && safety_pointer.isolated_ptr_field(sc, arg):
+   for p in st.pointers { if p.src == v && p.field >= safety_pointer.PTR_ADDRESS && p.own != v { ps = if p.via.pid == 0: "" else: sc.cp_strs[p.via.pid - 1]; pid = _add_ap(sc, if ps.len > 0 && ps[0] == '.': ps[1..] else: ps); _push_pb(sc, to_mut, PlaceBorrow{grp=grp rk=safety_glob.owner_rk(p.own) pid=pid is_mut=em}) } }
+  if v < st.flags.len && (st.flags[v] & FL_EDGED) != 0 { for e in st.borrows { if e.src == v { _push_pb(sc, to_mut, PlaceBorrow{grp=grp rk=safety_glob.owner_rk(e.own) pid=0 is_mut=em}) } }; for g in st.glob_alias { if g.src == v { _push_pb(sc, to_mut, PlaceBorrow{grp=grp rk=safety_glob.glob_rk(g.own) pid=0 is_mut=em}) } } }
   return
+ if (k == EK_FIELD || (rk in RK_SELF_FIELD, RK_WITH_FIELD)) && safety_pointer.isolated_ptr_field(sc, arg): push_keys(sc, grp, arg, em, st, to_mut)
  safety_borrow.scratch_owners(sc, arg, st); ow=sc.tmp_own
  for i..ow.b.len: _push_pb(sc, to_mut, PlaceBorrow{grp=grp rk=safety_glob.owner_rk(ow.b[i]) pid=0 is_mut=em})
  if sc.sm.globals.len > 0:
@@ -353,7 +354,7 @@ _unedged_vid(sc *SCtx, st *State, id uint) uint:
   ex = &ctx.exprs[cur]; k = ex.kind
   if k == EK_IDENT:
    ei = &sm.einfo[cur]; rk = ei.rk
-   if rk == RK_LOCAL { v = ei.r1; return if v < 63 && v < st.flags.len && (st.flags[v] & FL_EDGED) == 0: v else: NO }
+   if rk == RK_LOCAL { v = ei.r1; return if v < 63 && v < st.flags.len && (st.flags[v] & (FL_EDGED | FL_PAL)) == 0: v else: NO }
    if rk == RK_SELF || rk == RK_SELF_FIELD: return if sc.self_vid == NO || (sc.self_vid < st.flags.len && (st.flags[sc.self_vid] & FL_EDGED) == 0): 63 else: NO
    return NO
   if k == EK_FIELD && !(ex.s.len == 3 && ex.s == "ptr") { cur = ex.a; d++; continue }

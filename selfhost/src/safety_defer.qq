@@ -25,28 +25,29 @@ rsnap_merge(dst *RetSnap, src *RetSnap) uses alloc:
 
 // Consume these roots before collecting another expression.
 _close_roots(sc *SCtx, target uint, st *State) *Vec<uint> uses alloc:
- tmp = sc.tmp_own; tmp.b.clear(); out = &tmp.b
+ sc.tmp_own.b.clear()
  sm = sc.sm; ctx = sm.ctx; cur = target; d = 0
  while cur != NO && cur < ctx.exprs.len && d < 16:
   ex = ctx.exprs[cur]; k = ex.kind
   if k == EK_CAST { cur = ex.b; d++; continue }
   if k == EK_ADDROF || k == EK_DEREF || k == EK_TRY { cur = ex.a; d++; continue }
   break
- if cur == NO || cur >= ctx.exprs.len: return out
+ if cur == NO || cur >= ctx.exprs.len: return &sc.tmp_own.b
  tt = sm.einfo[cur].ty; vp = safety_borrow.extract_var_path(sc, cur)
  if sm.einfo[cur].rk!=RK_LOCAL && safety_pointee.indirect_slot(sm,cur):
-  safety_pointer.pointer_roots(sc,st,cur,out)
-  return out
+  use out = vec.new<uint>(); safety_pointer.pointer_roots(sc,st,cur,&out)
+  sc.tmp_own.b.extend_slice(out[..]); return &sc.tmp_own.b
  if vp.ok:
+  use out = vec.new<uint>()
   if vp.path.len == 0:
    if tt != NO && sm.is_ptr(tt):
-    for i..st.borrows.len { if st.borrows[i].src == vp.vid: push_u_uniq(out, st.borrows[i].own) }
-    if out.len == 0: push_u_uniq(out, vp.vid)
-   else: push_u_uniq(out, vp.vid)
-  elif tt != NO && sm.is_ptr(tt): safety_pointer.pointer_roots(sc, st, cur, out)
-  return out
- safety_borrow.scratch_owners(sc, cur, st); ow=sc.tmp_own
- &ow.b
+    for i..st.borrows.len { if st.borrows[i].src == vp.vid: push_u_uniq(&out, st.borrows[i].own) }
+    if out.len == 0: push_u_uniq(&out, vp.vid)
+   else: push_u_uniq(&out, vp.vid)
+  elif tt != NO && sm.is_ptr(tt): safety_pointer.pointer_roots(sc, st, cur, &out)
+  sc.tmp_own.b.extend_slice(out[..]); return &sc.tmp_own.b
+ safety_borrow.scratch_owners(sc, cur, st)
+ &sc.tmp_own.b
 
 _ambiguous(sc *SCtx, cid, fi, ln, col uint, st *State, roots *Vec<uint>) bool uses alloc mem io:
  for i..roots.len:

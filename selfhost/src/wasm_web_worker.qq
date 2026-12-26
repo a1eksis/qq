@@ -1,4 +1,13 @@
-/// Generated OffscreenCanvas worker entry and main-thread handoff.
+/// Generated browser loader and OffscreenCanvas worker entry.
+pkg push_instantiate(sb *Buf) uses alloc:
+ // A MIME rejection usually leaves the response body available for buffered loading.
+ sb.push("async function qqInstantiate(wasmUrl,imports){\n")
+ sb.push(" let response;\n")
+ sb.push(" if(typeof WebAssembly.instantiateStreaming==='function'){\n")
+ sb.push("  try{response=await fetch(wasmUrl);const result=await WebAssembly.instantiateStreaming(response,imports);if(result)return result;}catch(_){}\n }\n")
+ sb.push(" if(!response||!response.ok||response.bodyUsed||!response.body||response.body.locked)response=await fetch(wasmUrl);\n")
+ sb.push(" return WebAssembly.instantiate(await response.arrayBuffer(),imports);\n}\n")
+
 pkg push_worker_api(sb *Buf, wasm_name str) uses alloc:
  sb.push("export function worker_doc(canvas,id='screen'){\n")
  sb.push(" if(!canvas||typeof canvas.getContext!=='function'||typeof canvas.width!=='number'||typeof canvas.height!=='number')throw TypeError('OffscreenCanvas required');\n")
@@ -39,9 +48,7 @@ pkg push_worker_api(sb *Buf, wasm_name str) uses alloc:
  sb.push(" const state={mem:null,exports:null,gpu:null,workerData:data},doc=worker_doc(canvas,id),imports=createWebImports(doc,state),stop=receive_pointer(canvas,port);\n")
  sb.push(" const previous=globalThis.qqWorkerCanvas;globalThis.qqWorkerCanvas=canvas;\n")
  sb.push(" try{\n")
- sb.push(" let result;if(typeof WebAssembly.instantiateStreaming==='function'){try{result=await WebAssembly.instantiateStreaming(fetch(wasmUrl),imports);}catch(_){}}\n")
- sb.push(" if(!result)result=await WebAssembly.instantiate(await(await fetch(wasmUrl)).arrayBuffer(),imports);\n")
- sb.push(" const {module:mod,instance:inst}=result,E=inst.exports;state.exports=E;state.mem=E.memory;\n")
+ sb.push(" const {module:mod,instance:inst}=await qqInstantiate(wasmUrl,imports),E=inst.exports;state.exports=E;state.mem=E.memory;\n")
  sb.push(" if(typeof E.__qq_init==='function')E.__qq_init();const r=typeof E.main==='function'?E.main():E._start();\n")
  sb.push(" return{instance:inst,state,result:r,stop};\n")
  sb.push(" }catch(err){stop();if(globalThis.qqWorkerCanvas===canvas)globalThis.qqWorkerCanvas=previous;throw err;}\n")

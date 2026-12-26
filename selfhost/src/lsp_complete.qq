@@ -53,6 +53,10 @@ _kind(k uint) uint:
   _: 0
 
 Cursor._decls(mi uint,receiver uint=NO,via uint=NO) uses alloc mem io:
+ _direct_decls(mi,receiver,via)
+ if via!=NO: _reexports(mi,via)
+
+Cursor._direct_decls(mi uint,receiver,via uint,exported_from uint=NO) uses alloc mem io:
  ctx=sm.ctx
  if mi>=ctx.mods.len: return
  m=ctx.mods[mi]
@@ -66,6 +70,7 @@ Cursor._decls(mi uint,receiver uint=NO,via uint=NO) uses alloc mem io:
   d=ctx.decls[m.decl_s+i]
   if (mi!=root && pool.is_priv(d.name)) || (external && d.is_pkg): continue
   if !str.starts_with(d.name,prefix): continue
+  if exported_from!=NO && sm.exports.owner(exported_from,d.name)!=mi: continue
   k=_kind(d.kind)
   if k==0: continue
   if d.kind==DK_FN:
@@ -335,6 +340,24 @@ qualifier(sm *Sema,root,key uint) uint uses alloc mem:
   if (dl.kind in DK_GLOBAL,DK_CONST,DK_ENUM) && dl.name==base.s: return NO
  target
 
+// Visit re-export owners in source order and scan each matching module once.
+Cursor._reexports(mi,via uint) uses alloc mem io:
+ ctx=sm.ctx
+ if mi>=ctx.mods.len || mi>=sm.exports.mods.len: return
+ m=ctx.mods[mi]
+ use owners=map.u64_new()
+ for i..m.imp_n:
+  imp=ctx.imports[m.imp_s+i]
+  if !imp.reexport: continue
+  for j..imp.item_n:
+   name=ctx.imp_items[imp.item_s+j].name
+   if !str.starts_with(name,prefix): continue
+   if via!=NO && !sym.exposes(ctx,ctx.imports[via],name): continue
+   owner=sm.exports.owner(mi,name)
+   if owner==mi || owners.has(owner): continue
+   owners.set(owner,1)
+   _direct_decls(owner,NO,via,exported_from=mi)
+
 // A partially typed member can be a keyword (math.in) or empty (math.).
 // Resolve the receiver token even when the checker could not finish the call.
 Cursor._qual() uses alloc mem io:
@@ -344,7 +367,9 @@ Cursor._qual() uses alloc mem io:
    _members(info.ty)
    return
  target=qualifier(sm,root,key)
- if target!=NO: _decls(target)
+ if target!=NO:
+  _decls(target)
+  _reexports(target,NO)
 
 Cursor._fill(off uint) uses alloc mem io:
  ctx=sm.ctx

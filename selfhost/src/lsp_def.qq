@@ -18,14 +18,14 @@ _enclosing(ctx const *Ctx,m Mod,line,col uint) uint:
   di=m.decl_s+i
  di
 
-_decl(ctx const *Ctx,root,mi uint,nm str,pk uint) ?Location:
+_decl(sm const *Sema,root,mi uint,nm str,pk uint) ?Location:
+ ctx const *Ctx=sm.ctx; mi=sm.exports.owner(mi,nm)
  if mi>=ctx.mods.len || imports.hidden(ctx,root,mi,nm): return none
  m=ctx.mods[mi]
  found=NO
  for i..m.decl_n:
   d=ctx.decls[m.decl_s+i]
-  if d.name!=nm || d.kind==DK_TEST: continue
-  if d.kind==DK_FN && ctx.fndecls[d.a].recv.len>0: continue
+  if d.name!=nm || d.kind==DK_TEST || (d.kind==DK_FN && ctx.fndecls[d.a].recv.len>0): continue
   if pk==imports.PK_CALLABLE&&!(d.kind in DK_FN,DK_EXTERN): continue
   if pk==imports.PK_VALUE&&!(d.kind in DK_FN,DK_EXTERN,DK_CONST,DK_GLOBAL): continue
   if pk==imports.PK_CONST && d.kind!=DK_CONST: continue
@@ -33,8 +33,7 @@ _decl(ctx const *Ctx,root,mi uint,nm str,pk uint) ?Location:
   if (pk in imports.PK_TYPE,imports.PK_GTYPE) && !(d.kind in DK_STRUCT,DK_ENUM,DK_IFACE): continue
   if found!=NO: return none
   found=m.decl_s+i
- if found==NO: return none
- _loc(ctx,m.file,ctx.decls[found].name)
+ if found==NO: none else: _loc(ctx,m.file,ctx.decls[found].name)
 
 // Recover folded constants with the checker's lookup order.
 _named(sm *Sema,root uint,qual,nm str,pk uint) ?Location:
@@ -43,7 +42,7 @@ _named(sm *Sema,root uint,qual,nm str,pk uint) ?Location:
  elif !imports.has_sym(sm,root,nm,pk):
   mi=imports.resolve_imported(sm,root,nm,pk,0,0,0,false)
   if mi==NO && (pk in imports.PK_TYPE,imports.PK_GTYPE): mi=imports.resolve_prelude(sm,root,nm,pk)
- _decl(sm.ctx,root,mi,nm,pk)
+ _decl(sm,root,mi,nm,pk)
 
 _enum_member_file(sm *Sema,qual,nm str,file uint) ?Location:
  if qual.len==0||nm.len==0: return none
@@ -56,13 +55,10 @@ _enum_member_file(sm *Sema,qual,nm str,file uint) ?Location:
    if v.name==nm: return _loc(ctx,file,v.name)
  none
 
-_enum_member_at(sm *Sema,root,mi uint,qual,nm str) ?Location:
- owner=_decl(sm.ctx,root,mi,qual,imports.PK_TYPE) else return none
- _enum_member_file(sm,qual,nm,(owner ??Location{}).file)
-
-_enum_member(sm *Sema,root uint,qual,nm str) ?Location:
- owner=_named(sm,root,"",qual,imports.PK_TYPE) else return none
- _enum_member_file(sm,qual,nm,(owner ??Location{}).file)
+_enum_member(sm *Sema,root uint,qual,nm str,module ?uint=none) ?Location:
+ loc=if mi=module: _decl(sm,root,mi,qual,imports.PK_TYPE) else: _named(sm,root,"",qual,imports.PK_TYPE)
+ if owner=loc: return _enum_member_file(sm,qual,nm,owner.file)
+ none
 
 _type_param(ctx const *Ctx,m Mod,nm str,at uint=NO) ?Location:
  scope=sym.ref_scope(ctx)
@@ -111,7 +107,7 @@ _expr(sm *Sema,root,key uint) ?Location:
   return _loc(ctx,ctx.mods[en.module].file,sm.evars[en.v_s+ei.r2].name)
  if k==RK_GLOBAL: return _member(ctx,root,sm.globals[id].module,sm.globals[id].name)
  if k==RK_EXTERN: return _member(ctx,root,sm.externs[id].module,sm.externs[id].name)
- if k==RK_CONST_ARR: return _decl(ctx,root,sm.const_arrs[id].module,sm.const_arrs[id].name,imports.PK_CONST)
+ if k==RK_CONST_ARR: return _decl(sm,root,sm.const_arrs[id].module,sm.const_arrs[id].name,imports.PK_CONST)
  if k in RK_CONST,RK_CONST_STR:
   ex=ctx.exprs[key]
   if ex.kind==EK_IDENT: return _named(sm,root,"",ex.s,imports.PK_CONST)
@@ -174,7 +170,7 @@ _label(sm *Sema,root,callee uint,name str) ?Location:
    loc=_named(sm,root,"",ex.s,imports.PK_CALLABLE)
   elif ex.kind==EK_FIELD:
    mi=lsp_complete.qualifier(sm,root,ex.a)
-   if mi!=NO: loc=_decl(ctx,root,mi,ex.s,imports.PK_CALLABLE)
+   if mi!=NO: loc=_decl(sm,root,mi,ex.s,imports.PK_CALLABLE)
   if loc==none: return none
   target=loc ??Location{}
   src=ctx.files[target.file].src
@@ -281,7 +277,7 @@ Search._patterns(sm *Sema,mi,scrut,start,n uint):
    name=if en.is_mono: en.orig_name else: en.name
    if pi.vid>=en.v_n||imports.hidden(ctx,mi,en.module,name): continue
    if qual.len>0&&qual==name&&wants(qual):
-    if loc=_decl(ctx,mi,en.module,name,imports.PK_TYPE): record(ctx,fi,qual,loc)
+    if loc=_decl(sm,mi,en.module,name,imports.PK_TYPE): record(ctx,fi,qual,loc)
    tag=sm.evars[en.v_s+pi.vid].name
    if nm==tag&&wants(nm):
     if loc=_loc(ctx,ctx.mods[en.module].file,tag): record(ctx,fi,nm,loc)
@@ -343,8 +339,9 @@ Search._expression(sm *Sema,root,i uint):
  if e.kind in EK_IDENT,EK_FIELD,EK_DOTIDENT:
   if !wants(e.s): return
   if i>=sm.einfo.len||sm.einfo[i].rk==RK_NONE:
-   if at=suggest.name_start(ctx,e): if seen.has(at): return
-   if loc=_untyped(sm,root,i): record(ctx,m.file,e.s,loc)
+   at=suggest.name_start(ctx,e) else return
+   if seen.has(at): return
+   if loc=_untyped(sm,root,i,at): record(ctx,m.file,e.s,loc)
    else: unknown(ctx,m.file,e.s)
    return
   if loc=_expr(sm,root,i): record(ctx,m.file,e.s,loc)
@@ -353,7 +350,7 @@ Search._expression(sm *Sema,root,i uint):
   if ctx.errs>0&&sm.mod_map.len==0&&e.a<ctx.exprs.len:
    cal=ctx.exprs[e.a]
    if cal.kind==EK_IDENT&&wants(cal.s)&&!lsp_complete.shadowed(sm,root,e.a,cal.s):
-    if loc=_decl(ctx,root,root,cal.s,imports.PK_CALLABLE): record(ctx,m.file,cal.s,loc)
+    if loc=_decl(sm,root,root,cal.s,imports.PK_CALLABLE): record(ctx,m.file,cal.s,loc)
   for j..e.ival:
    a=ctx.cargs[e.d+j]
    if !a.has_name||a.is_def||!wants(a.name): continue
@@ -378,7 +375,7 @@ Search._expression(sm *Sema,root,i uint):
    if loc=_field(sm,root,i,f.name): record(ctx,m.file,f.name,loc)
    else: unknown(ctx,m.file,f.name)
 
-_untyped(sm *Sema,root,i uint) ?Location:
+_untyped(sm *Sema,root,i,at uint) ?Location:
  ctx=sm.ctx
  m=ctx.mods[root]
  e=ctx.exprs[i]
@@ -390,14 +387,17 @@ _untyped(sm *Sema,root,i uint) ?Location:
   return _named(sm,root,"",e.s,imports.PK_VALUE)
  if e.kind!=EK_FIELD||e.a>=ctx.exprs.len||pool.is_priv(e.s): return none
  mod=lsp_complete.qualifier(sm,root,e.a)
- if mod!=NO: return _decl(ctx,root,mod,e.s,imports.PK_ANY)
- if !_generic_source(ctx,m,e): return none
+ if mod!=NO: return _decl(sm,root,mod,e.s,imports.PK_ANY)
  base=ctx.exprs[e.a]
+ di=_enclosing(ctx,m,e.line,e.col)
+ if base.kind==EK_IDENT&&di!=NO&&at<ctx.decls[di].end_at&&e.s!="len"&&!reflect.is_any_ty_prop(e.s):
+  if ctx.decls[di].kind in DK_CONST,DK_STRUCT,DK_ENUM,DK_IFACE: return _named(sm,root,base.s,e.s,imports.PK_CONST)
+ if !_generic_source(ctx,m,e): return none
  if base.kind==EK_IDENT:
   _,_,kind=lsp_complete.lexical(sm,root,e.a,base.s)
   if kind!=5&&kind!=6&&!reflect.has_non_fn_val(sm,root,base.s,true): return _enum_member(sm,root,base.s,e.s)
  if base.kind==EK_FIELD:
-  if owner=lsp_complete.qualifier(sm,root,base.a): return _enum_member_at(sm,root,owner,base.s,e.s)
+  if owner=lsp_complete.qualifier(sm,root,base.a): return _enum_member(sm,root,base.s,e.s,module=owner)
  none
 
 Search._error_alias(sm *Sema,root uint,site err_syntax.AliasSite):
@@ -407,11 +407,9 @@ Search._error_alias(sm *Sema,root uint,site err_syntax.AliasSite):
 Search.scan(sm *Sema,root uint) uses alloc mem io:
  ctx=sm.ctx
  fi=ctx.mods[root].file
- for i..ctx.exprs.len:
-  if ctx.exprs[i].file==fi: _expression(sm,root,i)
+ for i..ctx.exprs.len: if ctx.exprs[i].file==fi: _expression(sm,root,i)
  if target.file==NO&&hit.file!=NO: return
- for i..ctx.stmts.len:
-  if ctx.stmts[i].file==fi: _statement(sm,root,i)
+ for i..ctx.stmts.len: if ctx.stmts[i].file==fi: _statement(sm,root,i)
  _names(sm,root)
  for site in ctx.error_alias_sites: _error_alias(sm,root,site)
 
@@ -436,7 +434,7 @@ Search._names(sm *Sema,root uint):
   for j..imp.item_n:
    nm=ctx.imp_items[imp.item_s+j].name
    if wants(nm)&&!pool.is_priv(nm):
-    if loc=_decl(ctx,root,imports.resolve_imp_mod(sm,imp),nm,imports.PK_ANY): record(ctx,m.file,nm,loc)
+    if loc=_decl(sm,root,imports.resolve_imp_mod(sm,imp),nm,imports.PK_ANY): record(ctx,m.file,nm,loc)
  for i..m.decl_n:
   d=ctx.decls[m.decl_s+i]
   if d.kind!=DK_FN: continue
@@ -450,9 +448,11 @@ Search._names(sm *Sema,root uint):
   elif (t.kind==TE_NAMED||t.kind==TE_ARRAY&&t.flag&&(t.s2 in "size","align"))&&wants(t.s):
    if target.file!=NO&&_loc(ctx,m.file,t.s)==none: continue
    _type_name(sm,root,t.s)
-  elif (t.kind in TE_QUAL,TE_GENERIC)&&wants(t.s2):
+  elif wants(t.s2):
+   k=match t.kind { TE_QUAL: imports.PK_TYPE; TE_GENERIC: imports.PK_GTYPE; _: imports.PK_CONST }
+   if k==imports.PK_CONST&&!(t.kind==TE_ARRAY&&t.flag&&!(t.s2 in "","len","size","align")): continue
    if target.file!=NO&&_loc(ctx,m.file,t.s2)==none: continue
-   if loc=_named(sm,root,t.s,t.s2,if t.kind==TE_GENERIC: imports.PK_GTYPE else: imports.PK_TYPE): record(ctx,m.file,t.s2,loc)
+   if loc=_named(sm,root,t.s,t.s2,k): record(ctx,m.file,t.s2,loc)
 
 resolve(sm *Sema,root,off uint) ?Location uses alloc mem io:
  ctx=sm.ctx

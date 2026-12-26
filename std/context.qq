@@ -7,13 +7,14 @@ import std/time
 
 struct _WaitHub{}
 struct _CancelLink: token par.Shared<sync.Atomic>, parent ?par.Shared<_CancelLink>
+// Context metadata is immutable. The flag and wake hub manage their own synchronization.
 struct _ContextState: deadline ?time.Instant, canceled ?par.Shared<sync.Atomic>, parents ?par.Shared<_CancelLink>, hub par.SharedLock<_WaitHub>
-struct Context: _state par.SharedLock<_ContextState>
+struct Context: _state par.Shared<_ContextState>
 
 _hub() par.SharedLock<_WaitHub> uses alloc sync: par.shared_lock(_WaitHub{})
 
 _new(dl ?time.Instant, canceled ?par.Shared<sync.Atomic>, parents ?par.Shared<_CancelLink>, hub par.SharedLock<_WaitHub>) Context uses alloc sync:
- Context{_state=par.shared_lock(_ContextState{deadline=dl, canceled=canceled, parents=parents, hub=hub})}
+ Context{_state=par.shared(_ContextState{deadline=dl, canceled=canceled, parents=parents, hub=hub})}
 
 /// Create a context with no deadline or cancellation parent.
 background() Context uses alloc sync: _new(none, none, none, _hub())
@@ -26,7 +27,7 @@ with_deadline(parent ?*Context, dl time.Instant) Context uses alloc sync:
  if p=parent:
   use_dl ?time.Instant=dl
   if prev=p.deadline(): if prev.ns<dl.ns: use_dl=prev
-  hub,chain=p._state.with(|s| _parent_parts(s))
+  hub,chain=_parent_parts(p._state.as_ref())
   return _new(use_dl, none, chain, hub)
  _new(dl, none, none, _hub())
 
@@ -38,7 +39,7 @@ with_timeout(parent ?*Context, d time.Dur) Context uses alloc io sync:
 with_cancel(parent ?*Context) Context uses alloc sync:
  if p=parent:
   dl=p.deadline()
-  hub,chain=p._state.with(|s| _parent_parts(s))
+  hub,chain=_parent_parts(p._state.as_ref())
   token=par.shared(sync.atomic(0))
   return _new(dl, token, chain, hub)
  token=par.shared(sync.atomic(0))
@@ -64,21 +65,24 @@ _cancel_parts(s const *_ContextState) (?par.Shared<sync.Atomic>,?par.Shared<_Can
 
 /// Return the effective monotonic deadline, or none if no deadline applies.
 Context.deadline() ?time.Instant uses alloc sync:
- _state.with(|s| s.deadline)
+ _state.as_ref().deadline
 
 /// Return none without a deadline, zero once it has elapsed.
 Context.remaining() ?time.Dur uses alloc io sync:
  if dl=deadline(): return dl.since(time.now())
  none
 
-/// Cancel this context and wake its waiters and descendants.
+/// Cancel a context created by `with_cancel`. The call that sets the flag
+/// wakes waiters on this context and its descendants.
 Context.cancel() uses alloc sync:
- changed=_state.with(|s| { if token=s.canceled { token.as_ref().store(1); true } else: false })
- if changed: _state.with(|s| s.hub.clone()).wake_all()
+ s=_state.as_ref()
+ if token=s.canceled:
+  flag=token.as_ref()
+  if flag.load()==0&&flag.cas(0,1)==0: s.hub.wake_all()
 
 /// Return true if this context or an ancestor has been canceled.
 Context.is_canceled() bool uses alloc sync:
- token,chain=_state.with(|s| _cancel_parts(s))
+ token,chain=_cancel_parts(_state.as_ref())
  if t=token: if t.as_ref().load()!=0: return true
  while true:
   if link=chain:
@@ -98,7 +102,7 @@ Context.done() bool uses alloc io sync: is_canceled()||is_expired()
 /// Wait until this context or an ancestor is canceled.
 /// The condition-variable loop and shared wake hub prevent missed wakeups.
 Context.wait_cancelled() uses alloc sync:
- hub=_state.with(|s| s.hub.clone())
+ hub=_state.as_ref().hub.clone()
  hub.wait_while(|_| !self.is_canceled())
 
 /// Check cancellation before deadline expiry.
@@ -109,8 +113,16 @@ Context.err()!canceled|deadline uses alloc io sync:
 _wait_context(c Context) uses alloc sync: c.wait_cancelled()
 struct _WaitContextArg: ctx Context, ready par.Shared<sync.Atomic>
 _wait_context_ready(a _WaitContextArg) uses alloc sync:
- _=a.ready.as_ref().inc()
- a.ctx.wait_cancelled()
+ announced=sync.atomic(0)
+ hub=a.ctx._state.as_ref().hub.clone()
+ // Announce under the hub lock so a notifier cannot pass the waiter before it sleeps.
+ hub.wait_while(|_| {
+  if a.ctx.is_canceled() { false }
+  else {
+   if announced.xchg(1)==0 { _=a.ready.as_ref().inc() }
+   true
+  }
+ })
 _cancel_context(c Context) uses alloc sync: c.cancel()
 _shared_context_read(c par.Shared<Context>) uses alloc sync:
  local=c.as_ref().clone()
@@ -131,13 +143,17 @@ test "shared cancellation wakes a worker":
 
 test "shared cancellation wakes all waiters":
  n=16; ctx=with_cancel(none); ready=par.shared(sync.atomic(0)); scope=par.scope()
+ defer ctx.cancel()
  for _ in 0..n: scope.go(_wait_context_ready,_WaitContextArg{ctx=ctx.clone(),ready=ready.clone()})?
  i=0
  while ready.as_ref().load()<n&&i<1000:
   sleep_ns(1_000_000)
   i+=1
  assert(ready.as_ref().load()==n)
- ctx.cancel(); scope.wait()
+ canceler=par.go_void(_cancel_context,ctx.clone())?
+ ctx.cancel()
+ canceler.join()
+ scope.wait()
  assert(ctx.is_canceled())
 
 test "ancestor cancellation wakes a child waiter":

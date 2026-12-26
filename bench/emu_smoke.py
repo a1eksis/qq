@@ -56,6 +56,7 @@ if HAS_UNICORN:
         UC_MODE_RISCV32,
         UC_MODE_RISCV64,
         UC_PROT_ALL,
+        UC_QUERY_TIMEOUT,
         Uc,
         UcError,
     )
@@ -1555,19 +1556,38 @@ def run_raw_rv32_kernel(binary: Path) -> tuple[bytes, int]:
         if address == uart_base:
             uart_tx.append(value & 0xFF)
 
+    image_end = base + len(img)
+    checked: set[int] = set()
+    stop_op = None
+    stop_ops = {0x10500073: "wfi", 0x00100073: "ebreak"}
+
+    def on_image_write(_uc: Uc, _access: int, address: int, size: int, _value: int, _user: object) -> None:
+        # Each cached check covers four bytes, including when the PC is only two-byte aligned.
+        checked.difference_update(range(address - 3, address + size))
+
     def on_code(uc: Uc, address: int, _size: int, _user: object) -> None:
+        nonlocal stop_op
+        if address in checked:
+            return
         if address == sentinel:
             uc.emu_stop()
             return
-        insn = struct.unpack("<I", bytes(uc.mem_read(address, 4)))[0]
-        if insn in (0x10500073, 0x00100073):  # wfi / ebreak
+        insn = struct.unpack("<I", uc.mem_read(address, 4))[0]
+        stop_op = stop_ops.get(insn)
+        if stop_op is not None:
             uc.emu_stop()
+        elif base <= address <= image_end - 4:
+            checked.add(address)
 
     mu.hook_add(UC_HOOK_MEM_WRITE, on_mmio_write, begin=uart_base, end=uart_base + 0xFFF)
+    if len(img) >= 4:
+        mu.hook_add(UC_HOOK_MEM_WRITE, on_image_write, begin=base, end=image_end - 1)
     mu.hook_add(UC_HOOK_CODE, on_code)
     mu.emu_start(base, sentinel, timeout=5_000_000)
-    if mu.reg_read(rvc.UC_RISCV_REG_PC) != sentinel:
-        raise AssertionError(f"{binary.name}: kernel stopped before returning")
+    pc = mu.reg_read(rvc.UC_RISCV_REG_PC)
+    if pc != sentinel:
+        reason = stop_op or ("five-second Unicorn timeout" if mu.query(UC_QUERY_TIMEOUT) else "Unicorn stopped")
+        raise AssertionError(f"{binary.name}: kernel stopped before returning at {pc:#x}: {reason}")
     return bytes(uart_tx), int(mu.reg_read(rvc.UC_RISCV_REG_A0)) & 0xFFFFFFFF
 
 

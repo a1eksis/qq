@@ -19,6 +19,7 @@ def suites(c):
         ("test_numeric_runtime_edges", c.pair),
         ("test_x64_find", ["--stage0", c.qqc, "--candidate-compiler", c.qq]),
         ("test_x64_last_byte", c.sh),
+        ("test_x64_parse_fast", ["--compiler", c.qq]),
         ("test_x64_simd", c.sh),
         ("test_x64_traps", c.sh),
         ("test_x64_wrapper_inline", c.sh),

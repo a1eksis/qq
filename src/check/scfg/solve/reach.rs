@@ -68,9 +68,9 @@ fn direct_vector(c: &Checked, cfg: &Scfg, deps: &[Dep], key: u64, expr: ExprId) 
     for d in deps {
         if root_only(d.place) == local && d.place != local { return None; }
         if d.place != key || !d.physical() { continue; }
-        if d.conditional || d.storage.is_some() || d.kind > 1 { return None; }
+        if d.storage.is_some() || d.kind > 1 { return None; }
         if d.address {
-            if d.kind != 1 || d.target != local { return None; }
+            if d.conditional || d.kind != 1 || d.target != local { return None; }
             found = true;
         }
     }
